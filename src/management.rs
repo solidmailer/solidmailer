@@ -308,11 +308,15 @@ impl App {
         );
         let id = Uuid::new_v4();
         let secret = format!("smapp_{id}_{}", auth::token());
-        sqlx::query("INSERT INTO app_passwords(id,owner_id,label,secret_hash) VALUES($1,$2,$3,$4)")
+        let mut verifier = crate::credentials::nt_hash(&secret);
+        let encrypted = self.credential_key.seal(owner, id, &verifier)?;
+        verifier.fill(0);
+        sqlx::query("INSERT INTO app_passwords(id,owner_id,label,secret_hash,ntlm_verifier) VALUES($1,$2,$3,$4,$5)")
             .bind(id)
             .bind(owner)
             .bind(label)
             .bind(auth::digest(&secret))
+            .bind(encrypted)
             .execute(&mut *tx)
             .await?;
         sqlx::query(

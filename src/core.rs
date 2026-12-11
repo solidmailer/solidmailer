@@ -64,10 +64,11 @@ pub struct App {
     pub connections: Arc<Semaphore>,
     pub snapshot_budget: Arc<Semaphore>,
     pub maildrop_locks: Mutex<HashSet<Uuid>>,
-    auth_rate: crate::limits::Authentication,
+    pub(crate) auth_rate: crate::limits::Authentication,
     pub peer_connections: crate::limits::Connections,
     pub response_bytes: Arc<Semaphore>,
     dummy_password: String,
+    pub(crate) credential_key: crate::credentials::Key,
 }
 
 impl App {
@@ -81,6 +82,7 @@ impl App {
         std::fs::create_dir_all(&config.data_dir).context("Cannot create data directory")?;
         let pool = db::connect(&config).await?;
         crate::mail_index::initialize(&pool).await?;
+        let credential_key = crate::credentials::Key::open(&config.data_dir)?;
         let (changes, _) = broadcast::channel(1024);
         let app = Arc::new(Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
@@ -100,6 +102,7 @@ impl App {
             peer_connections: crate::limits::Connections::default(),
             response_bytes: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             dummy_password: auth::hash_password(auth::token()).await?,
+            credential_key,
             maildrop_locks: Mutex::new(HashSet::new()),
         });
         app.ensure_bootstrap().await?;
@@ -1142,6 +1145,34 @@ impl App {
 
 pub fn invalid(error: impl std::fmt::Display) -> anyhow::Error {
     CoreError::Invalid(error.to_string()).into()
+}
+/// Resource caps are enforced in PostgreSQL for bulk operations as well as
+/// ordinary writes. Translate only our named constraints into quota responses.
+pub fn is_quota(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<CoreError>(), Some(CoreError::Quota))
+        || error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|error| error.constraint())
+            .is_some_and(|constraint| {
+                matches!(
+                    constraint,
+                    "sm_limit_messages"
+                        | "sm_limit_memberships"
+                        | "sm_limit_dav"
+                        | "sm_limit_dav_properties"
+                        | "sm_limit_exchange"
+                        | "sm_limit_exchange_properties"
+                )
+            })
+}
+pub fn classify_error(error: &anyhow::Error) -> Option<&CoreError> {
+    static QUOTA: CoreError = CoreError::Quota;
+    if is_quota(error) {
+        Some(&QUOTA)
+    } else {
+        error.downcast_ref::<CoreError>()
+    }
 }
 
 pub async fn lock_owner(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<()> {

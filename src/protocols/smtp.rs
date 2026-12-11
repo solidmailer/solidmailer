@@ -311,7 +311,7 @@ pub async fn connection(
                             .await?
                     }
                     Err(error) => {
-                        let response = match error.downcast_ref::<CoreError>() {
+                        let response = match crate::core::classify_error(&error) {
                             Some(CoreError::Forbidden) => {
                                 "550 5.7.1 Message sender is not authorized\r\n"
                             }

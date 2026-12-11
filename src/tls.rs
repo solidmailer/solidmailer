@@ -20,10 +20,20 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub struct TlsManager {
     config: Config,
-    server: RwLock<Arc<rustls::ServerConfig>>,
+    server: RwLock<ActiveConfig>,
     loaded_path: RwLock<PathBuf>,
     writing: Mutex<()>,
     pub challenges: RwLock<HashMap<String, String>>,
+}
+struct ActiveConfig {
+    configuration: Arc<rustls::ServerConfig>,
+    channel_binding: Option<[u8; 16]>,
+}
+fn active_config(certificate: &[u8], key: &[u8]) -> Result<ActiveConfig> {
+    Ok(ActiveConfig {
+        configuration: Arc::new(make_config(certificate, key)?),
+        channel_binding: certificate_binding(certificate)?,
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -48,10 +58,10 @@ impl TlsManager {
         let actual = fs::canonicalize(directory.join("current"))?;
         let certificate = fs::read(actual.join("certificate.pem"))?;
         let key = fs::read(actual.join("private-key.pem"))?;
-        let server = make_config(&certificate, &key)?;
+        let server = active_config(&certificate, &key)?;
         Ok(Arc::new(Self {
             config: config.clone(),
-            server: RwLock::new(Arc::new(server)),
+            server: RwLock::new(server),
             loaded_path: RwLock::new(actual),
             writing: Mutex::new(()),
             challenges: RwLock::new(HashMap::new()),
@@ -59,14 +69,21 @@ impl TlsManager {
     }
 
     pub async fn server_config(&self, http: bool) -> Arc<rustls::ServerConfig> {
+        self.server_parameters(http).await.0
+    }
+    pub async fn server_parameters(
+        &self,
+        http: bool,
+    ) -> (Arc<rustls::ServerConfig>, Option<[u8; 16]>) {
         if let Err(error) = self.refresh().await {
             tracing::error!(error=%error,"Cannot load replacement certificate");
         }
-        let mut config = (**self.server.read().await).clone();
+        let active = self.server.read().await;
+        let mut config = (*active.configuration).clone();
         if http {
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
         }
-        Arc::new(config)
+        (Arc::new(config), active.channel_binding)
     }
 
     async fn refresh(&self) -> Result<()> {
@@ -77,11 +94,11 @@ impl TlsManager {
         let _lock = self.writing.lock().await;
         let actual = fs::canonicalize(self.config.data_dir.join("tls/current"))?;
         if *self.loaded_path.read().await != actual {
-            let server = make_config(
+            let server = active_config(
                 &fs::read(actual.join("certificate.pem"))?,
                 &fs::read(actual.join("private-key.pem"))?,
             )?;
-            *self.server.write().await = Arc::new(server);
+            *self.server.write().await = server;
             *self.loaded_path.write().await = actual;
         }
         Ok(())
@@ -94,7 +111,7 @@ impl TlsManager {
 
     pub async fn install(&self, certificate: &str, key: &str, hostname: &str) -> Result<()> {
         let _lock = self.writing.lock().await;
-        let server = make_config(certificate.as_bytes(), key.as_bytes())?;
+        let server = active_config(certificate.as_bytes(), key.as_bytes())?;
         let information = certificate_info(certificate.as_bytes())?;
         let now = chrono::Utc::now().timestamp();
         ensure!(
@@ -109,7 +126,7 @@ impl TlsManager {
             "certificate does not cover the configured server hostname"
         );
         install_pair(&self.config.data_dir.join("tls"), certificate, key)?;
-        *self.server.write().await = Arc::new(server);
+        *self.server.write().await = server;
         *self.loaded_path.write().await =
             fs::canonicalize(self.config.data_dir.join("tls/current"))?;
         Ok(())
@@ -315,6 +332,43 @@ fn make_config(certificate: &[u8], key: &[u8]) -> Result<rustls::ServerConfig> {
     Ok(rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?)
+}
+
+fn certificate_binding(pem: &[u8]) -> Result<Option<[u8; 16]>> {
+    use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+    use x509_parser::signature_algorithm::SignatureAlgorithm;
+    let der = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(pem)))
+        .next()
+        .context("certificate chain is empty")??;
+    let (_, certificate) = X509Certificate::from_der(&der)
+        .map_err(|_| anyhow::anyhow!("certificate cannot be parsed"))?;
+    let mut oid = certificate.signature_algorithm.algorithm.to_id_string();
+    if let Ok(SignatureAlgorithm::RSASSA_PSS(parameters)) =
+        SignatureAlgorithm::try_from(&certificate.signature_algorithm)
+    {
+        oid = parameters.hash_algorithm_oid().to_id_string();
+    }
+    let digest = match oid.as_str() {
+        // RFC 5929 substitutes SHA-256 for MD5 and SHA-1 signatures.
+        "1.2.840.113549.1.1.4"
+        | "1.2.840.113549.1.1.5"
+        | "1.2.840.10045.4.1"
+        | "1.3.14.3.2.26"
+        | "1.2.840.113549.1.1.11"
+        | "1.2.840.10045.4.3.2"
+        | "2.16.840.1.101.3.4.2.1" => Sha256::digest(der.as_ref()).to_vec(),
+        "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" | "2.16.840.1.101.3.4.2.2" => {
+            Sha384::digest(der.as_ref()).to_vec()
+        }
+        "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" | "2.16.840.1.101.3.4.2.3" => {
+            Sha512::digest(der.as_ref()).to_vec()
+        }
+        "1.2.840.113549.1.1.14" | "1.2.840.10045.4.3.1" | "2.16.840.1.101.3.4.2.4" => {
+            Sha224::digest(der.as_ref()).to_vec()
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::exchange::channel_binding(&digest)))
 }
 
 fn certificate_info(pem: &[u8]) -> Result<CertificateInfo> {

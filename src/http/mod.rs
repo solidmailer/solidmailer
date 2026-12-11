@@ -30,6 +30,7 @@ pub struct HttpState {
 pub struct Transport {
     pub peer: SocketAddr,
     pub secure: bool,
+    pub channel_binding: Option<[u8; 16]>,
 }
 
 pub struct ApiError(pub anyhow::Error);
@@ -41,7 +42,7 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match self.0.downcast_ref::<CoreError>() {
+        let (status, code, message) = match crate::core::classify_error(&self.0) {
             Some(CoreError::Unauthorized) => (
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -204,9 +205,10 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
 }
 
 pub fn router(state: HttpState) -> Router {
-    let limit = state.app.config.max_message_bytes + 1024 * 1024;
+    let limit = state.app.config.max_message_bytes.div_ceil(3) * 4 + 1024 * 1024;
     Router::new()
         .merge(crate::web::routes())
+        .merge(crate::exchange::routes())
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))
@@ -312,7 +314,9 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
 }
 
 async fn request_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
-    let maximum = if request.uri().path().starts_with("/jmap/upload/") {
+    let maximum = if request.uri().path() == "/EWS/Exchange.asmx" {
+        state.app.config.max_message_bytes.div_ceil(3) * 4 + 1024 * 1024
+    } else if request.uri().path().starts_with("/jmap/upload/") {
         state
             .app
             .config

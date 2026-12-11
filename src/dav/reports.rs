@@ -293,6 +293,10 @@ async fn synchronize(
         seq
     };
     let limit = limit(request, DAV)?;
+    if !initial {
+        let floor:i64=sqlx::query_scalar("SELECT COALESCE((SELECT floor_seq FROM entity_states WHERE owner_id=$1 AND entity='Dav'),0)").bind(user.id).fetch_one(&mut **tx).await?;
+        ensure!(since >= floor, precondition(DAV, "valid-sync-token"));
+    }
     let mut changes: Vec<(String, i64)> = if initial {
         children
             .values()

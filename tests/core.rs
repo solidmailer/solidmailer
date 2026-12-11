@@ -38,7 +38,7 @@ async fn web_panel_works_in_a_real_browser() {
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move {if let Ok(wire)=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await {let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport {peer,secure:true}).await;}});}
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move {if let Ok(wire)=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await {let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport {peer,secure:true,channel_binding:None}).await;}});}
                 _=connections.join_next(),if !connections.is_empty()=>{}
             }
         }
@@ -140,8 +140,292 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and the independent Python NTLM client"]
+async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("solidmailer::exchange=debug")
+        .with_test_writer()
+        .try_init();
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    use tokio::io::AsyncWriteExt;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    fixture
+        .app
+        .create_user(
+            &admin,
+            "alice@example.test",
+            "Alice",
+            "correct alice password".into(),
+            "user",
+            1000000,
+        )
+        .await
+        .unwrap();
+    let (credential, password) = fixture
+        .app
+        .create_app_password(admin.id, "NTLM test")
+        .await
+        .unwrap();
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: fixture.app.clone(),
+        tls: tls.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let (parameters,channel_binding)=tls.server_parameters(true).await;if let Ok(wire)=Wire::plain(stream,peer).upgrade(parameters).await{let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true,channel_binding}).await;}});}
+                _=connections.join_next(),if !connections.is_empty()=>{}
+            }
+        }
+    });
+    let mut child = tokio::process::Command::new(
+        std::env::var("SOLIDMAILER_TEST_PYTHON").unwrap_or("python3".into()),
+    )
+    .arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/exchange_clients.py"
+    ))
+    .arg(port.to_string())
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        child.wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.close().await;
+}
+
 fn message(from: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: bob@example.test\r\nSubject: Integration test\r\nMessage-ID: <{}@example.test>\r\n\r\nA durable message.\r\n",Uuid::new_v4()).into_bytes()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies actual object-cap boundaries"]
+async fn resource_counts_enforce_atomic_admission_and_membership_ownership() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let alice = fixture
+        .app
+        .create_user(
+            &admin,
+            "alice@example.test",
+            "Alice",
+            "correct alice password".into(),
+            "user",
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+    let raw = message(&admin.email);
+    let blob = fixture
+        .app
+        .upload_blob(admin.id, raw.clone(), "message/rfc822", "")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO messages(id,owner_id,blob_id,thread_id,size) SELECT gen_random_uuid(),$1,$2,$3,$4 FROM generate_series(1,100000)").bind(admin.id).bind(blob).bind(Uuid::new_v4()).bind(raw.len() as i64).execute(&fixture.app.pool).await.unwrap();
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let foreign = fixture.app.mailbox_named(alice.id, "INBOX").await.unwrap();
+    let failure = fixture
+        .app
+        .append(admin.id, inbox.id, raw, vec![], None)
+        .await
+        .unwrap_err();
+    assert!(solidmailer::core::is_quota(&failure));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT message_count,membership_count FROM account_resources WHERE owner_id=$1",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (100000, 0));
+    let selected: Uuid = sqlx::query_scalar("SELECT id FROM messages WHERE owner_id=$1 LIMIT 1")
+        .bind(admin.id)
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("INSERT INTO mailbox_messages(mailbox_id,message_id,uid) VALUES($1,$2,1)")
+            .bind(foreign.id)
+            .bind(selected)
+            .execute(&fixture.app.pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("INSERT INTO mailbox_messages(mailbox_id,message_id,uid) VALUES($1,$2,1)")
+        .bind(inbox.id)
+        .bind(selected)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT owner_id FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2",
+    )
+    .bind(inbox.id)
+    .bind(selected)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner, admin.id);
+    sqlx::query("DELETE FROM messages WHERE owner_id=$1 AND id=$2")
+        .bind(admin.id)
+        .bind(selected)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT message_count,membership_count FROM account_resources WHERE owner_id=$1",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        (99999, 0),
+        "cascading deletion must release both counters"
+    );
+    let seed = serde_json::json!({"payload":"x".repeat(256000)});
+    sqlx::query("INSERT INTO dav_nodes(id,owner_id,path,properties,etag) SELECT gen_random_uuid(),$1,'files/metadata-'||n::text,$2,gen_random_uuid()::text FROM generate_series(1,262) AS objects(n)").bind(admin.id).bind(&seed).execute(&fixture.app.pool).await.unwrap();
+    let failure=sqlx::query("INSERT INTO dav_nodes(id,owner_id,path,properties,etag) VALUES($1,$2,'files/overflow',$3,'overflow')").bind(Uuid::new_v4()).bind(admin.id).bind(seed).execute(&fixture.app.pool).await.unwrap_err();
+    assert!(solidmailer::core::is_quota(&failure.into()));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM dav_nodes WHERE owner_id=$1 AND path='files/overflow'",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; exercises real change-history compaction"]
+async fn resource_change_compaction_preserves_states_and_rejects_expired_cursors() {
+    use base64::Engine;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let (id, _) = fixture
+        .app
+        .append(admin.id, inbox.id, message(&admin.email), vec![], None)
+        .await
+        .unwrap();
+    let original: i64 =
+        sqlx::query_scalar("SELECT change_seq FROM messages WHERE owner_id=$1 AND id=$2")
+            .bind(admin.id)
+            .bind(id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout='90s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO changes(owner_id,entity,object_id,operation) SELECT $1,'Email',gen_random_uuid()::text,'updated' FROM generate_series(1,110005)").bind(admin.id).execute(&mut *tx).await.unwrap();
+    let (newest,delivery,floor,retained):(i64,i64,i64,i64)=sqlx::query_as("SELECT current_seq,created_seq,floor_seq,retained FROM entity_states WHERE owner_id=$1 AND entity='Email'").bind(admin.id).fetch_one(&mut *tx).await.unwrap();
+    assert!(floor > original && newest > floor && retained <= 110000);
+    assert_eq!(
+        delivery, original,
+        "delivery state must survive removal of old creation records"
+    );
+    assert_eq!(
+        solidmailer::jmap::types::current(&mut tx, admin.id, "Email")
+            .await
+            .unwrap(),
+        newest
+    );
+    assert_eq!(
+        solidmailer::jmap::types::current(&mut tx, admin.id, "EmailDelivery")
+            .await
+            .unwrap(),
+        original
+    );
+    let surviving: i64 =
+        sqlx::query_scalar("SELECT change_seq FROM messages WHERE owner_id=$1 AND id=$2")
+            .bind(admin.id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(
+        surviving, original,
+        "object change keys must not regress after compaction"
+    );
+    tx.commit().await.unwrap();
+    // Exercise the HTTP adapter, rather than only duplicating the cursor comparison.
+    let tls = solidmailer::tls::TlsManager::open(&fixture.app.config)
+        .await
+        .unwrap();
+    let router = solidmailer::http::router(solidmailer::http::HttpState {
+        app: fixture.app.clone(),
+        tls,
+    });
+    use tower::ServiceExt;
+    let authorization = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            admin.email,
+            Fixture::setup().password
+        ))
+    );
+    let body = serde_json::json!({"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["Email/changes",{"accountId":admin.id,"sinceState":solidmailer::jmap::types::state(admin.id,"Email",original)},"c"]]});
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/jmap")
+        .header("Authorization", authorization)
+        .header("Content-Type", "application/json")
+        .extension(solidmailer::http::Transport {
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            secure: true,
+            channel_binding: None,
+        })
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["methodResponses"][0][0], "error");
+    assert_eq!(
+        value["methodResponses"][0][1]["type"],
+        "cannotCalculateChanges"
+    );
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -522,6 +806,7 @@ async fn http_request(
         .insert(solidmailer::http::Transport {
             peer: "127.0.0.1:12345".parse().unwrap(),
             secure,
+            channel_binding: None,
         });
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status().as_u16();
@@ -837,6 +1122,27 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     };
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
+    let (credential, _) = fixture
+        .app
+        .create_app_password(admin.id, "Backup restore verification")
+        .await
+        .unwrap();
+    let verifier: Vec<u8> =
+        sqlx::query_scalar("SELECT ntlm_verifier FROM app_passwords WHERE owner_id=$1 AND id=$2")
+            .bind(admin.id)
+            .bind(credential)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(verifier.len(), 45);
+    let credential_key = std::fs::read(
+        fixture
+            .app
+            .config
+            .data_dir
+            .join("keys/app-credentials-v1.key"),
+    )
+    .unwrap();
     let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
     let raw = message(&admin.email);
     let (id, _) = fixture
@@ -878,6 +1184,12 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
             entry.read_to_end(&mut bytes).unwrap();
             std::fs::write(&dump, bytes).unwrap();
         }
+        if name == "keys/app-credentials-v1.key" {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, credential_key);
+            assert_eq!(entry.header().mode().unwrap() & 0o777, 0o600);
+        }
         names.push(name);
     }
     for required in [
@@ -886,6 +1198,7 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         "manifest.json",
         "tls/certificate.pem",
         "tls/private-key.pem",
+        "keys/app-credentials-v1.key",
     ] {
         assert!(names.iter().any(|name| name == required));
     }
@@ -932,6 +1245,17 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     .await
     .unwrap();
     assert_eq!(stored, raw);
+    let restored_verifier: Vec<u8> =
+        sqlx::query_scalar("SELECT ntlm_verifier FROM app_passwords WHERE owner_id=$1 AND id=$2")
+            .bind(admin.id)
+            .bind(credential)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        restored_verifier, verifier,
+        "the encrypted credential and its exact encryption key must survive together"
+    );
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE {restored} WITH (FORCE)"
@@ -1357,6 +1681,7 @@ async fn authentication_abuse_is_peer_scoped_and_slow_downloads_retain_their_mem
             .extension(Transport {
                 peer: "192.0.2.2:40000".parse().unwrap(),
                 secure: true,
+                channel_binding: None,
             })
             .body(Body::empty())
             .unwrap()
@@ -1767,7 +2092,7 @@ async fn dav_http_works_with_an_independent_https_xml_client() {
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let wire=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await.unwrap();let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true}).await;});}
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let wire=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await.unwrap();let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true,channel_binding:None}).await;});}
                 _=connections.join_next(),if !connections.is_empty()=>{}
             }
         }
@@ -1931,7 +2256,7 @@ async fn jmap_works_with_an_independent_https_json_client() {
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let wire=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await.unwrap();let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true}).await;});}
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let wire=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await.unwrap();let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true,channel_binding:None}).await;});}
                 _=connections.join_next(),if !connections.is_empty()=>{}
             }
         }

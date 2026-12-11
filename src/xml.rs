@@ -130,6 +130,9 @@ fn legal(character: char) -> bool {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Node> {
+    parse_with_budget(bytes, 32 * 1024 * 1024)
+}
+pub(crate) fn parse_with_budget(bytes: &[u8], maximum: usize) -> Result<Node> {
     let input = std::str::from_utf8(bytes).context("XML must be UTF-8")?;
     ensure!(input.chars().all(legal), "illegal XML character");
     let mut reader = NsReader::from_str(input);
@@ -138,7 +141,7 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
     let mut stack: Vec<Node> = Vec::new();
     let mut root = None;
     let mut nodes = 0;
-    let mut allocation = 0usize;
+    let mut allocation = (0usize, maximum);
     let mut declaration_seen = false;
     let mut content_seen = false;
     loop {
@@ -273,14 +276,12 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
     root.context("XML document has no root element")
 }
 
-fn charge(allocated: &mut usize, bytes: usize) -> Result<()> {
-    *allocated = allocated
+fn charge(allocated: &mut (usize, usize), bytes: usize) -> Result<()> {
+    allocated.0 = allocated
+        .0
         .checked_add(bytes)
         .context("XML allocation overflow")?;
-    ensure!(
-        *allocated <= 32 * 1024 * 1024,
-        "XML allocation budget exceeded"
-    );
+    ensure!(allocated.0 <= allocated.1, "XML allocation budget exceeded");
     Ok(())
 }
 

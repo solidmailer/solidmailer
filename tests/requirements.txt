@@ -1,2 +1,6 @@
 dkimpy==1.1.8
 dnspython==2.9.2
+pyspnego==0.13.0
+cryptography==51.0.1
+cffi==2.1.1
+pycparser==3.12

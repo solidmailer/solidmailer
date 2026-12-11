@@ -27,7 +27,11 @@ queries, synchronization, conditional writes and locking. Independent JMAP tests
 cover session discovery, MIME and blobs, mailbox/message queries and mutations,
 thread reads, state changes, event streams and account isolation. JMAP submission
 also passes local/queued delivery, independent SMTP outcome, source-deletion,
-sender/recipient authorization and Sent-folder follow-up checks. The web interfaces,
-Exchange interoperability and the complete prepublication review remain pending.
+sender/recipient authorization and Sent-folder follow-up checks. The embedded web
+panel and webmail pass real Chromium desktop/mobile workflows and message-rendering
+security checks. Exchange NTLMv2, Autodiscover and initial EWS mailbox/synchronization
+operations pass independent HTTPS checks; see [Exchange status](EXCHANGE.md).
+ActiveSync, MAPI/HTTP, the classic Outlook check and the complete prepublication
+review remain pending.
 A support matrix with exact tested clients and known limits will accompany the
 reviewed release.

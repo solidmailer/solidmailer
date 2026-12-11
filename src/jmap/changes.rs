@@ -14,6 +14,14 @@ pub async fn changes(app: &App, user: &User, entity: &str, args: &Value) -> Resu
     let mut tx = snapshot(app, user.id).await?;
     let newest = current(&mut tx, user.id, entity).await?;
     let sequence = sequence(user.id, entity, since, newest)?;
+    let floor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT floor_seq FROM entity_states WHERE owner_id=$1 AND entity=$2),0)",
+    )
+    .bind(user.id)
+    .bind(entity)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(sequence >= floor, fail("cannotCalculateChanges"));
     let mut rows:Vec<(i64,String,String)>=sqlx::query_as("SELECT seq,object_id,operation FROM changes WHERE owner_id=$1 AND entity=$2 AND seq>$3 AND seq<=$4 ORDER BY seq LIMIT $5")
         .bind(user.id).bind(entity).bind(sequence).bind(newest).bind(limit as i64+1).fetch_all(&mut *tx).await?;
     let more = rows.len() > limit;

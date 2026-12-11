@@ -44,9 +44,13 @@ done
 [ "$(id -u)" = 0 ] || fail 'Run this installer as root'
 [ ! -e /etc/solidmailer/config.toml ] || fail 'solidMailer is already configured. Use solidmailer update.'
 for sm_existing in /etc/solidmailer /var/lib/solidmailer; do
-    [ ! -e "$sm_existing" ] && [ ! -L "$sm_existing" ] || fail "Existing state at $sm_existing must be reviewed before a fresh installation";
+    if [ -e "$sm_existing" ] || [ -L "$sm_existing" ]; then
+        fail "Existing state at $sm_existing must be reviewed before a fresh installation"
+    fi
 done
-[ ! -e /usr/local/bin/solidmailer ] && [ ! -L /usr/local/bin/solidmailer ] || fail '/usr/local/bin/solidmailer already exists'
+if [ -e /usr/local/bin/solidmailer ] || [ -L /usr/local/bin/solidmailer ]; then
+    fail '/usr/local/bin/solidmailer already exists'
+fi
 [ -r /etc/os-release ] || fail 'Cannot identify this Linux distribution'
 # /etc/os-release is supplied by the operating system and controlled by root.
 # shellcheck disable=SC1091

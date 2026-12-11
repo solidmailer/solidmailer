@@ -99,7 +99,7 @@ pub fn error(error: anyhow::Error) -> Value {
         object.insert("type".into(), fault.kind.into());
         return Value::Object(object);
     }
-    let kind = match error.downcast_ref::<CoreError>() {
+    let kind = match crate::core::classify_error(&error) {
         Some(CoreError::NotFound) => "notFound",
         Some(CoreError::Forbidden | CoreError::Unauthorized) => "forbidden",
         Some(CoreError::Quota) => "overQuota",
@@ -168,10 +168,10 @@ pub fn sequence(owner: Uuid, entity: &str, state_value: &str, current: i64) -> R
 }
 pub async fn current(tx: &mut Transaction<'_, Postgres>, owner: Uuid, entity: &str) -> Result<i64> {
     if entity == "EmailDelivery" {
-        return Ok(sqlx::query_scalar("SELECT COALESCE(max(seq),0)::bigint FROM changes WHERE owner_id=$1 AND entity='Email' AND operation='created'").bind(owner).fetch_one(&mut **tx).await?);
+        return Ok(sqlx::query_scalar("SELECT COALESCE((SELECT created_seq FROM entity_states WHERE owner_id=$1 AND entity='Email'),0)").bind(owner).fetch_one(&mut **tx).await?);
     }
     Ok(sqlx::query_scalar(
-        "SELECT COALESCE(max(seq),0)::bigint FROM changes WHERE owner_id=$1 AND entity=$2",
+        "SELECT COALESCE((SELECT current_seq FROM entity_states WHERE owner_id=$1 AND entity=$2),0)",
     )
     .bind(owner)
     .bind(entity)

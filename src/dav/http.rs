@@ -95,7 +95,7 @@ fn failure(error: anyhow::Error) -> Response {
             DavError::UidConflict(_) => StatusCode::FORBIDDEN,
         }
     } else {
-        match error.downcast_ref::<CoreError>() {
+        match crate::core::classify_error(&error) {
             Some(CoreError::Unauthorized) => StatusCode::UNAUTHORIZED,
             Some(CoreError::Forbidden) => StatusCode::FORBIDDEN,
             Some(CoreError::NotFound) => StatusCode::NOT_FOUND,

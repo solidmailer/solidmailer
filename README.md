@@ -53,6 +53,8 @@ the backup test restores PostgreSQL data and checks the stored message bytes.
 Chromium exercises first-run setup, account administration, webmail, attachments,
 cross-account authorization, hostile HTML isolation and mobile navigation.
 See [browser development](docs/BROWSER.md) for its testing and rendering policy.
+The independent Exchange client checks NTLMv2 and native EWS mailbox operations;
+see [Exchange development status](docs/EXCHANGE.md) for the remaining client gates.
 
 Release packaging uses `scripts/package-release.py`. Official Linux binaries must
 be static for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Publication

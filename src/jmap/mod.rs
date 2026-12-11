@@ -5,6 +5,7 @@ mod email_store;
 mod emails;
 mod events;
 mod identity;
+pub(crate) mod interop;
 mod json_budget;
 mod mailbox_query;
 mod mailbox_set;

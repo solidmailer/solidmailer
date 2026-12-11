@@ -138,9 +138,10 @@ async fn listen(
                     let _peer_permit=peer_permit;
                     let outcome=async {
                         let mut wire=Wire::plain(stream,peer);
-                        if matches!(protocol,Protocol::Https|Protocol::Smtps|Protocol::Imaps|Protocol::Pop3s){wire=wire.upgrade(tls.server_config(matches!(protocol,Protocol::Https)).await).await?;}
+                        let mut channel_binding=None;
+                        if matches!(protocol,Protocol::Https|Protocol::Smtps|Protocol::Imaps|Protocol::Pop3s){let (parameters,binding)=tls.server_parameters(matches!(protocol,Protocol::Https)).await;channel_binding=binding;wire=wire.upgrade(parameters).await?;}
                         match protocol {
-                            Protocol::Http|Protocol::Https|Protocol::Acme=>serve_http(wire.reader.into_inner(),router,Transport{peer,secure:matches!(protocol,Protocol::Https)}).await,
+                            Protocol::Http|Protocol::Https|Protocol::Acme=>serve_http(wire.reader.into_inner(),router,Transport{peer,secure:matches!(protocol,Protocol::Https),channel_binding}).await,
                             Protocol::Smtp|Protocol::Submission|Protocol::Smtps=>protocols::smtp::connection(app,tls,wire,!matches!(protocol,Protocol::Smtp)).await,
                             Protocol::Imap|Protocol::Imaps=>protocols::imap::connection(app,tls,wire).await,
                             Protocol::Pop3|Protocol::Pop3s=>protocols::pop3::connection(app,tls,wire).await,
@@ -157,8 +158,10 @@ async fn listen(
 }
 
 pub async fn serve_http(stream: BoxConnection, router: Router, transport: Transport) -> Result<()> {
+    let authentication = Arc::new(crate::exchange::Connection::default());
     let service = service_fn(move |mut request: Request<Incoming>| {
         request.extensions_mut().insert(transport);
+        request.extensions_mut().insert(authentication.clone());
         let router = router.clone();
         async move { router.oneshot(request.map(Body::new)).await }
     });
@@ -222,6 +225,7 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;
+            crate::exchange::collect(&app).await?;
             sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.collect_blobs().await?;

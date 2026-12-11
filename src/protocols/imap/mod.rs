@@ -112,7 +112,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                     .await?
             }
             Err(error) => {
-                let response = match error.downcast_ref::<CoreError>() {
+                let response = match crate::core::classify_error(&error) {
                     Some(CoreError::Unauthorized) => {
                         "NO [AUTHENTICATIONFAILED] Authentication failed"
                     }
