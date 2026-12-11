@@ -1,0 +1,211 @@
+import { Component, useEffect, useState } from 'react';
+import type { ErrorInfo, ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { api, RequestError } from './api';
+import type { User } from './api';
+import { Authentication } from './auth';
+import { Mail } from './mail';
+import { Admin } from './admin';
+import { AccountSettings } from './settings';
+import { Brand, Icon, Loading, Notice } from './ui';
+import './style.css';
+
+interface Status {
+  configured: boolean;
+  hostname: string;
+  version: string;
+}
+function App() {
+  const [status, setStatus] = useState<Status>();
+  const [user, setUser] = useState<User | null>();
+  const [error, setError] = useState('');
+  const [route, setRoute] = useState(location.hash.slice(1) || 'mail');
+  const [toast, setToast] = useState<{ message: string; error: boolean }>();
+  const notify = (message: string, error = false) => setToast({ message, error });
+  async function load() {
+    setError('');
+    try {
+      const result = await api<Status>('/api/status');
+      setStatus(result);
+      if (!result.configured) {
+        setUser(null);
+        return;
+      }
+      try {
+        setUser(await api<User>('/api/me'));
+      } catch (reason) {
+        if (reason instanceof RequestError && reason.status === 401) setUser(null);
+        else throw reason;
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The server is unavailable.');
+    }
+  }
+  useEffect(() => {
+    const hash = () => setRoute(location.hash.slice(1) || 'mail');
+    const expired = () => {
+      setToast(undefined);
+      setUser(null);
+    };
+    window.addEventListener('hashchange', hash);
+    window.addEventListener('solidmailer:unauthorized', expired);
+    void load();
+    const timer = setInterval(() => {
+      void api<User>('/api/me')
+        .then(setUser)
+        .catch(() => undefined);
+    }, 60000);
+    return () => {
+      window.removeEventListener('hashchange', hash);
+      window.removeEventListener('solidmailer:unauthorized', expired);
+      clearInterval(timer);
+    };
+  }, []);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(undefined), toast.error ? 20000 : 8000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+  const page = route.split('/')[0];
+  const administration = user?.role === 'admin' && page === 'admin';
+  return (
+    <>
+      {error ? (
+        <div className="boot">
+          <Brand />
+          <Notice error>{error}</Notice>
+          <button className="button" onClick={() => void load()}>
+            Reconnect
+          </button>
+        </div>
+      ) : !status || user === undefined ? (
+        <div className="boot">
+          <Brand />
+          <Loading>Connecting to your server…</Loading>
+        </div>
+      ) : !status.configured || !user ? (
+        <Authentication
+          setup={!status.configured}
+          ready={(account) => {
+            setUser(account);
+            setStatus({ ...status, configured: true });
+            void api<Status>('/api/status')
+              .then(setStatus)
+              .catch(() => undefined);
+            location.hash = 'mail';
+          }}
+        />
+      ) : (
+        <div className="workspace">
+          <aside className="rail">
+            <a className="rail-brand" href="#mail" aria-label="solidMailer home">
+              <img src="/assets/mark.svg" alt="solidMailer" />
+            </a>
+            <nav aria-label="Workspace">
+              <a href="#mail" className={!administration && page !== 'settings' ? 'active' : ''}>
+                <Icon name="mail" size={23} />
+                <span>Mail</span>
+              </a>
+              {user.role === 'admin' && (
+                <a href="#admin/overview" className={administration ? 'active' : ''}>
+                  <Icon name="grid" size={23} />
+                  <span>Admin</span>
+                </a>
+              )}
+              <a href="#settings" className={page === 'settings' ? 'active' : ''}>
+                <Icon name="settings" size={23} />
+                <span>Account</span>
+              </a>
+            </nav>
+            <div className="rail-bottom">
+              <span className="avatar" title={user.email}>
+                {(user.display_name || user.email).slice(0, 1).toUpperCase()}
+              </span>
+              <button
+                className="icon-button"
+                aria-label="Sign out"
+                onClick={async () => {
+                  try {
+                    await api('/api/logout', 'POST');
+                    setToast(undefined);
+                    setUser(null);
+                  } catch (reason) {
+                    notify(reason instanceof Error ? reason.message : 'Sign out failed.', true);
+                  }
+                }}
+              >
+                <Icon name="logout" size={20} />
+              </button>
+              <small>v{status.version}</small>
+            </div>
+          </aside>
+          <div className="workspace-main">
+            <header className="app-header">
+              <Brand />
+              <span className="server-label">
+                <span className="status-dot" />
+                {status.hostname}
+              </span>
+              <a href="#settings" className="account-label">
+                {user.display_name || user.email}
+              </a>
+            </header>
+            <main className="app-main">
+              {administration ? (
+                <Admin section={route.split('/')[1] || 'overview'} notify={notify} />
+              ) : page === 'settings' ? (
+                <AccountSettings user={user} notify={notify} signedOut={() => setUser(null)} />
+              ) : (
+                <Mail user={user} notify={notify} />
+              )}
+            </main>
+          </div>
+        </div>
+      )}
+      {toast && (
+        <div
+          className={`toast ${toast.error ? 'toast-error' : ''}`}
+          role={toast.error ? 'alert' : 'status'}
+        >
+          <Icon name={toast.error ? 'shield' : 'check'} size={18} />
+          <span>{toast.message}</span>
+          <button
+            className="icon-button"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(undefined)}
+          >
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    /* Message and credential data must not be logged. */
+  }
+  render() {
+    return this.state.failed ? (
+      <main className="boot">
+        <Brand />
+        <h1>The panel could not display this page.</h1>
+        <p>Your mail remains on the server.</p>
+        <button className="button primary" onClick={() => location.reload()}>
+          Reload panel
+        </button>
+      </main>
+    ) : (
+      this.props.children
+    );
+  }
+}
+createRoot(document.getElementById('root')!).render(
+  <Boundary>
+    <App />
+  </Boundary>,
+);

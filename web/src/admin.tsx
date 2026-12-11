@@ -1,0 +1,409 @@
+import { useEffect, useState } from 'react';
+import { api, bytes, date } from './api';
+import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from './ui';
+import { AdminUsers } from './admin-users';
+import { AdminAliases, AdminDomains } from './admin-domains';
+interface Settings {
+  hostname: string;
+  primary_domain: string;
+  acme_email: string;
+  tls_mode: string;
+  tls_status: string;
+  tls_error: string | null;
+}
+interface Overview {
+  settings: Settings;
+  certificate: { names: string[]; issuer: string; not_after: number };
+  users: number;
+  messages: number;
+  queued: number;
+  mail_bytes: number;
+  version: string;
+}
+interface QueueItem {
+  id: string;
+  from: string;
+  recipient: string;
+  status: string;
+  attempts: number;
+  error: string | null;
+  next_attempt: string;
+  created_at: string;
+}
+const navigation = [
+  ['overview', 'grid', 'Overview'],
+  ['users', 'users', 'Accounts'],
+  ['domains', 'globe', 'Domains'],
+  ['aliases', 'link', 'Aliases'],
+  ['queue', 'send', 'Delivery queue'],
+  ['security', 'shield', 'Security'],
+  ['updates', 'refresh', 'Updates'],
+];
+export function Admin({
+  section,
+  notify,
+}: {
+  section: string;
+  notify: (message: string, error?: boolean) => void;
+}) {
+  const [epoch, setEpoch] = useState(0);
+  const data = useLoad(() => api<Overview>('/api/admin/overview'), [epoch]);
+  useEffect(() => {
+    if (section !== 'overview') return;
+    const timer = setInterval(() => setEpoch((value) => value + 1), 30000);
+    return () => clearInterval(timer);
+  }, [section]);
+  return (
+    <section className="section-layout">
+      <aside className="section-nav">
+        <span className="eyebrow">YOUR SERVER</span>
+        <h2>Administration</h2>
+        <nav aria-label="Administration">
+          {navigation.map(([id, icon, name]) => (
+            <a key={id} href={`#admin/${id}`} className={section === id ? 'active' : ''}>
+              <Icon name={icon} size={18} />
+              {name}
+            </a>
+          ))}
+        </nav>
+      </aside>
+      <div className="section-content">
+        {data.error && <Notice error>{data.error}</Notice>}
+        {section === 'users' ? (
+          <AdminUsers notify={notify} />
+        ) : section === 'domains' ? (
+          <AdminDomains
+            hostname={data.data?.settings.hostname || location.hostname}
+            notify={notify}
+          />
+        ) : section === 'aliases' ? (
+          <AdminAliases notify={notify} />
+        ) : section === 'queue' ? (
+          <Queue notify={notify} />
+        ) : section === 'security' ? (
+          data.data && (
+            <Security
+              settings={data.data.settings}
+              certificate={data.data.certificate}
+              saved={() => {
+                setEpoch(epoch + 1);
+                notify('Security settings saved.');
+              }}
+            />
+          )
+        ) : section === 'updates' ? (
+          <>
+            <div className="section-heading">
+              <div>
+                <h1>Updates</h1>
+                <p>Keep your server on a reviewed release.</p>
+              </div>
+            </div>
+            <section className="card">
+              <Icon name="refresh" size={28} />
+              <h2>solidMailer {data.data?.version}</h2>
+              <p>
+                The server CLI installs signed releases from the official GitHub repository, creates
+                a backup and checks the new service.
+              </p>
+              <p>Run this command on your server to update:</p>
+              <pre className="command">sudo solidmailer update</pre>
+              <a
+                className="button"
+                href="https://github.com/solidmailer/solidmailer/releases"
+                target="_blank"
+                rel="noreferrer"
+              >
+                View GitHub releases
+                <Icon name="chevron" size={16} />
+              </a>
+            </section>
+          </>
+        ) : data.loading && !data.data ? (
+          <Loading />
+        ) : (
+          data.data && <OverviewPanel data={data.data} />
+        )}
+      </div>
+    </section>
+  );
+}
+function OverviewPanel({ data }: { data: Overview }) {
+  return (
+    <>
+      <div className="section-heading">
+        <div>
+          <span className="eyebrow">SERVER OVERVIEW</span>
+          <h1>A clear view of your mail.</h1>
+          <p>{data.settings.hostname}</p>
+        </div>
+        <span className="pill positive">
+          <span className="status-dot" />
+          Connected
+        </span>
+      </div>
+      <div className="stats-grid">
+        {[
+          ['users', 'Accounts', data.users],
+          ['mail', 'Messages', data.messages],
+          ['send', 'Queued', data.queued],
+          ['archive', 'Mail stored', bytes(data.mail_bytes)],
+        ].map(([icon, label, value]) => (
+          <section className="stat card" key={label}>
+            <Icon name={String(icon)} />
+            <span>{label}</span>
+            <strong>{value}</strong>
+          </section>
+        ))}
+      </div>
+      <div className="overview-grid">
+        <section className="card">
+          <div className="card-heading">
+            <Icon name="shield" />
+            <h2>Certificate</h2>
+            <span className={`pill ${data.settings.tls_status === 'ready' ? 'positive' : ''}`}>
+              {data.settings.tls_status}
+            </span>
+          </div>
+          <dl className="details">
+            <dt>Hostname</dt>
+            <dd>{data.settings.hostname}</dd>
+            <dt>Mode</dt>
+            <dd>
+              {data.settings.tls_mode === 'automatic' ? 'Automatic renewal' : 'Manual certificate'}
+            </dd>
+            <dt>Expires</dt>
+            <dd>{date(new Date(data.certificate.not_after * 1000).toISOString())}</dd>
+            <dt>Issuer</dt>
+            <dd>{data.certificate.issuer}</dd>
+          </dl>
+          {data.settings.tls_error && <Notice error>{data.settings.tls_error}</Notice>}
+          <a className="text-button" href="#admin/security">
+            Manage security
+            <Icon name="chevron" size={15} />
+          </a>
+        </section>
+        <section className="card">
+          <div className="card-heading">
+            <Icon name="globe" />
+            <h2>Your server identity</h2>
+          </div>
+          <dl className="details">
+            <dt>Mail domain</dt>
+            <dd>{data.settings.primary_domain}</dd>
+            <dt>Certificate contact</dt>
+            <dd>{data.settings.acme_email}</dd>
+            <dt>Version</dt>
+            <dd>{data.version}</dd>
+          </dl>
+          <a className="text-button" href="#admin/domains">
+            View domains and DNS
+            <Icon name="chevron" size={15} />
+          </a>
+        </section>
+      </div>
+    </>
+  );
+}
+function Security({
+  settings,
+  certificate,
+  saved,
+}: {
+  settings: Settings;
+  certificate: Overview['certificate'];
+  saved: () => void;
+}) {
+  const [automatic, setAutomatic] = useState(settings.tls_mode === 'automatic');
+  return (
+    <>
+      <div className="section-heading">
+        <div>
+          <h1>Security</h1>
+          <p>Server identity, trusted TLS and certificate renewal.</p>
+        </div>
+      </div>
+      {settings.tls_error && <Notice error>{settings.tls_error}</Notice>}
+      <div className="settings-grid">
+        <section className="card">
+          <h2>Identity & renewal</h2>
+          <ActionForm
+            action={async (data) => {
+              await api('/api/admin/identity', 'PUT', {
+                hostname: text(data, 'hostname'),
+                acme_email: text(data, 'email'),
+                tls_mode: automatic ? 'automatic' : 'manual',
+                accept_acme_terms: data.get('terms') === 'on',
+              });
+            }}
+            done={saved}
+          >
+            <Field label="Server hostname">
+              <input name="hostname" defaultValue={settings.hostname} required />
+            </Field>
+            <Field label="Certificate contact email">
+              <input name="email" type="email" defaultValue={settings.acme_email} required />
+            </Field>
+            <Field label="Certificate mode">
+              <select
+                value={automatic ? 'automatic' : 'manual'}
+                onChange={(event) => setAutomatic(event.target.value === 'automatic')}
+              >
+                <option value="automatic">Automatic · Let’s Encrypt</option>
+                <option value="manual">Manual</option>
+              </select>
+            </Field>
+            {automatic && (
+              <>
+                <p className="hint">
+                  The hostname must point to this server. Automatic HTTP validation needs public TCP
+                  port 80.
+                </p>
+                <label className="checkbox">
+                  <input name="terms" type="checkbox" required />I accept the{' '}
+                  <a href="https://letsencrypt.org/repository/" target="_blank" rel="noreferrer">
+                    Let’s Encrypt terms
+                  </a>
+                  .
+                </label>
+              </>
+            )}
+          </ActionForm>
+        </section>
+        <section className="card">
+          <h2>Current certificate</h2>
+          <dl className="details">
+            <dt>Status</dt>
+            <dd>{settings.tls_status}</dd>
+            <dt>Names</dt>
+            <dd>{certificate.names.join(', ')}</dd>
+            <dt>Expires</dt>
+            <dd>{date(new Date(certificate.not_after * 1000).toISOString())}</dd>
+            <dt>Issuer</dt>
+            <dd>{certificate.issuer}</dd>
+          </dl>
+          <p className="hint">
+            Clients must trust the certificate issuer and its names must include the hostname they
+            connect to.
+          </p>
+        </section>
+      </div>
+      <section className="card">
+        <h2>Install a certificate</h2>
+        <p className="muted">
+          Upload a PEM certificate chain and its matching private key. This switches certificate
+          management to manual mode.
+        </p>
+        <ActionForm
+          action={async (data) => {
+            await api('/api/admin/tls', 'POST', {
+              certificate: String(data.get('certificate') || ''),
+              private_key: String(data.get('key') || ''),
+            });
+          }}
+          done={saved}
+          submit="Install certificate"
+        >
+          <div className="form-grid">
+            <Field label="Certificate chain (PEM)">
+              <textarea
+                name="certificate"
+                required
+                rows={7}
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </Field>
+            <Field label="Private key (PEM)">
+              <textarea name="key" required rows={7} spellCheck={false} autoComplete="off" />
+            </Field>
+          </div>
+        </ActionForm>
+      </section>
+    </>
+  );
+}
+function Queue({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [epoch, setEpoch] = useState(0);
+  const data = useLoad(() => api<QueueItem[]>('/api/admin/queue'), [epoch]);
+  return (
+    <>
+      <div className="section-heading">
+        <div>
+          <h1>Delivery queue</h1>
+          <p>Recent outgoing deliveries and scheduled retries.</p>
+        </div>
+        <button className="button" onClick={() => setEpoch(epoch + 1)}>
+          <Icon name="refresh" size={17} />
+          Refresh
+        </button>
+      </div>
+      {data.error && <Notice error>{data.error}</Notice>}
+      {data.loading ? (
+        <Loading />
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Recipient</th>
+                <th>Status</th>
+                <th>Attempts</th>
+                <th>Next attempt / detail</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {data.data?.map((item) => (
+                <tr key={item.id}>
+                  <td>
+                    <strong>{item.recipient}</strong>
+                    <small>From {item.from || '(return address empty)'}</small>
+                  </td>
+                  <td>
+                    <span
+                      className={`pill ${item.status === 'delivered' ? 'positive' : item.status === 'failed' ? 'negative' : ''}`}
+                    >
+                      {item.status}
+                    </span>
+                  </td>
+                  <td>{item.attempts}</td>
+                  <td>
+                    <span>
+                      {item.status === 'pending' ? date(item.next_attempt) : date(item.created_at)}
+                    </span>
+                    {item.error && <small className="queue-error">{item.error}</small>}
+                  </td>
+                  <td>
+                    {item.status === 'pending' && (
+                      <button
+                        className="text-button"
+                        onClick={async () => {
+                          try {
+                            await api(`/api/admin/queue/${item.id}/retry`, 'POST');
+                            setEpoch(epoch + 1);
+                            notify('Retry scheduled.');
+                          } catch (reason) {
+                            notify(
+                              reason instanceof Error
+                                ? reason.message
+                                : 'The retry could not be scheduled.',
+                              true,
+                            );
+                          }
+                        }}
+                      >
+                        Retry now
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!data.data?.length && <Empty icon="send" title="Nothing waiting here." />}
+        </div>
+      )}
+    </>
+  );
+}

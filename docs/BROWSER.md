@@ -1,0 +1,42 @@
+# Browser application
+
+The TypeScript and React client in `web/` builds with Vite. Its HTML, JavaScript,
+stylesheet and icon are embedded into the Rust server. There is no separate
+frontend service, CDN, runtime package manager or external font dependency.
+
+Build with `pnpm --dir web install --frozen-lockfile --ignore-scripts` followed by
+`pnpm --dir web build`, then compile Rust. Run `pnpm --dir web format:check` to
+check source formatting. Build tools and dependencies are pinned in the lockfile.
+
+The client uses the Rust management API for setup, accounts, aliases, domains,
+certificates, queue retries, passwords and credentials. Webmail and sender
+preferences use JMAP. SMTP and JMAP submission share the same transactional
+delivery and queue operations. Saving a draft and submitting it are separate
+operations, and a failed Sent-folder follow-up never triggers an automatic resend.
+
+Authentication uses a Secure, HttpOnly, SameSite=Strict cookie. Credentials are
+never written to browser storage. Generated app credentials appear once and are
+cleared when their dialog closes. Server-side authorization remains authoritative
+for every API call; administrator views are also hidden from ordinary users.
+
+Message strings are escaped by React. Formatted messages pass through DOMPurify
+and an opaque-origin sandboxed iframe, with scripts, forms, embeds, meta redirects
+and unsafe links removed. The frame cannot read the parent panel. Its content
+security policy blocks network access and external images by default; enabling
+external images is an explicit per-message choice. Owned inline-image blobs are
+limited in count and total size. Attachments use authenticated downloads with an
+attachment disposition and a restrictive response policy.
+
+The ignored `web_panel_works_in_a_real_browser` integration test launches a fresh
+HTTPS fixture and drives Chromium. It creates a server through the setup wizard,
+adds an account and alias, reads DNS guidance, saves and edits a draft, delivers
+an attachment, signs in as the recipient, tests administrator isolation and
+imports hostile HTML. Tracking requests are intercepted so they never leave the
+test machine. The test verifies sandbox isolation and mobile navigation.
+
+Set `SOLIDMAILER_TEST_DATABASE_URL` to an isolated PostgreSQL server and install
+Playwright Chromium with `pnpm --dir web exec playwright install --with-deps chromium`.
+Then run `cargo test --test core web_panel_works_in_a_real_browser -- --ignored`.
+`SOLIDMAILER_BROWSER_ARTIFACTS` optionally selects a private screenshot/download
+directory. The default is ignored `web/test-results/`. Test credentials arrive
+over standard input and apply only to the disposable test database.

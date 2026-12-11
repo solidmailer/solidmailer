@@ -15,6 +15,66 @@ struct Fixture {
     _directory: tempfile::TempDir,
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL, Node.js and the Playwright Chromium browser"]
+async fn web_panel_works_in_a_real_browser() {
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    use tokio::io::AsyncWriteExt;
+    let fixture = Fixture::new().await;
+    let token =
+        std::fs::read_to_string(fixture.app.config.data_dir.join("bootstrap-token")).unwrap();
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: fixture.app.clone(),
+        tls: tls.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move {if let Ok(wire)=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await {let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport {peer,secure:true}).await;}});}
+                _=connections.join_next(),if !connections.is_empty()=>{}
+            }
+        }
+    });
+    let mut child = tokio::process::Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/web/tests/panel.mjs"))
+        .arg(port.to_string())
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/web"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"token":token.trim(),"adminPassword":"correct browser admin password","userPassword":"correct browser user password"});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(240),
+        child.wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.close().await;
+}
+
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("SOLIDMAILER_TEST_DATABASE_URL")

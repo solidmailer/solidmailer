@@ -75,6 +75,9 @@ def main():
         output.extend([f"\nRust license text: {path.name}\n\n", path.read_text(), "\n"])
     output.extend(["\nMUSL C RUNTIME\n==============\n", args.musl_notice.read_text(), "\n"])
     output.extend(["\nUNICODE DATA\n============\n", (REPO / "docs/licenses/UNICODE.txt").read_text(), "\n"])
+    frontend = REPO / "web/THIRD-PARTY-NOTICES.txt"
+    if frontend.is_file():
+        output.extend(["\nBROWSER APPLICATION\n===================\n", frontend.read_text(), "\n"])
     text = "".join(output)
     text = "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
     if "/root/solidmailer/" in text:

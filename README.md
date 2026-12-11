@@ -25,20 +25,34 @@ are configured through the browser after the initial installation. The CLI updat
 verifies an Ed25519-signed manifest, creates a backup and activates a versioned
 binary with a health check and a compatible fallback.
 
-For development, install Rust 1.100.1, the native build prerequisites and PostgreSQL
-19. Build with `cargo build`. Unit tests run with `cargo test --lib`. Integration
-tests require a disposable PostgreSQL server and a database role allowed to create
-test databases:
+For development, install Rust 1.100.1, Node.js 26, pnpm 12.29.0, the native build
+prerequisites and PostgreSQL 19. Build the browser application before compiling
+Rust; its assets are embedded in the resulting binary. Node.js is a build tool
+and is not required on an installed server.
+
+```sh
+pnpm --dir web install --frozen-lockfile --ignore-scripts
+pnpm --dir web build
+cargo build --locked
+```
+
+Unit tests run with `cargo test --lib`. Integration tests require a disposable
+PostgreSQL server, a matching `pg_dump` client and a database role allowed to create
+test databases. The full suite also uses Node.js, Playwright Chromium and the
+pinned Python dependencies in `tests/requirements.txt`:
 
 ```sh
 export SOLIDMAILER_TEST_DATABASE_URL='postgresql://test_user:password@127.0.0.1/maintenance'
+pnpm --dir web exec playwright install --with-deps chromium
 cargo test --test core -- --ignored --test-threads=2
 ```
 
 These tests create and drop uniquely named databases. Use a dedicated test server.
 Independent Python standard-library clients exercise native mail, DAV and JMAP;
 the backup test restores PostgreSQL data and checks the stored message bytes.
-DKIM verification uses the pinned Python dependencies in `tests/requirements.txt`.
+Chromium exercises first-run setup, account administration, webmail, attachments,
+cross-account authorization, hostile HTML isolation and mobile navigation.
+See [browser development](docs/BROWSER.md) for its testing and rendering policy.
 
 Release packaging uses `scripts/package-release.py`. Official Linux binaries must
 be static for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Publication
@@ -48,7 +62,8 @@ installation script. Signing keys remain outside the repository.
 Dependency and runtime attributions are included in `THIRD-PARTY-NOTICES.txt` and
 every release archive. Regenerate Rust notices using cargo-about 0.9.3 with
 `about.toml`, then run `scripts/generate-notices.py` with its JSON report and the
-pinned toolchain. The frontend dependency notices will be included when added.
+pinned toolchain. The browser build generates its own dependency notices, which
+are included in the combined release notices.
 
 The MIME parser includes a small, attributed [source patch](vendor/mail-parser/SOLIDMAILER-PATCH.md)
 to enforce header allocation limits before decoding untrusted input. Message

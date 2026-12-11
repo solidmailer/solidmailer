@@ -2,6 +2,7 @@
 /dist/
 /web/node_modules/
 /web/dist/
+/web/test-results/
 /.env
 /.env.*
 *.pem
@@ -15,3 +16,5 @@
 *.pid
 __pycache__/
 *.pyc
+/.ci-venv/
+/.ci-browsers/

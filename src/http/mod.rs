@@ -206,6 +206,7 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
 pub fn router(state: HttpState) -> Router {
     let limit = state.app.config.max_message_bytes + 1024 * 1024;
     Router::new()
+        .merge(crate::web::routes())
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))
@@ -394,7 +395,7 @@ async fn security(request: Request, next: Next) -> Response {
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     if !headers.contains_key("content-security-policy") {
-        headers.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"));
+        headers.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"));
     }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if secure {

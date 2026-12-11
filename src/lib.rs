@@ -21,6 +21,7 @@ pub mod server;
 pub mod storage;
 pub mod tls;
 pub mod update;
+mod web;
 pub mod xml;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

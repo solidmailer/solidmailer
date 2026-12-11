@@ -1,0 +1,122 @@
+name: Checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:19.0
+        env:
+          POSTGRES_PASSWORD: solidmailer_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      SOLIDMAILER_TEST_DATABASE_URL: postgresql://postgres:solidmailer_test@127.0.0.1:5432/postgres
+      CARGO_BUILD_JOBS: 2
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.ci-browsers
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.15.0
+          package-manager-cache: false
+      - name: Install build tools and PostgreSQL 19 client
+        run: |
+          set -eu
+          curl --fail --silent --show-error --proto '=https' --tlsv1.2 https://www.postgresql.org/media/keys/ACCC4CF8.asc --output "$RUNNER_TEMP/pgdg.asc"
+          gpg --batch --show-keys --with-colons "$RUNNER_TEMP/pgdg.asc" | python3 -c 'import sys; assert any(l.startswith("fpr:") and l.split(":")[9]=="B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" for l in sys.stdin)'
+          sudo install -m 644 "$RUNNER_TEMP/pgdg.asc" /usr/share/keyrings/solidmailer-pgdg.asc
+          sudo tee /etc/apt/sources.list.d/solidmailer-pgdg.list >/dev/null <<'EOF'
+          deb [signed-by=/usr/share/keyrings/solidmailer-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang cmake musl-tools shellcheck postgresql-client-19 python3-venv
+          echo '/usr/lib/postgresql/19/bin' >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy,rust-docs
+          npm install --global pnpm@12.29.0
+      - name: Install locked browser dependencies
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm exec playwright install --with-deps chromium
+          pnpm format:check
+          pnpm build
+      - name: Install independent DKIM verifier
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/pip install --requirement tests/requirements.txt
+          echo "SOLIDMAILER_TEST_PYTHON=$GITHUB_WORKSPACE/.ci-venv/bin/python" >> "$GITHUB_ENV"
+      - name: Source and protocol checks
+        run: |
+          cargo fmt --package solidmailer --check
+          shellcheck install.sh
+          cargo clippy --locked --all-targets
+          cargo test --locked --lib
+          cargo test --locked --test core -- --ignored --test-threads=2
+          cargo test --locked --manifest-path vendor/mail-parser/Cargo.toml --lib
+      - name: Verify published license notices
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate --offline --locked --fail --format json --output-file "$RUNNER_TEMP/licenses.json"
+          python3 scripts/generate-notices.py "$RUNNER_TEMP/licenses.json"
+          git diff --exit-code -- THIRD-PARTY-NOTICES.txt web/THIRD-PARTY-NOTICES.txt
+  static-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.15.0
+          package-manager-cache: false
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential musl-tools clang cmake pkg-config
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add "${{ matrix.target }}"
+          npm install --global pnpm@12.29.0
+          pnpm --dir web install --frozen-lockfile --ignore-scripts
+          pnpm --dir web build
+      - name: Static release binary
+        run: |
+          set -eu
+          sm_ci_suffix=$(printf '%s' '${{ matrix.target }}' | tr '[:lower:]-' '[:upper:]_')
+          export "CC_$(printf '%s' '${{ matrix.target }}' | tr '-' '_')=musl-gcc"
+          export "CARGO_TARGET_${sm_ci_suffix}_LINKER=musl-gcc"
+          cargo build --locked --release --target "${{ matrix.target }}" --bin solidmailer
+          python3 scripts/package-release.py --version 0.0.1 --asset "${{ matrix.target }}=target/${{ matrix.target }}/release/solidmailer" --output target/release-check
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: solidmailer-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/solidmailer
+          if-no-files-found: error
+          retention-days: 7
