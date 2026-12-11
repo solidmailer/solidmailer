@@ -568,7 +568,13 @@ impl Parts<'_> {
         Ok(part)
     }
 }
-pub async fn message(app: &App, user: &User, value: &Value, context: &Context) -> Result<Vec<u8>> {
+pub async fn message(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &User,
+    value: &Value,
+    context: &Context,
+) -> Result<Vec<u8>> {
     let map = object(value)?;
     const ALLOWED: &[&str] = &[
         "mailboxIds",
@@ -632,7 +638,7 @@ pub async fn message(app: &App, user: &User, value: &Value, context: &Context) -
             missing.push(id);
             continue;
         };
-        let size:Option<i64>=sqlx::query_scalar("SELECT octet_length(b.raw)::bigint FROM blobs b WHERE b.id=$2 AND (EXISTS(SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.blob_id=b.id) OR EXISTS(SELECT 1 FROM uploads u WHERE u.owner_id=$1 AND u.blob_id=b.id AND u.expires_at>now()))").bind(user.id).bind(root).fetch_optional(&app.pool).await?;
+        let size:Option<i64>=sqlx::query_scalar("SELECT octet_length(b.raw)::bigint FROM blobs b WHERE b.id=$2 AND (EXISTS(SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.blob_id=b.id) OR EXISTS(SELECT 1 FROM uploads u WHERE u.owner_id=$1 AND u.blob_id=b.id AND u.expires_at>now()))").bind(user.id).bind(root).fetch_optional(&mut **tx).await?;
         let Some(size) = size else {
             missing.push(id);
             continue;
@@ -642,7 +648,7 @@ pub async fn message(app: &App, user: &User, value: &Value, context: &Context) -
             work <= app.config.max_message_bytes.saturating_mul(8),
             fail("tooLarge")
         );
-        match mime::load_blob(app, user.id, &id).await {
+        match mime::load_blob_tx(app, tx, user.id, &id).await {
             Ok(bytes) => {
                 used = used.saturating_add(bytes.len());
                 ensure!(used <= app.config.max_message_bytes, fail("tooLarge"));
@@ -745,7 +751,9 @@ pub async fn message(app: &App, user: &User, value: &Value, context: &Context) -
             .any(|(name, _)| top.contains(&name.to_ascii_lowercase())),
         invalid(&["bodyStructure"])
     );
-    let hostname = app.settings().await?.hostname;
+    let hostname: String = sqlx::query_scalar("SELECT hostname FROM settings WHERE singleton")
+        .fetch_one(&mut **tx)
+        .await?;
     if !top.contains("message-id") {
         fields.push((
             "Message-ID".into(),
@@ -762,7 +770,9 @@ pub async fn message(app: &App, user: &User, value: &Value, context: &Context) -
         fields.push(("MIME-Version".into(), Field::Typed(Raw::new("1.0").into())));
     }
     let maximum = app.config.max_message_bytes;
+    let permit = app.cpu_permit()?;
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let _permit = permit;
         let mut output = Writer {
             bytes: Vec::new(),
             maximum,

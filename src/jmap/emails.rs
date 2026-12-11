@@ -198,16 +198,18 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     let mut list = Vec::new();
     let mut missing = Vec::new();
     let mut remaining = context.budget.saturating_sub(1024);
+    let mut memory = context.memory.saturating_sub(1024);
     for id in ids {
         if !seen.insert(id.clone()) {
             continue;
         }
         let result = if let Ok(id) = uuid(&id) {
-            stored(&mut tx, user.id, id, &options).await?
+            stored(app, &mut tx, user.id, id, &options).await?
         } else {
             None
         };
         if let Some(value) = result {
+            take_memory(&value, &mut memory)?;
             let size = encoded_size(&value, remaining)?;
             remaining -= size;
             list.push(value);
@@ -221,6 +223,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     )
 }
 async fn stored(
+    app: &App,
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     id: Uuid,
@@ -235,6 +238,24 @@ async fn stored(
     .await?;
     let Some(email) = email else { return Ok(None) };
     let memberships:Vec<(Uuid,Vec<String>)>=sqlx::query_as("SELECT mm.mailbox_id,mm.flags FROM mailbox_messages mm JOIN mailboxes mb ON mb.id=mm.mailbox_id WHERE mm.message_id=$1 AND mb.owner_id=$2 ORDER BY mm.mailbox_id").bind(id).bind(owner).fetch_all(&mut **tx).await?;
+    if options.properties.iter().all(|property| {
+        [
+            "id",
+            "blobId",
+            "threadId",
+            "mailboxIds",
+            "keywords",
+            "size",
+            "receivedAt",
+        ]
+        .contains(&property.as_str())
+    }) {
+        return Ok(Some(select(
+            &json!({"id":email.id.to_string(),"blobId":email.blob_id.to_string(),"threadId":email.thread_id.to_string(),"size":email.size,"receivedAt":mime::utc(email.received_at),"mailboxIds":memberships.iter().map(|(id,_)|(id.to_string(),true.into())).collect::<Map<String,Value>>(),"keywords":keywords(memberships.first().map(|row|row.1.as_slice()).unwrap_or_default())}),
+            &options.properties,
+        )));
+    }
+    let permit = app.cpu_permit()?;
     let raw: Vec<u8> = sqlx::query_scalar("SELECT raw FROM blobs WHERE id=$1")
         .bind(email.blob_id)
         .fetch_one(&mut **tx)
@@ -242,6 +263,7 @@ async fn stored(
     let options = options.clone();
     Ok(Some(
         tokio::task::spawn_blocking(move || -> Result<Value> {
+            let _permit = permit;
             let mut value = render(&raw, &BlobId::whole(email.blob_id), &options)?;
             value["id"] = email.id.to_string().into();
             value["threadId"] = email.thread_id.to_string().into();
@@ -328,6 +350,7 @@ pub async fn parse(app: &App, user: &User, args: &Value, context: &Context) -> R
     let mut missing = Vec::new();
     let mut bad = Vec::new();
     let mut budget = context.budget.saturating_sub(1024);
+    let mut memory = context.memory.saturating_sub(1024);
     for id in ids {
         let id = context.resolve(id.as_str().ok_or_else(|| fail("invalidArguments"))?)?;
         let raw = match mime::load_blob(app, user.id, &id).await {
@@ -342,13 +365,19 @@ pub async fn parse(app: &App, user: &User, args: &Value, context: &Context) -> R
         };
         let parent = BlobId::parse(&id)?;
         let opts = options.clone();
-        let result = tokio::task::spawn_blocking(move || render(&raw, &parent, &opts)).await?;
+        let permit = app.cpu_permit()?;
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            render(&raw, &parent, &opts)
+        })
+        .await?;
         match result {
             Ok(mut value) => {
                 for property in ["id", "threadId", "mailboxIds", "keywords", "receivedAt"] {
                     value[property] = Value::Null;
                 }
                 let value = select(&value, &options.properties);
+                take_memory(&value, &mut memory)?;
                 let size = encoded_size(&value, budget)?;
                 budget -= size;
                 parsed.insert(id, value);
@@ -362,12 +391,13 @@ pub async fn parse(app: &App, user: &User, args: &Value, context: &Context) -> R
 }
 
 pub(super) async fn projection(
+    app: &App,
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     id: Uuid,
     args: &Value,
 ) -> Result<Option<Value>> {
-    stored(tx, owner, id, &Options::new(args, false)?).await
+    stored(app, tx, owner, id, &Options::new(args, false)?).await
 }
 
 #[cfg(test)]

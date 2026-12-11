@@ -6,6 +6,7 @@ pub mod core;
 pub mod dav;
 pub mod db;
 pub mod delivery;
+mod delivery_store;
 pub mod http;
 pub mod jmap;
 pub mod limits;

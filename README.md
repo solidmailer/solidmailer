@@ -50,4 +50,9 @@ every release archive. Regenerate Rust notices using cargo-about 0.9.3 with
 `about.toml`, then run `scripts/generate-notices.py` with its JSON report and the
 pinned toolchain. The frontend dependency notices will be included when added.
 
+The MIME parser includes a small, attributed [source patch](vendor/mail-parser/SOLIDMAILER-PATCH.md)
+to enforce header allocation limits before decoding untrusted input. Message
+sizes and concurrent transfer/JSON budgets also respect the machine's memory
+limit. See [resource limits](docs/RESOURCE-LIMITS.md) for the current defaults.
+
 Licensed under [AGPL-3.0-or-later](LICENSE).

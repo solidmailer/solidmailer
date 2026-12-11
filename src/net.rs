@@ -159,3 +159,5 @@ mod tests {
         assert!(sasl_plain("!!").is_err());
     }
 }
+mod write_timeout;
+pub use write_timeout::WriteTimeout;

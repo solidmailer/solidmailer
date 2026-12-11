@@ -71,6 +71,7 @@ async fn link(
     Ok(())
 }
 pub(super) async fn insert(
+    app: &App,
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     raw: Vec<u8>,
@@ -82,7 +83,9 @@ pub(super) async fn insert(
     validate_boxes(tx, owner, boxes).await?;
     let raw = mail::canonicalize(raw).map_err(|_| fail("invalidEmail"))?;
     ensure!(raw.len() <= maximum, fail("tooLarge"));
+    let permit = app.cpu_permit()?;
     let (metadata, received, raw) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
         let received = if received.is_some() {
             received
         } else {
@@ -127,6 +130,7 @@ pub(super) async fn insert(
     )
 }
 pub(super) async fn update(
+    app: &App,
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     id: Uuid,
@@ -146,6 +150,7 @@ pub(super) async fn update(
         }
     }
     let old = emails::projection(
+        app,
         tx,
         owner,
         id,
@@ -263,7 +268,7 @@ pub async fn import(app: &App, user: &User, args: &Value, context: &mut Context)
             let flags = emails::flags(value.get("keywords").unwrap_or(&json!({})))?;
             let blob = string(value, "blobId").map_err(|_| invalid(&["blobId"]))?;
             let blob = context.resolve(blob).map_err(|_| invalid(&["blobId"]))?;
-            let raw = mime::load_blob(app, user.id, &blob)
+            let raw = mime::load_blob_tx(app, &mut item, user.id, &blob)
                 .await
                 .map_err(|failure| {
                     if matches!(
@@ -276,6 +281,7 @@ pub async fn import(app: &App, user: &User, args: &Value, context: &mut Context)
                     }
                 })?;
             insert(
+                app,
                 &mut item,
                 user.id,
                 raw,
@@ -333,8 +339,11 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
         created: context.created.clone(),
         responses: Vec::new(),
         budget: context.budget,
+        memory: context.memory,
+        projection: context.projection,
         mail: context.mail,
         submission: context.submission,
+        pending_email: None,
     };
     for (key, value) in request.create.into_iter().flatten() {
         let mut item = tx.begin().await?;
@@ -347,8 +356,9 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
             )?;
             let flags = emails::flags(value.get("keywords").unwrap_or(&json!({})))?;
             validate_boxes(&mut item, user.id, &boxes).await?;
-            let raw = super::compose::message(app, user, value, &local).await?;
+            let raw = super::compose::message(app, &mut item, user, value, &local).await?;
             insert(
+                app,
                 &mut item,
                 user.id,
                 raw,
@@ -383,7 +393,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
             let id = local.resolve(key).map_err(|_| fail("notFound"))?;
             ensure!(!destroyed.contains(&id), fail("willDestroy"));
             let id = uuid(&id).map_err(|_| fail("notFound"))?;
-            update(&mut item, user.id, id, changes, &local).await?;
+            update(app, &mut item, user.id, id, changes, &local).await?;
             Ok::<_, anyhow::Error>(id)
         }
         .await;

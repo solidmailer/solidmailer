@@ -67,6 +67,10 @@ impl<'a> Request<'a> {
             reserve += key.len() * 6;
         }
         ensure!(context.budget >= reserve, fail("requestTooLarge"));
+        ensure!(
+            context.memory >= reserve.saturating_mul(2),
+            fail("requestTooLarge")
+        );
         Ok(Self {
             create,
             update,
@@ -110,6 +114,7 @@ pub async fn check_state(
 }
 pub fn remember(context: &mut Context, key: &str, id: Uuid) {
     context.budget = context.budget.saturating_sub(key.len() + 64);
+    context.memory = context.memory.saturating_sub((key.len() + 128) * 2);
     context
         .created
         .insert(key.to_string(), id.to_string().into());

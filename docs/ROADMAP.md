@@ -25,7 +25,9 @@ passed initial independent client tests; the core and backup have passed databas
 integration tests. Independent DAV tests cover properties, files, calendar/card
 queries, synchronization, conditional writes and locking. Independent JMAP tests
 cover session discovery, MIME and blobs, mailbox/message queries and mutations,
-thread reads, state changes, event streams and account isolation. JMAP submission,
-the web interfaces and Exchange interoperability still need their release checks.
+thread reads, state changes, event streams and account isolation. JMAP submission
+also passes local/queued delivery, independent SMTP outcome, source-deletion,
+sender/recipient authorization and Sent-folder follow-up checks. The web interfaces,
+Exchange interoperability and the complete prepublication review remain pending.
 A support matrix with exact tested clients and known limits will accompany the
 reviewed release.

@@ -64,6 +64,9 @@ pub fn parser() -> MessageParser {
         .max_depth(32)
         .max_parts(4096)
         .max_encoded_nesting(3)
+        .max_header_bytes(256 * 1024)
+        .max_total_header_bytes(2 * 1024 * 1024)
+        .max_headers(8192)
 }
 
 fn addresses(value: Option<AddressList<'_>>) -> Value {
@@ -350,6 +353,41 @@ pub fn normalize_flags(flags: &[String]) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_header_limits_reject_before_large_allocations() {
+        if std::env::var_os("SM_PARSER_LIMIT_CHILD").is_none() {
+            let output=std::process::Command::new("python3").arg("-c").arg("import os,resource,sys; resource.setrlimit(resource.RLIMIT_AS,(256*1024**2,256*1024**2)); resource.setrlimit(resource.RLIMIT_CPU,(30,30)); os.execv(sys.argv[1],[sys.argv[1],'--exact','mail::tests::nested_header_limits_reject_before_large_allocations','--test-threads=1','--nocapture'])").arg(std::env::current_exe().unwrap()).env("SM_PARSER_LIMIT_CHILD","1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "Parser exceeded its isolated memory/CPU limit or rejected an assertion: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let fields = b"X-Test: value\r\n".repeat(1_000_000);
+        let mut raw=b"From: sender@example.test\r\nContent-Type: multipart/mixed; boundary=limit\r\n\r\n--limit\r\nContent-Type: text/plain\r\n".to_vec();
+        raw.extend_from_slice(&fields);
+        raw.extend_from_slice(b"\r\nbody\r\n--limit--\r\n");
+        assert!(metadata(&raw).is_err());
+        drop(raw);
+        let mut nested = b"From: sender@example.test\r\n".to_vec();
+        nested.extend_from_slice(&fields);
+        nested.extend_from_slice(b"\r\nbody\r\n");
+        let encoded = STANDARD.encode(&nested);
+        drop(nested);
+        let mut outer=b"From: sender@example.test\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n".to_vec();
+        outer.extend_from_slice(encoded.as_bytes());
+        outer.extend_from_slice(b"\r\n");
+        assert!(metadata(&outer).is_err());
+        drop(outer);
+        drop(encoded);
+        // Header-shaped plaintext in a body is ordinary content, not a header block.
+        let mut plain = b"From: sender@example.test\r\n\r\n".to_vec();
+        plain.extend_from_slice(&fields);
+        assert!(metadata(&plain).is_ok());
+    }
     #[test]
     fn removes_folded_bcc_without_altering_body() {
         let raw = b"From: a@example.com\r\nBcc: hidden@example.com\r\n other@example.com\r\nSubject: Test\r\n\r\nBcc: body stays\r\n";

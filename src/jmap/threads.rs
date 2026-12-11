@@ -31,6 +31,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     let mut list = Vec::new();
     let mut missing = Vec::new();
     let mut budget = context.budget.saturating_sub(1024);
+    let mut memory = context.memory.saturating_sub(1024);
     for id in ids {
         if !seen.insert(id.clone()) {
             continue;
@@ -45,6 +46,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
             missing.push(id);
         } else {
             let value = select(&json!({"id":id,"emailIds":emails}), &properties);
+            take_memory(&value, &mut memory)?;
             budget -= encoded_size(&value, budget)?;
             list.push(value);
         }

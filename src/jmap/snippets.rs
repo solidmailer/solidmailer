@@ -184,6 +184,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
     let mut budget = context.budget.saturating_sub(1024);
+    let mut memory = context.memory.saturating_sub(1024);
     let mut work = 0usize;
     for id in ids {
         let id = context.resolve(id.as_str().ok_or_else(|| fail("invalidArguments"))?)?;
@@ -206,6 +207,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
         } else {
             json!({"emailId":id,"subject":null,"preview":null})
         };
+        take_memory(&value, &mut memory)?;
         budget -= encoded_size(&value, budget)?;
         list.push(value);
     }

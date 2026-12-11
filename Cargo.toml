@@ -71,6 +71,9 @@ x509-parser = "0.18"
 [dev-dependencies]
 proptest = "1"
 
+[patch.crates-io]
+mail-parser = { path = "vendor/mail-parser" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

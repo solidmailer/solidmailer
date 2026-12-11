@@ -5,6 +5,7 @@ mod email_store;
 mod emails;
 mod events;
 mod identity;
+mod json_budget;
 mod mailbox_query;
 mod mailbox_set;
 mod mailboxes;
@@ -12,6 +13,8 @@ mod mime;
 mod mutation;
 mod query;
 mod snippets;
+mod submission_query;
+mod submissions;
 mod threads;
 pub mod types;
 use crate::{
@@ -44,7 +47,7 @@ pub fn routes() -> Router<HttpState> {
         .route("/jmap/events", get(events::events))
 }
 pub(super) fn session_state(app: &App, user: &User, hostname: &str) -> String {
-    auth::digest(&json!({"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"role":user.role}).to_string())
+    auth::digest(&json!({"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"json":app.max_json_request(),"transfers":app.transfer_capacity,"role":user.role}).to_string())
 }
 async fn session(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     let settings = state.app.settings().await?;
@@ -61,9 +64,9 @@ async fn session(State(state): State<HttpState>, actor: Actor) -> Result<Json<Va
     );
     let user = &actor.user;
     Ok(Json(json!({
-        "capabilities":{CORE:{"maxSizeUpload":state.app.config.max_message_bytes,"maxConcurrentUpload":4,"maxSizeRequest":state.app.config.max_message_bytes+1024*1024,"maxConcurrentRequests":8,"maxCallsInRequest":MAX_CALLS,"maxObjectsInGet":MAX_GET,"maxObjectsInSet":MAX_SET,"collationAlgorithms":["i;unicode-casemap","i;ascii-casemap","i;octet"]}},
-        "accounts":{user.id.to_string():{"name":user.email,"isPersonal":true,"isReadOnly":false,"accountCapabilities":{}}},
-        "primaryAccounts":{},"username":user.email,"apiUrl":format!("{base}/jmap"),
+        "capabilities":{CORE:{"maxSizeUpload":state.app.config.max_message_bytes.min(state.app.memory_capacity),"maxConcurrentUpload":state.app.transfer_capacity,"maxSizeRequest":state.app.max_json_request(),"maxConcurrentRequests":8,"maxCallsInRequest":MAX_CALLS,"maxObjectsInGet":MAX_GET,"maxObjectsInSet":MAX_SET,"collationAlgorithms":["i;unicode-casemap","i;ascii-casemap","i;octet"]},MAIL:{},SUBMISSION:{}},
+        "accounts":{user.id.to_string():{"name":user.email,"isPersonal":true,"isReadOnly":false,"accountCapabilities":{MAIL:{"maxMailboxesPerEmail":1000,"maxMailboxDepth":32,"maxSizeMailboxName":255,"maxSizeAttachmentsPerEmail":state.app.config.max_message_bytes*3/4,"emailQuerySortOptions":query::SORTS,"mayCreateTopLevelMailbox":true},SUBMISSION:{"maxDelayedSend":0,"submissionExtensions":{"SIZE":[state.app.config.max_message_bytes.to_string()],"8BITMIME":[]}}}}},
+        "primaryAccounts":{MAIL:user.id.to_string(),SUBMISSION:user.id.to_string()},"username":user.email,"apiUrl":format!("{base}/jmap"),
         "downloadUrl":format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
         "uploadUrl":format!("{base}/jmap/upload/{{accountId}}"),
         "eventSourceUrl":format!("{base}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
@@ -83,8 +86,11 @@ pub struct Context {
     pub created: Map<String, Value>,
     pub responses: Vec<Value>,
     pub budget: usize,
+    pub memory: usize,
+    pub projection: usize,
     pub mail: bool,
     pub submission: bool,
+    pub pending_email: Option<Value>,
 }
 impl Context {
     pub fn resolve(&self, value: &str) -> Result<String> {
@@ -101,6 +107,23 @@ impl Context {
     }
 }
 async fn api(State(state): State<HttpState>, actor: Actor, body: Bytes) -> Response {
+    if body.len() > state.app.max_json_request() {
+        return problem(StatusCode::PAYLOAD_TOO_LARGE, "limit");
+    }
+    let context_memory = state.app.memory_capacity / 8;
+    let Some(estimate) =
+        json_budget::estimate(&body, (state.app.memory_capacity - context_memory * 3) / 5)
+    else {
+        return problem(StatusCode::BAD_REQUEST, "limit");
+    };
+    let Ok(_json_memory) = state
+        .app
+        .jmap_json_bytes
+        .clone()
+        .try_acquire_many_owned((estimate * 5 + context_memory * 3) as u32)
+    else {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "serverUnavailable");
+    };
     let request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => return problem(StatusCode::BAD_REQUEST, "notJSON"),
@@ -154,33 +177,43 @@ async fn api(State(state): State<HttpState>, actor: Actor, body: Bytes) -> Respo
         created,
         responses: Vec::new(),
         budget: (MAX_RESPONSE - 64 * 1024).saturating_sub(created_bytes),
+        memory: context_memory.saturating_sub(created_bytes * 2 + 4096),
+        projection: context_memory,
         mail: using.iter().any(|value| value.as_str() == Some(MAIL)),
         submission: using.iter().any(|value| value.as_str() == Some(SUBMISSION)),
+        pending_email: None,
     };
     for call in calls {
         let name = call[0].as_str().unwrap_or_default();
-        let arguments = references(&call[1], &context.responses);
+        let has_references = call[1]
+            .as_object()
+            .is_some_and(|map| map.keys().any(|key| key.starts_with('#')));
+        let reference_memory = if has_references {
+            state
+                .app
+                .jmap_json_bytes
+                .clone()
+                .try_acquire_many_owned((context.projection * 2) as u32)
+                .ok()
+        } else {
+            None
+        };
+        let arguments = if has_references && reference_memory.is_none() {
+            Err(fail("serverUnavailable"))
+        } else {
+            references_bounded(&call[1], &context.responses, context.projection)
+        };
         let result = match arguments {
             Ok(arguments) => {
                 dispatch(&state.app, &actor.user, name, &arguments, &mut context).await
             }
             Err(error) => Err(error),
         };
-        let (response_name, mut value) = match result {
-            Ok(value) => (name, value),
-            Err(failure) => ("error", error(failure)),
-        };
-        let mut response_name = response_name;
-        match encoded_size(&value, context.budget) {
-            Ok(size) => context.budget -= size,
-            Err(_) => {
-                response_name = "error";
-                value = json!({"type":"requestTooLarge"});
-            }
+        record_response(&mut context, name, result, &call[2]);
+        if let Some(arguments) = context.pending_email.take() {
+            let result = email_store::set(&state.app, &actor.user, &arguments, &mut context).await;
+            record_response(&mut context, "Email/set", result, &call[2]);
         }
-        context
-            .responses
-            .push(json!([response_name, value, call[2]]));
     }
     let settings = match state.app.settings().await {
         Ok(settings) => settings,
@@ -191,6 +224,25 @@ async fn api(State(state): State<HttpState>, actor: Actor, body: Bytes) -> Respo
         response["createdIds"] = Value::Object(context.created);
     }
     Json(response).into_response()
+}
+fn record_response(context: &mut Context, name: &str, result: Result<Value>, tag: &Value) {
+    let (response_name, mut value) = match result {
+        Ok(value) => (name, value),
+        Err(failure) => ("error", error(failure)),
+    };
+    let mut response_name = response_name;
+    if take_memory(&value, &mut context.memory).is_err() {
+        response_name = "error";
+        value = json!({"type":"requestTooLarge"});
+    }
+    match encoded_size(&value, context.budget) {
+        Ok(size) => context.budget -= size,
+        Err(_) => {
+            response_name = "error";
+            value = json!({"type":"requestTooLarge"});
+        }
+    }
+    context.responses.push(json!([response_name, value, tag]));
 }
 async fn dispatch(
     app: &App,
@@ -217,7 +269,7 @@ async fn dispatch(
         "Email/import" => email_store::import(app, user, arguments, context).await,
         "Email/set" => email_store::set(app, user, arguments, context).await,
         "Email/query" => query::query(app, user, arguments, context).await,
-        "Email/queryChanges" | "Mailbox/queryChanges" => {
+        "Email/queryChanges" | "Mailbox/queryChanges" | "EmailSubmission/queryChanges" => {
             account(arguments, user.id)?;
             string(arguments, "sinceQueryState")?;
             Err(fail("cannotCalculateChanges"))
@@ -226,6 +278,16 @@ async fn dispatch(
         "Identity/get" => identity::get(app, user, arguments, context).await,
         "Identity/set" => identity::set(app, user, arguments, context).await,
         "Identity/changes" => changes::changes(app, user, "Identity", arguments).await,
+        "EmailSubmission/get" => submissions::get(app, user, arguments, context).await,
+        "EmailSubmission/query" => submission_query::query(app, user, arguments, context).await,
+        "EmailSubmission/changes" => {
+            changes::changes(app, user, "EmailSubmission", arguments).await
+        }
+        "EmailSubmission/set" => {
+            let (response, followup) = submissions::set(app, user, arguments, context).await?;
+            context.pending_email = followup;
+            Ok(response)
+        }
         "SearchSnippet/get" => snippets::get(app, user, arguments, context).await,
         "Email/copy" => {
             account(arguments, user.id)?;
@@ -247,6 +309,11 @@ async fn dispatch(
                 .and_then(Value::as_array)
                 .ok_or_else(|| fail("invalidArguments"))?;
             ensure!(blobs.len() <= MAX_SET, fail("requestTooLarge"));
+            ensure!(
+                context.memory >= blobs.len() * 1024 + 4096
+                    && context.budget >= blobs.len() * 1024 + 4096,
+                fail("requestTooLarge")
+            );
             let mut copied = Map::new();
             let mut not_copied = Map::new();
             for value in blobs {

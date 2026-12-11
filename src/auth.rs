@@ -3,6 +3,8 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+static PASSWORD_WORK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
 
 pub fn token() -> String {
     let mut bytes = [0u8; 32];
@@ -22,6 +24,7 @@ pub fn verify_token(provided: &str, stored_hash: &str) -> bool {
 }
 
 pub async fn hash_password(password: String) -> Result<String> {
+    let permit = PASSWORD_WORK.clone().acquire_owned().await?;
     ensure!(
         !password.starts_with("smapp_"),
         "smapp_ is reserved for generated application credentials"
@@ -31,6 +34,7 @@ pub async fn hash_password(password: String) -> Result<String> {
         "password must contain 12 to 1024 bytes"
     );
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
         Argon2::default()
             .hash_password(password.as_bytes(), &salt)
@@ -45,7 +49,11 @@ pub async fn verify_password(password: String, hash: String) -> bool {
     if password.len() > 1024 {
         return false;
     }
+    let Ok(permit) = PASSWORD_WORK.clone().acquire_owned().await else {
+        return false;
+    };
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         PasswordHash::new(&hash).ok().is_some_and(|parsed| {
             Argon2::default()
                 .verify_password(password.as_bytes(), &parsed)

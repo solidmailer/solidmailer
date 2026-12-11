@@ -78,12 +78,14 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
     let mut budget = context.budget.saturating_sub(1024);
+    let mut memory = context.memory.saturating_sub(1024);
     for id in ids {
         if !seen.insert(id.clone()) {
             continue;
         }
         if let Some(value) = map.get(&id) {
             let value = select(value, &properties);
+            take_memory(&value, &mut memory)?;
             budget -= encoded_size(&value, budget)?;
             list.push(value);
         } else {
@@ -171,8 +173,11 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &Context) -> Res
         .collect::<BTreeMap<_, _>>();
     let mut response = mutation::Response::default();
     for (key, value) in request.create.into_iter().flatten() {
-        let known = if let Ok(email) = string(value, "email") {
-            app.can_send_as(user, email).await.unwrap_or(false)
+        let known = if let Some(email) = string(value, "email")
+            .ok()
+            .and_then(|email| config::email(email).ok())
+        {
+            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(email).fetch_one(&mut *tx).await?
         } else {
             false
         };

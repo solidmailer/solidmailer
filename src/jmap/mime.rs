@@ -61,12 +61,32 @@ pub fn selection(
     Ok(result)
 }
 pub async fn load_blob(app: &App, owner: Uuid, id: &str) -> Result<Vec<u8>> {
+    let permit = app.cpu_permit()?;
     let blob = BlobId::parse(id).map_err(|_| CoreError::NotFound)?;
     let raw = app.download_blob(owner, blob.root).await?;
+    decode_blob(blob, raw, permit).await
+}
+pub async fn load_blob_tx(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: Uuid,
+    id: &str,
+) -> Result<Vec<u8>> {
+    let permit = app.cpu_permit()?;
+    let blob = BlobId::parse(id).map_err(|_| CoreError::NotFound)?;
+    let raw:Vec<u8>=sqlx::query_scalar("SELECT b.raw FROM blobs b WHERE b.id=$2 AND (EXISTS(SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.blob_id=b.id) OR EXISTS(SELECT 1 FROM uploads u WHERE u.owner_id=$1 AND u.blob_id=b.id AND u.expires_at>now())) FOR KEY SHARE OF b").bind(owner).bind(blob.root).fetch_optional(&mut **tx).await?.ok_or(CoreError::NotFound)?;
+    decode_blob(blob, raw, permit).await
+}
+async fn decode_blob(
+    blob: BlobId,
+    raw: Vec<u8>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Vec<u8>> {
     if blob.path.is_empty() {
         return Ok(raw);
     }
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let _permit = permit;
         let mut bytes = raw;
         for index in blob.path {
             let decoded = {

@@ -166,7 +166,13 @@ pub async fn serve_http(stream: BoxConnection, router: Router, transport: Transp
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(15))
         .max_buf_size(64 * 1024)
-        .serve_connection(TokioIo::new(stream), service)
+        .serve_connection(
+            TokioIo::new(crate::net::WriteTimeout::new(
+                stream,
+                Duration::from_secs(60),
+            )),
+            service,
+        )
         .await?;
     Ok(())
 }

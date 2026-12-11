@@ -90,7 +90,17 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
     };
     match outcome {
         Ok(()) => {
-            sqlx::query("UPDATE queue SET status='delivered',blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=NULL WHERE id=$1 AND lease_token=$2 AND status='pending'").bind(id).bind(lease).execute(&app.pool).await?;
+            record_outcome(
+                app,
+                id,
+                lease,
+                row.get("owner_id"),
+                &recipient,
+                "delivered",
+                None,
+                0,
+            )
+            .await?;
             tracing::info!(queue_id=%id,"outbound delivery completed");
         }
         Err(error) => {
@@ -100,19 +110,109 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
             if permanent || expired {
                 // Retire the delivery independently of mailbox quota. A durable
                 // metadata flag retries only its local notification, never the SMTP send.
-                sqlx::query("UPDATE queue SET status='failed',blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$2,notification_pending=(owner_id IS NOT NULL),notification_next_at=now() WHERE id=$1 AND lease_token=$3 AND status='pending'").bind(id).bind(description).bind(lease).execute(&app.pool).await?;
+                record_outcome(
+                    app,
+                    id,
+                    lease,
+                    row.get("owner_id"),
+                    &recipient,
+                    "failed",
+                    Some(&description),
+                    0,
+                )
+                .await?;
                 tracing::warn!(queue_id=%id,"outbound delivery permanently failed; sender notification scheduled");
             } else {
                 let retry = (1800i64
                     .saturating_mul(2i64.pow((attempts.saturating_sub(1) as u32).min(4))))
                 .min(6 * 3600);
-                sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1 AND lease_token=$4 AND status='pending'")
-                    .bind(id).bind(description).bind(retry as f64).bind(lease).execute(&app.pool).await?;
+                record_outcome(
+                    app,
+                    id,
+                    lease,
+                    row.get("owner_id"),
+                    &recipient,
+                    "pending",
+                    Some(&description),
+                    retry,
+                )
+                .await?;
                 tracing::info!(queue_id=%id,"temporary delivery failure; retry scheduled");
             }
         }
     }
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_outcome(
+    app: &App,
+    id: Uuid,
+    lease: Uuid,
+    owner: Option<Uuid>,
+    recipient: &str,
+    status: &str,
+    description: Option<&str>,
+    retry: i64,
+) -> Result<()> {
+    let mut tx = app.pool.begin().await?;
+    // Account first: deleting a submission also updates its queue references.
+    // Reversing this order could deadlock against EmailSubmission/set.
+    if let Some(owner) = owner {
+        sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await?;
+    }
+    let row = if status == "pending" {
+        sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1 AND lease_token=$4 AND status='pending' RETURNING submission_id").bind(id).bind(description).bind(retry as f64).bind(lease).fetch_optional(&mut *tx).await?
+    } else {
+        sqlx::query("UPDATE queue SET status=$2,blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$3,notification_pending=($2='failed' AND owner_id IS NOT NULL),notification_next_at=CASE WHEN $2='failed' THEN now() END WHERE id=$1 AND lease_token=$4 AND status='pending' RETURNING submission_id").bind(id).bind(status).bind(description).bind(lease).fetch_optional(&mut *tx).await?
+    };
+    let mut notice = None;
+    if let (Some(row), Some(owner)) = (row, owner) {
+        if let Some(submission) = row.get::<Option<Uuid>, _>("submission_id") {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM submissions WHERE id=$1 AND owner_id=$2)",
+            )
+            .bind(submission)
+            .bind(owner)
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists {
+                let seq = crate::core::change(
+                    &mut tx,
+                    owner,
+                    "EmailSubmission",
+                    &submission.to_string(),
+                    "updated",
+                )
+                .await?;
+                let (delivered, reply) = match status {
+                    "delivered" => (
+                        "unknown",
+                        "250 2.0.0 Relayed to the recipient server".to_string(),
+                    ),
+                    "failed" => (
+                        "no",
+                        format!("550 5.0.0 {}", description.unwrap_or("Delivery failed")),
+                    ),
+                    _ => (
+                        "queued",
+                        format!("451 4.0.0 {}", description.unwrap_or("Retry scheduled")),
+                    ),
+                };
+                let value = serde_json::json!({"smtpReply":reply,"delivered":delivered,"displayed":"unknown"});
+                sqlx::query("UPDATE submissions SET delivery_status=jsonb_set(COALESCE(delivery_status,'{}'::jsonb),$3,$4,true),change_seq=$5 WHERE id=$1 AND owner_id=$2").bind(submission).bind(owner).bind(vec![recipient.to_string()]).bind(value).bind(seq).execute(&mut *tx).await?;
+                notice = Some((owner, seq));
+            }
+        }
+    }
+    tx.commit().await?;
+    if let Some((owner, seq)) = notice {
+        app.notify(owner, seq, "EmailSubmission");
+    }
+    Ok(())
 }
 
 async fn send(

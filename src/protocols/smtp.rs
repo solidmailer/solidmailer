@@ -253,8 +253,15 @@ pub async fn connection(
                 };
                 wire.write("354 End message with <CRLF>.<CRLF>\r\n").await?;
                 let mut raw = Vec::new();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
                 loop {
-                    let mut line = wire.line(1000).await?;
+                    let mut line = match tokio::time::timeout_at(deadline, wire.line(1000)).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            wire.write("421 4.4.2 DATA transfer timed out\r\n").await?;
+                            return Ok(());
+                        }
+                    };
                     ensure!(
                         line.ends_with(b"\r\n"),
                         "SMTP DATA requires CRLF line endings"

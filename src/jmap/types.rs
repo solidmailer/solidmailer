@@ -167,6 +167,9 @@ pub fn sequence(owner: Uuid, entity: &str, state_value: &str, current: i64) -> R
     Ok(seq)
 }
 pub async fn current(tx: &mut Transaction<'_, Postgres>, owner: Uuid, entity: &str) -> Result<i64> {
+    if entity == "EmailDelivery" {
+        return Ok(sqlx::query_scalar("SELECT COALESCE(max(seq),0)::bigint FROM changes WHERE owner_id=$1 AND entity='Email' AND operation='created'").bind(owner).fetch_one(&mut **tx).await?);
+    }
     Ok(sqlx::query_scalar(
         "SELECT COALESCE(max(seq),0)::bigint FROM changes WHERE owner_id=$1 AND entity=$2",
     )
@@ -247,9 +250,13 @@ pub fn encoded_size(value: &impl serde::Serialize, limit: usize) -> Result<usize
 }
 
 pub fn pointer(value: &Value, path: &str) -> Result<Value> {
+    let mut budget = MAX_RESPONSE;
+    pointer_bounded(value, path, &mut budget)
+}
+fn pointer_bounded(value: &Value, path: &str, budget: &mut usize) -> Result<Value> {
     ensure!(path.len() <= 4096, fail("invalidResultReference"));
     if path.is_empty() {
-        return Ok(value.clone());
+        return walk(value, &[], budget);
     }
     let path = path
         .strip_prefix('/')
@@ -259,7 +266,7 @@ pub fn pointer(value: &Value, path: &str) -> Result<Value> {
         .map(decode_pointer)
         .collect::<Result<Vec<_>>>()?;
     ensure!(segments.len() <= 64, fail("invalidResultReference"));
-    walk(value, &segments)
+    walk(value, &segments, budget)
 }
 pub(super) fn decode_pointer(value: &str) -> Result<String> {
     let mut result = String::new();
@@ -277,8 +284,9 @@ pub(super) fn decode_pointer(value: &str) -> Result<String> {
     }
     Ok(result)
 }
-fn walk(value: &Value, path: &[String]) -> Result<Value> {
+fn walk(value: &Value, path: &[String], budget: &mut usize) -> Result<Value> {
     let Some((head, tail)) = path.split_first() else {
+        take_memory(value, budget)?;
         return Ok(value.clone());
     };
     if head == "*" {
@@ -287,7 +295,7 @@ fn walk(value: &Value, path: &[String]) -> Result<Value> {
             .ok_or_else(|| fail("invalidResultReference"))?;
         let mut result = Vec::new();
         for value in array {
-            let selected = walk(value, tail)?;
+            let selected = walk(value, tail, budget)?;
             if let Value::Array(values) = selected {
                 result.extend(values);
             } else {
@@ -306,9 +314,16 @@ fn walk(value: &Value, path: &[String]) -> Result<Value> {
         _ => None,
     }
     .ok_or_else(|| fail("invalidResultReference"))?;
-    walk(child, tail)
+    walk(child, tail, budget)
 }
 pub fn references(arguments: &Value, responses: &[Value]) -> Result<Value> {
+    references_bounded(arguments, responses, MAX_RESPONSE)
+}
+pub fn references_bounded(
+    arguments: &Value,
+    responses: &[Value],
+    mut budget: usize,
+) -> Result<Value> {
     let mut result = object(arguments)?.clone();
     for (name, reference) in object(arguments)?
         .iter()
@@ -329,10 +344,19 @@ pub fn references(arguments: &Value, responses: &[Value]) -> Result<Value> {
                 response[2].as_str() == Some(call) && response[0].as_str() == Some(method)
             })
             .ok_or_else(|| fail("invalidResultReference"))?;
-        result.insert(name.to_string(), pointer(&response[1], path)?);
+        result.insert(
+            name.to_string(),
+            pointer_bounded(&response[1], path, &mut budget)?,
+        );
         result.remove(&format!("#{name}"));
     }
     Ok(Value::Object(result))
+}
+
+pub fn take_memory(value: &Value, budget: &mut usize) -> Result<()> {
+    let size = super::json_budget::value(value, *budget).ok_or_else(|| fail("requestTooLarge"))?;
+    *budget -= size;
+    Ok(())
 }
 
 /// JSON Pointer patching follows RFC 8620: arrays are replaced as a whole,

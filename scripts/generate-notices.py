@@ -47,6 +47,10 @@ def main():
         "The dependency list covers both official Linux musl targets and their\n"
         "build dependencies. Upstream Rust notices also cover other targets.\n"
         "Generated with cargo-about 0.9.3 and the pinned Cargo.lock.\n",
+        "\nmail-parser 1.0.4 contains solidMailer header allocation limits, modified\n"
+        "on 2026-12-11. Its original Apache-2.0 OR MIT licensing is retained.\n"
+        "Patch details and corresponding source: vendor/mail-parser/SOLIDMAILER-PATCH.md\n"
+        "in https://github.com/solidmailer/solidmailer.\n",
         "\nDEPENDENCIES\n============\n",
     ]
     packages = sorted(report["crates"], key=lambda row: (row["package"]["name"], row["package"]["version"]))
@@ -72,6 +76,7 @@ def main():
     output.extend(["\nMUSL C RUNTIME\n==============\n", args.musl_notice.read_text(), "\n"])
     output.extend(["\nUNICODE DATA\n============\n", (REPO / "docs/licenses/UNICODE.txt").read_text(), "\n"])
     text = "".join(output)
+    text = "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
     if "/root/solidmailer/" in text:
         parser.error("generated notices unexpectedly contain a development filesystem path")
     args.output.write_text(text)

@@ -1793,9 +1793,76 @@ async fn jmap_works_with_an_independent_https_json_client() {
         .create_app_password(admin.id, "JMAP integration client")
         .await
         .unwrap();
-    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay.local_addr().unwrap().port();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let received = captured.clone();
+    let smtp = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        loop {
+            let (stream, _) = relay.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 test ESMTP\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let command = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let reply = match command.as_str() {
+                    "EHLO" => "250-test\r\n250-8BITMIME\r\n250 SIZE 30000000\r\n",
+                    "MAIL" => "250 2.1.0 Sender accepted\r\n",
+                    "RCPT" if line.contains("Failure@") => "550 5.1.1 Test recipient rejected\r\n",
+                    "RCPT" => "250 2.1.5 Recipient accepted\r\n",
+                    "DATA" => {
+                        reader
+                            .get_mut()
+                            .write_all(b"354 Send message\r\n")
+                            .await
+                            .unwrap();
+                        let mut raw = Vec::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                                || line == ".\r\n"
+                            {
+                                break;
+                            }
+                            raw.extend_from_slice(line.as_bytes());
+                        }
+                        received.lock().unwrap().push(raw);
+                        "250 2.0.0 Stored\r\n"
+                    }
+                    "QUIT" => "221 Bye\r\n",
+                    _ => "500 Unsupported\r\n",
+                };
+                if reader.get_mut().write_all(reply.as_bytes()).await.is_err() || command == "QUIT"
+                {
+                    break;
+                }
+                line.clear();
+            }
+        }
+    });
+    let mut config = fixture.app.config.clone();
+    config.database_connections = 1;
+    config.allow_insecure_auth_on_loopback = true;
+    config.outbound_relay = Some(solidmailer::config::Relay {
+        host: "127.0.0.1".into(),
+        port: relay_port,
+        implicit_tls: false,
+        username: None,
+        password: None,
+    });
+    let app = App::open(config).await.unwrap();
+    let tls = TlsManager::open(&app.config).await.unwrap();
     let router = solidmailer::http::router(HttpState {
-        app: fixture.app.clone(),
+        app: app.clone(),
         tls: tls.clone(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1839,6 +1906,46 @@ async fn jmap_works_with_an_independent_https_json_client() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let queued:Vec<(String,Option<Uuid>,Vec<u8>)>=sqlx::query_as("SELECT q.recipient,q.submission_id,b.raw FROM queue q JOIN blobs b ON b.id=q.blob_id WHERE q.owner_id=$1 ORDER BY q.recipient").bind(admin.id).fetch_all(&app.pool).await.unwrap();
+    assert_eq!(queued.len(), 3);
+    assert!(queued.iter().any(|(address, submission, _)| address
+        == "CaseSensitive@remote.example"
+        && submission.is_none()));
+    for (_, _, raw) in &queued {
+        let parsed = solidmailer::mail::parsed(raw).unwrap();
+        assert_eq!(parsed.all_bcc().count(), 0);
+        assert!(raw.windows(15).any(|bytes| bytes == b"DKIM-Signature:"));
+    }
+    let resolver = hickory_resolver::TokioResolver::builder(
+        hickory_resolver::name_server::TokioConnectionProvider::default(),
+    )
+    .unwrap()
+    .build();
+    for _ in 0..3 {
+        assert!(
+            solidmailer::delivery::attempt(&app, &resolver)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        !solidmailer::delivery::attempt(&app, &resolver)
+            .await
+            .unwrap()
+    );
+    let status: serde_json::Value =
+        sqlx::query_scalar("SELECT delivery_status FROM submissions WHERE owner_id=$1")
+            .bind(admin.id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(status["Success@remote.example"]["delivered"], "unknown");
+    assert_eq!(status["Failure@remote.example"]["delivered"], "no");
+    assert!(solidmailer::delivery::attempt_notice(&app).await.unwrap());
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    smtp.abort();
+    let _ = smtp.await;
+    app.pool.close().await;
     fixture.close().await;
 }
 

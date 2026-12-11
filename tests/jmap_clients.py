@@ -55,9 +55,16 @@ status, _, session = request("GET", "/.well-known/jmap")
 session = json.loads(session)
 assert status == 200 and owner in session["accounts"]
 assert session["capabilities"][CORE]["maxObjectsInGet"] >= 16
+assert MAIL in session["capabilities"] and SUBMISSION in session["capabilities"]
+assert session["primaryAccounts"][MAIL] == owner
+assert session["accounts"][owner]["accountCapabilities"][SUBMISSION]["maxDelayedSend"] == 0
 assert "{blobId}" in session["downloadUrl"]
 assert request("POST", "/jmap", b"{")[0] == 400
 assert request("POST", "/jmap", b"[]")[0] == 400
+dense = b'{"using":["' + CORE.encode() + b'"],"methodCalls":[["Core/echo",{"dense":[' + b'0,' * 999999 + b'0]},"dense"]]}'
+status, _, limited = request("POST", "/jmap", dense)
+assert status == 400 and json.loads(limited)["type"].endswith(":limit"), (status, limited[:200])
+assert request("GET", "/healthz")[0] == 200
 unsupported = request("POST", "/jmap", json.dumps({"using": [CORE, "urn:unsupported"], "methodCalls": []}).encode())
 assert unsupported[0] == 400 and json.loads(unsupported[2])["type"].endswith(":unknownCapability")
 assert api([["Mailbox/get", {"accountId": owner}, "x"]], [CORE])["methodResponses"][0][1]["type"] == "unknownMethod"
@@ -69,6 +76,11 @@ echo = api([
 assert echo["methodResponses"][1][1] == {"values": [1, 2, 3]}
 assert echo["methodResponses"][2][1]["type"] == "invalidResultReference"
 assert echo["createdIds"] == {"existing": fixture["message"]}
+amplified = api([
+    ["Core/echo", {"value": "x" * (1024 * 1024)}, "source"],
+    ["Core/echo", {"#v" + str(index): {"resultOf": "source", "name": "Core/echo", "path": "/value"} for index in range(32)}, "amplified"],
+], [CORE])
+assert amplified["methodResponses"][1][0] == "error" and amplified["methodResponses"][1][1]["type"] == "requestTooLarge"
 
 boxes = call("Mailbox/get", {})
 inbox = next(box for box in boxes["list"] if box["role"] == "inbox")
@@ -290,4 +302,100 @@ assert denied["notUpdated"][identity["id"]]["type"] == "invalidProperties"
 assert denied["notCreated"]["foreign"]["type"] == "forbiddenFrom"
 assert denied["notDestroyed"][identity["id"]]["type"] == "forbidden"
 assert call("Identity/get", {"ids": [identity["id"]]}, [CORE, SUBMISSION])["list"][0]["textSignature"] == "Regards,\nAdministrator"
-print("Independent JMAP HTTPS, MIME, ACL, state paging and SSE checks passed.")
+all_using = [CORE, MAIL, SUBMISSION]
+def arrival_state():
+    status, _, event = request("GET", "/jmap/events?types=EmailDelivery&closeafter=state")
+    assert status == 200
+    return json.loads(next(line[5:].strip() for line in event.decode().splitlines() if line.startswith("data:")))["changed"][owner]["EmailDelivery"]
+arrival_before = arrival_state()
+call("Email/set", {"update": {fixture["message"]: {"keywords/$flagged": True}}})
+assert arrival_state() == arrival_before
+sent_box = next(box for box in boxes["list"] if box["role"] == "sent")["id"]
+submission_draft = call("Email/set", {"create": {"outgoing": {
+    "mailboxIds": {drafts: True}, "keywords": {"$draft": True},
+    "from": [{"email": "admin@example.test", "name": "Admin"}],
+    "to": [{"email": "alice@example.test"}],
+    "bcc": [{"email": "CaseSensitive@Remote.EXAMPLE"}],
+    "subject": "Submission with a private recipient",
+    "textBody": [{"partId": "text", "type": "text/plain"}],
+    "bodyValues": {"text": {"value": "Atomic JMAP delivery.\n"}},
+}}})["created"]["outgoing"]
+assert arrival_state() != arrival_before
+before_submission = call("EmailSubmission/get", {"ids": []}, all_using)["state"]
+submission_result = api([["EmailSubmission/set", {
+    "accountId": owner, "ifInState": before_submission,
+    "create": {
+        "send": {"emailId": submission_draft["id"], "identityId": identity["id"]},
+        "foreign": {"emailId": fixture["foreign_message"], "identityId": identity["id"]},
+        "foreignIdentity": {"emailId": submission_draft["id"], "identityId": fixture["foreign_identity"]},
+        "spoof": {"emailId": submission_draft["id"], "identityId": identity["id"], "envelope": {
+            "mailFrom": {"email": "attacker@remote.example"}, "rcptTo": [{"email": "alice@example.test"}],
+        }},
+        "badRecipient": {"emailId": submission_draft["id"], "identityId": identity["id"], "envelope": {
+            "mailFrom": {"email": "admin@example.test"}, "rcptTo": [{"email": "missing@example.test"}],
+        }},
+        "none": {"emailId": submission_draft["id"], "identityId": identity["id"], "envelope": {
+            "mailFrom": {"email": "admin@example.test"}, "rcptTo": [],
+        }},
+        "unsupportedParameter": {"emailId": submission_draft["id"], "identityId": identity["id"], "envelope": {
+            "mailFrom": {"email": "admin@example.test", "parameters": {"HOLDFOR": "60"}},
+            "rcptTo": [{"email": "alice@example.test"}],
+        }},
+    },
+    "onSuccessUpdateEmail": {"#send": {"mailboxIds": {sent_box: True}, "keywords/$draft": None, "keywords/$seen": True}},
+}, "submit"]], all_using, createdIds={})
+responses = submission_result["methodResponses"]
+assert [row[0] for row in responses] == ["EmailSubmission/set", "Email/set"], responses
+assert [row[2] for row in responses] == ["submit", "submit"]
+created_submission = responses[0][1]
+assert set(created_submission["created"]) == {"send"}, created_submission
+for key in ["foreign", "foreignIdentity"]:
+    assert created_submission["notCreated"][key]["type"] == "invalidProperties", created_submission
+for key, error_type in [("spoof", "forbiddenMailFrom"), ("badRecipient", "invalidRecipients"), ("none", "noRecipients"), ("unsupportedParameter", "invalidProperties")]:
+    assert created_submission["notCreated"][key]["type"] == error_type, created_submission
+assert created_submission["notCreated"]["badRecipient"]["invalidRecipients"] == ["missing@example.test"]
+submission_id = created_submission["created"]["send"]["id"]
+assert submission_result["createdIds"]["send"] == submission_id
+assert submission_draft["id"] in responses[1][1]["updated"], responses
+assert call("Email/get", {"ids": [submission_draft["id"]], "properties": ["mailboxIds", "keywords"]})["list"][0] == {
+    "id": submission_draft["id"], "mailboxIds": {sent_box: True}, "keywords": {"$seen": True},
+}
+record = call("EmailSubmission/get", {"ids": [submission_id, fixture["foreign_message"]]}, all_using)
+assert record["notFound"] == [fixture["foreign_message"]]
+record = record["list"][0]
+assert record["emailId"] == submission_draft["id"] and record["identityId"] == identity["id"] and record["undoStatus"] == "final"
+assert record["deliveryStatus"]["alice@example.test"]["delivered"] == "yes"
+assert record["deliveryStatus"]["CaseSensitive@remote.example"]["delivered"] == "queued"
+assert record["dsnBlobIds"] == [] and record["mdnBlobIds"] == []
+changed = call("EmailSubmission/changes", {"sinceState": before_submission}, all_using)
+assert changed["created"] == [submission_id] and changed["newState"] == created_submission["newState"]
+query = call("EmailSubmission/query", {"filter": {"identityIds": [identity["id"]], "emailIds": [submission_draft["id"]], "undoStatus": "final"}, "sort": [{"property": "sentAt"}], "calculateTotal": True}, all_using)
+assert query["ids"] == [submission_id] and query["total"] == 1 and query["canCalculateChanges"] is False, query
+assert call("EmailSubmission/query", {"filter": {"operator": "NOT", "conditions": [{"threadIds": [record["threadId"]]}]}}, all_using)["ids"] == []
+assert call("EmailSubmission/query", {"anchor": submission_id, "position": 99}, all_using)["ids"] == [submission_id]
+assert call("EmailSubmission/set", {"update": {submission_id: {"undoStatus": "canceled"}}}, all_using)["notUpdated"][submission_id]["type"] == "cannotUnsend"
+assert api([["EmailSubmission/set", {"accountId": owner, "ifInState": before_submission, "create": {"stale": {"emailId": submission_draft["id"], "identityId": identity["id"]}}}, "stale"]], all_using)["methodResponses"][0][1]["type"] == "stateMismatch"
+assert call("Email/set", {"destroy": [submission_draft["id"]]})["destroyed"] == [submission_draft["id"]]
+assert call("EmailSubmission/get", {"ids": [submission_id]}, all_using)["list"][0]["emailId"] == submission_draft["id"]
+
+# Removing the record must not retract its queued delivery.
+assert call("EmailSubmission/set", {"destroy": [submission_id]}, all_using)["destroyed"] == [submission_id]
+assert call("EmailSubmission/get", {"ids": [submission_id]}, all_using)["notFound"] == [submission_id]
+
+retained_draft = call("Email/set", {"create": {"retained": {
+    "mailboxIds": {drafts: True}, "from": [{"email": "admin@example.test"}],
+    "to": [{"email": "Success@remote.example"}, {"email": "Failure@remote.example"}],
+    "subject": "Worker status after original deletion",
+    "textBody": [{"partId": "text", "type": "text/plain"}],
+    "bodyValues": {"text": {"value": "Delivery outlives the source.\n"}},
+}}})["created"]["retained"]
+retained = api([["EmailSubmission/set", {"accountId": owner,
+    "create": {"worker": {"emailId": retained_draft["id"], "identityId": identity["id"]}},
+    "update": {"#worker": {"undoStatus": "final"}},
+    "onSuccessDestroyEmail": ["#worker"],
+}, "worker"]], all_using)["methodResponses"]
+assert [row[0] for row in retained] == ["EmailSubmission/set", "Email/set"], retained
+assert retained[1][1]["destroyed"] == [retained_draft["id"]]
+worker_id = retained[0][1]["created"]["worker"]["id"]
+assert call("EmailSubmission/get", {"ids": [worker_id]}, all_using)["list"][0]["emailId"] == retained_draft["id"]
+print("Independent JMAP HTTPS, MIME, ACL, state, submission and SSE checks passed.")

@@ -1,4 +1,4 @@
-//! Bounded admission limits use the actual socket peer, never forwarded headers.
+// Bounded admission limits use the actual socket peer, never forwarded headers.
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -114,4 +114,40 @@ mod tests {
             "192.0.2.1".parse::<IpAddr>().unwrap()
         );
     }
+}
+/// Respect the VPS/container memory ceiling when admitting large transfers.
+pub fn memory_limit() -> usize {
+    let physical = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("MemTotal:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|value| value.parse::<usize>().ok())
+                .and_then(|value| value.checked_mul(1024))
+        })
+        .unwrap_or(1024 * 1024 * 1024);
+    [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .into_iter()
+    .filter_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    })
+    .filter(|limit| *limit > 0)
+    .fold(physical, usize::min)
+}
+pub fn capacities(maximum: usize) -> (usize, usize) {
+    let memory = memory_limit();
+    let transfers =
+        (memory / 4).clamp(64 * 1024 * 1024, 512 * 1024 * 1024) / maximum.saturating_mul(6).max(1);
+    (
+        transfers.clamp(1, 4),
+        (memory / 16).clamp(16 * 1024 * 1024, 128 * 1024 * 1024),
+    )
 }

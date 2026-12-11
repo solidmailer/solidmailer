@@ -242,6 +242,10 @@ pub fn router(state: HttpState) -> Router {
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(8))
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            request_budget,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             response_budget,
         ))
         .layer(middleware::from_fn(security))
@@ -304,6 +308,38 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
         })
     });
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+async fn request_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
+    let maximum = if request.uri().path().starts_with("/jmap/upload/") {
+        state
+            .app
+            .config
+            .max_message_bytes
+            .min(state.app.memory_capacity)
+    } else {
+        state.app.config.max_message_bytes + 1024 * 1024
+    };
+    let size = request.body().size_hint().upper().unwrap_or(maximum as u64);
+    if size > maximum as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    if size == 0 {
+        return next.run(request).await;
+    }
+    let Ok(_permit) = state
+        .app
+        .request_bytes
+        .clone()
+        .try_acquire_many_owned(size.min(u32::MAX as u64) as u32)
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+        )
+            .into_response();
+    };
+    next.run(request).await
 }
 
 async fn security(request: Request, next: Next) -> Response {

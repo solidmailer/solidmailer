@@ -55,7 +55,12 @@ pub struct App {
     pub changes: broadcast::Sender<ChangeNotice>,
     pub configured: Notify,
     pub auth_slots: Semaphore,
-    pub transfer_slots: Semaphore,
+    pub transfer_slots: Arc<Semaphore>,
+    pub transfer_capacity: usize,
+    pub cpu_slots: Arc<Semaphore>,
+    pub request_bytes: Arc<Semaphore>,
+    pub jmap_json_bytes: Arc<Semaphore>,
+    pub memory_capacity: usize,
     pub connections: Arc<Semaphore>,
     pub snapshot_budget: Arc<Semaphore>,
     pub maildrop_locks: Mutex<HashSet<Uuid>>,
@@ -68,6 +73,11 @@ pub struct App {
 impl App {
     pub async fn open(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
+        ensure!(
+            config.max_message_bytes <= crate::limits::memory_limit() / 32,
+            CoreError::Invalid("max_message_bytes exceeds the server memory budget".into())
+        );
+        let (transfers, memory) = crate::limits::capacities(config.max_message_bytes);
         std::fs::create_dir_all(&config.data_dir).context("Cannot create data directory")?;
         let pool = db::connect(&config).await?;
         crate::mail_index::initialize(&pool).await?;
@@ -80,7 +90,12 @@ impl App {
             changes,
             configured: Notify::new(),
             auth_slots: Semaphore::new(4),
-            transfer_slots: Semaphore::new(4),
+            transfer_slots: Arc::new(Semaphore::new(transfers)),
+            transfer_capacity: transfers,
+            cpu_slots: Arc::new(Semaphore::new(transfers)),
+            request_bytes: Arc::new(Semaphore::new(memory)),
+            jmap_json_bytes: Arc::new(Semaphore::new(memory)),
+            memory_capacity: memory,
             auth_rate: crate::limits::Authentication::default(),
             peer_connections: crate::limits::Connections::default(),
             response_bytes: Arc::new(Semaphore::new(128 * 1024 * 1024)),
@@ -93,6 +108,17 @@ impl App {
 
     pub async fn settings(&self) -> Result<Settings> {
         db::settings(&self.pool).await
+    }
+    pub fn cpu_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.cpu_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::RateLimited.into())
+    }
+    pub fn max_json_request(&self) -> usize {
+        ((self.memory_capacity - self.memory_capacity / 8 * 3) / 5)
+            .saturating_sub(64 * 1024)
+            .min(self.config.max_message_bytes + 1024 * 1024)
     }
 
     pub async fn ensure_bootstrap(&self) -> Result<()> {
@@ -801,128 +827,44 @@ impl App {
                 ensure!(permitted, CoreError::Forbidden);
             }
         }
-        let mut local = HashSet::new();
-        let mut remote = HashSet::new();
-        for recipient in recipients {
-            let address = config::transport_email(recipient).map_err(invalid)?;
-            let hosted_address = config::email(&address).map_err(invalid)?;
-            let owner:Option<Uuid>=sqlx::query_scalar("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR EXISTS(SELECT 1 FROM aliases a WHERE a.address=$1 AND a.owner_id=u.id)) LIMIT 1").bind(&hosted_address).fetch_optional(&mut *tx).await?;
-            if let Some(owner) = owner {
-                local.insert(owner);
-            } else {
-                let hosted: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM domains WHERE name=split_part($1,'@',2))",
-                )
-                .bind(&address)
-                .fetch_one(&mut *tx)
-                .await?;
-                ensure!(!hosted, CoreError::NotFound);
-                ensure!(sender.is_some(), CoreError::Forbidden);
-                remote.insert(address);
-            }
-        }
-        if !remote.is_empty() {
-            sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
-                .execute(&mut *tx)
-                .await?;
-            let owner = sender.context("authenticated sender required")?.id;
-            let (pending,retained):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status='pending'),count(*) FROM queue WHERE owner_id=$1").bind(owner).fetch_one(&mut *tx).await?;
-            let global: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            ensure!(
-                pending + remote.len() as i64 <= 10000
-                    && retained + remote.len() as i64 <= 100000
-                    && global + remote.len() as i64 <= 100000,
-                CoreError::Quota
-            );
-        }
-        let mut owners: Vec<_> = local.iter().copied().chain(sender.map(|u| u.id)).collect();
-        owners.sort();
-        owners.dedup();
-        for owner in owners {
-            lock_owner(&mut tx, owner).await?;
-        }
-        let blob = store_blob(&mut tx, &raw).await?;
-        let mut notices = Vec::new();
-        for owner in local {
-            let inbox: Uuid =
-                sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='inbox'")
-                    .bind(owner)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            let (_, _, seq) = append_tx(
-                &mut tx,
-                owner,
-                inbox,
-                blob,
-                &parsed,
-                raw.len() as i64,
-                &[],
-                None,
-            )
-            .await?;
-            notices.push((owner, seq));
-        }
-        if save_sent {
-            let sender = sender.context("saving Sent requires an authenticated sender")?;
-            let sent: Uuid =
-                sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='sent'")
-                    .bind(sender.id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            let (_, _, seq) = append_tx(
-                &mut tx,
-                sender.id,
-                sent,
-                blob,
-                &parsed,
-                raw.len() as i64,
-                &["\\Seen".into()],
-                None,
-            )
-            .await?;
-            notices.push((sender.id, seq));
-        }
-        if !remote.is_empty() {
-            let owner = sender.context("authenticated sender required")?.id;
-            let delta = if crate::storage::holds(&mut tx, owner, blob).await? {
-                0
-            } else {
-                raw.len() as i64
-            };
-            crate::storage::check(&mut tx, owner, delta).await?;
-        }
-        let mut jobs = Vec::new();
-        for address in remote {
-            let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient) VALUES($1,$2,$3,$4,$5)").bind(id).bind(sender.map(|user|user.id)).bind(blob).bind(envelope_from).bind(address).execute(&mut *tx).await?;
-            jobs.push(id);
-        }
+        let plan = crate::delivery_store::resolve(&mut tx, recipients, sender.is_some()).await?;
+        crate::delivery_store::lock(&mut tx, &[&plan], sender.map(|user| user.id)).await?;
+        let outcome = crate::delivery_store::persist(
+            &mut tx,
+            &plan,
+            envelope_from,
+            &raw,
+            &parsed,
+            sender.map(|user| user.id),
+            save_sent,
+            None,
+        )
+        .await?;
         tx.commit().await?;
-        for (owner, seq) in notices {
+        for (owner, seq) in outcome.notices {
             self.notify(owner, seq, "Email");
         }
-        Ok(jobs)
+        Ok(outcome.jobs)
     }
 
     pub async fn sign_message(&self, address: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
-        let address = config::email(address).map_err(invalid)?;
-        let domain = address
-            .rsplit_once('@')
-            .context("sender address is invalid")?
-            .1;
-        let row = sqlx::query(
-            "SELECT dkim_private_key,dkim_selector FROM domains WHERE name=$1 AND active",
-        )
-        .bind(domain)
-        .fetch_one(&self.pool)
-        .await?;
-        let key = STANDARD.decode(row.get::<String, _>("dkim_private_key"))?;
-        let selector: String = row.get("dkim_selector");
-        let domain = domain.to_string();
+        let mut tx = self.pool.begin().await?;
+        let signed = self.sign_message_tx(&mut tx, address, raw).await?;
+        tx.commit().await?;
+        Ok(signed)
+    }
+
+    pub(crate) async fn sign_message_material(
+        &self,
+        domain: String,
+        selector: String,
+        key: String,
+        raw: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let key = STANDARD.decode(key)?;
+        let permit = self.cpu_permit()?;
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let _permit = permit;
             let key = RsaKey::<Sha256>::from_key_der(rustls::pki_types::PrivateKeyDer::Pkcs1(
                 key.into(),
             ))?;

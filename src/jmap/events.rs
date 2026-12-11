@@ -20,7 +20,14 @@ use std::{convert::Infallible, time::Duration};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-const ENTITIES: [&str; 5] = ["Email", "Mailbox", "Thread", "Identity", "EmailSubmission"];
+const ENTITIES: [&str; 6] = [
+    "Email",
+    "Mailbox",
+    "Thread",
+    "Identity",
+    "EmailSubmission",
+    "EmailDelivery",
+];
 #[derive(Deserialize)]
 pub(super) struct Parameters {
     types: Option<String>,
@@ -67,6 +74,7 @@ pub(super) async fn events(
         initial: bool,
         ping: u64,
         authorize_at: tokio::time::Instant,
+        previous: Option<Value>,
     }
     let initial = Stream {
         http,
@@ -80,6 +88,7 @@ pub(super) async fn events(
         initial: true,
         ping,
         authorize_at: tokio::time::Instant::now() + Duration::from_secs(ping),
+        previous: None,
     };
     let stream = futures::stream::unfold(initial, |mut stream| async move {
         if stream.closed {
@@ -93,6 +102,10 @@ pub(super) async fn events(
                         Ok(value) => value,
                         Err(_) => return None,
                     };
+                if stream.previous.as_ref() == Some(&changed) {
+                    continue;
+                }
+                stream.previous = Some(changed.clone());
                 stream.closed = stream.close;
                 return Some((Ok::<_,Infallible>(Event::default().event("state").id(format!("{}_{}",stream.owner,seq)).data(json!({"@type":"StateChange","changed":{stream.owner.to_string():changed}}).to_string())),stream));
             }
