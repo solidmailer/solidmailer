@@ -177,23 +177,33 @@ pub struct Section {
     pub marks_seen: bool,
 }
 
+#[cfg(test)]
 pub fn section(raw: &[u8], attribute: &str) -> Result<Section> {
+    section_limited(raw, attribute, usize::MAX)
+}
+
+pub fn section_limited(raw: &[u8], attribute: &str, budget: usize) -> Result<Section> {
+    use std::borrow::Cow;
     let upper = attribute.to_ascii_uppercase();
     let parsed = MessageParser::default()
         .parse(raw)
         .context("invalid MIME message")?;
     let (label, data, marks_seen) = if upper == "RFC822" {
-        ("RFC822".into(), raw.to_vec(), true)
+        ("RFC822".into(), Cow::Borrowed(raw), true)
     } else if upper == "RFC822.HEADER" {
-        ("RFC822.HEADER".into(), headers(raw).to_vec(), false)
+        ("RFC822.HEADER".into(), Cow::Borrowed(headers(raw)), false)
     } else if upper == "RFC822.TEXT" {
-        ("RFC822.TEXT".into(), body(raw).to_vec(), true)
+        ("RFC822.TEXT".into(), Cow::Borrowed(body(raw)), true)
     } else {
+        ensure!(
+            upper.starts_with("BODY[") || upper.starts_with("BODY.PEEK["),
+            "unsupported FETCH attribute"
+        );
         let bracket = upper.find('[').context("missing body section")?;
         let end = upper.rfind(']').context("unterminated body section")?;
         let mut selected = upper[bracket + 1..end].to_string();
         let data = if selected.is_empty() {
-            raw.to_vec()
+            Cow::Borrowed(raw)
         } else {
             let mut part = parsed.root_part();
             let mut path = Vec::new();
@@ -203,11 +213,17 @@ pub fn section(raw: &[u8], attribute: &str) -> Result<Section> {
                     break;
                 }
                 path.push(chunk.parse::<usize>()?);
-                selected = selected
-                    .get(chunk.len()..)
-                    .unwrap_or_default()
-                    .trim_start_matches('.')
-                    .to_string();
+                let rest = &selected[chunk.len()..];
+                if rest.is_empty() {
+                    selected.clear();
+                } else {
+                    let rest = rest.strip_prefix('.').context("invalid body part path")?;
+                    ensure!(
+                        !rest.is_empty() && !rest.starts_with('.'),
+                        "invalid body part path"
+                    );
+                    selected = rest.to_string();
+                }
             }
             if !path.is_empty() {
                 for (level, index) in path.into_iter().enumerate() {
@@ -225,24 +241,31 @@ pub fn section(raw: &[u8], attribute: &str) -> Result<Section> {
                 }
             }
             if selected.is_empty() {
-                part.raw_body().to_vec()
+                Cow::Borrowed(part.raw_body())
             } else if selected == "MIME" {
-                part.raw_headers().to_vec()
+                Cow::Borrowed(part.raw_headers())
             } else {
                 let source = part
                     .nested()
                     .map(|message| message.root_part().raw())
                     .unwrap_or_else(|| part.raw());
                 if selected == "HEADER" {
-                    headers(source).to_vec()
+                    Cow::Borrowed(headers(source))
                 } else if selected == "TEXT" {
-                    body(source).to_vec()
+                    Cow::Borrowed(body(source))
                 } else if selected.starts_with("HEADER.FIELDS") {
                     let not = selected.starts_with("HEADER.FIELDS.NOT");
                     let start = selected.find('(').context("missing header field list")?;
                     let end = selected
                         .rfind(')')
                         .context("missing header field list terminator")?;
+                    ensure!(
+                        matches!(
+                            selected[..start].trim(),
+                            "HEADER.FIELDS" | "HEADER.FIELDS.NOT"
+                        ) && end == selected.len() - 1,
+                        "invalid header field selector"
+                    );
                     let fields: Vec<_> = selected[start + 1..end]
                         .split_whitespace()
                         .map(str::to_string)
@@ -253,7 +276,7 @@ pub fn section(raw: &[u8], attribute: &str) -> Result<Section> {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-')),
                         "invalid header field name"
                     );
-                    filtered_headers(source, &fields, not)
+                    Cow::Owned(filtered_headers(source, &fields, not))
                 } else {
                     bail!("unsupported body section")
                 }
@@ -273,16 +296,20 @@ pub fn section(raw: &[u8], attribute: &str) -> Result<Section> {
                 .context("body partial requires offset and length")?;
             let offset = offset.parse::<usize>()?;
             let count = count.parse::<usize>()?;
+            ensure!(count > 0, "body partial length must be positive");
             label.push_str(&format!("<{offset}>"));
-            data.get(offset..offset.saturating_add(count).min(data.len()))
-                .unwrap_or_default()
-                .to_vec()
+            let slice = data
+                .get(offset..offset.saturating_add(count).min(data.len()))
+                .unwrap_or_default();
+            ensure!(slice.len() <= budget, crate::core::CoreError::RateLimited);
+            Cow::Owned(slice.to_vec())
         };
         (label, data, !upper.starts_with("BODY.PEEK["))
     };
+    ensure!(data.len() <= budget, crate::core::CoreError::RateLimited);
     Ok(Section {
         label,
-        bytes: data,
+        bytes: data.into_owned(),
         marks_seen,
     })
 }
@@ -346,5 +373,19 @@ mod tests {
         assert_eq!(result.label, "BODY[TEXT]<2>");
         assert!(section(raw, "BODY[999]").is_err());
         assert_eq!(section(raw, "BODY[]<999.4>").unwrap().bytes, b"");
+        assert!(section_limited(raw, "BODY[]", 4).is_err());
+        assert_eq!(
+            section_limited(raw, "BODY[]<0.4>", 4).unwrap().bytes,
+            b"From"
+        );
+        for invalid in [
+            "BODY[1.]",
+            "BODY[1..2]",
+            "INVALID[TEXT]",
+            "BODY[TEXT]<0.0>",
+            "BODY.PEEK[HEADER.FIELDS.BAD (SUBJECT)]",
+        ] {
+            assert!(section(raw, invalid).is_err(), "{invalid}");
+        }
     }
 }

@@ -6,6 +6,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    body::{Body, Bytes, HttpBody},
     extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
@@ -13,6 +14,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
@@ -106,7 +108,13 @@ impl FromRequestParts<HttpState> for Actor {
         state: &HttpState,
     ) -> Result<Self, Self::Rejection> {
         require_secure(&parts.extensions, state)?;
-        let actor = authenticate(state, &parts.headers).await?;
+        let peer = parts
+            .extensions
+            .get::<Transport>()
+            .ok_or(CoreError::Forbidden)?
+            .peer
+            .ip();
+        let actor = authenticate(state, &parts.headers, peer).await?;
         if actor.app_password && parts.uri.path().starts_with("/api/") {
             return Err(CoreError::Forbidden.into());
         }
@@ -125,7 +133,11 @@ fn require_secure(extensions: &axum::http::Extensions, state: &HttpState) -> Res
     }
 }
 
-pub async fn authenticate(state: &HttpState, headers: &HeaderMap) -> Result<Actor, ApiError> {
+pub async fn authenticate(
+    state: &HttpState,
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+) -> Result<Actor, ApiError> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -153,7 +165,7 @@ pub async fn authenticate(state: &HttpState, headers: &HeaderMap) -> Result<Acto
             let (email, password) = decoded.split_once(':').ok_or(CoreError::Unauthorized)?;
             let user = state
                 .app
-                .authenticate(email, password)
+                .authenticate_from(email, password, peer)
                 .await?
                 .ok_or(CoreError::Unauthorized)?;
             return Ok(Actor {
@@ -227,8 +239,68 @@ pub fn router(state: HttpState) -> Router {
             std::time::Duration::from_secs(300),
         ))
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(8))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            response_budget,
+        ))
         .layer(middleware::from_fn(security))
         .with_state(state)
+}
+
+/// Keep the memory reservation attached to each byte allocation, including
+/// chunks retained in Hyper's output buffer for a slow or disconnected reader.
+struct ReservedChunk {
+    bytes: Bytes,
+    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+impl AsRef<[u8]> for ReservedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+async fn response_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let hint = response.body().size_hint();
+    let amount = hint.upper().unwrap_or(128 * 1024).min(u32::MAX as u64) as u32;
+    if amount == 0 {
+        return response;
+    }
+    let Ok(permit) = state
+        .app
+        .response_bytes
+        .clone()
+        .try_acquire_many_owned(amount)
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            "Response capacity is busy; retry shortly.",
+        )
+            .into_response();
+    };
+    let permit = Arc::new(permit);
+    let (mut parts, body) = response.into_parts();
+    if let Some(size) = hint.exact() {
+        if !parts.headers.contains_key(header::CONTENT_LENGTH)
+            && !matches!(
+                parts.status,
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            )
+        {
+            if let Ok(value) = HeaderValue::from_str(&size.to_string()) {
+                parts.headers.insert(header::CONTENT_LENGTH, value);
+            }
+        }
+    }
+    let stream = body.into_data_stream().map(move |chunk| {
+        chunk.map(|bytes| {
+            Bytes::from_owner(ReservedChunk {
+                bytes,
+                _permit: permit.clone(),
+            })
+        })
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 async fn security(request: Request, next: Next) -> Response {
@@ -331,12 +403,18 @@ struct Login {
 }
 async fn login(State(state): State<HttpState>, request: Request) -> Result<Response, ApiError> {
     require_secure(request.extensions(), &state)?;
+    let peer = request
+        .extensions()
+        .get::<Transport>()
+        .ok_or(CoreError::Forbidden)?
+        .peer
+        .ip();
     let Json(input) = Json::<Login>::from_request(request, &state)
         .await
         .map_err(|_| CoreError::Invalid("invalid login request".into()))?;
     let user = state
         .app
-        .authenticate_password(&input.email, &input.password)
+        .authenticate_password_from(&input.email, &input.password, peer)
         .await?
         .ok_or(CoreError::Unauthorized)?;
     session_response(&state, user).await
@@ -491,9 +569,11 @@ async fn install_tls(
         .install(&input.certificate, &input.private_key, &hostname)
         .await
         .map_err(crate::core::invalid)?;
-    sqlx::query("UPDATE settings SET tls_status='ready',tls_error=NULL WHERE singleton")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE settings SET tls_mode='manual',tls_status='ready',tls_error=NULL WHERE singleton",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

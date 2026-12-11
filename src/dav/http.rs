@@ -21,9 +21,8 @@ use axum::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const MAX_RESPONSE: usize = 32 * 1024 * 1024;
-const METHODS: &str =
-    "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MKCALENDAR, COPY, MOVE, PROPFIND, PROPPATCH, REPORT";
+pub(super) const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+const METHODS: &str = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MKCALENDAR, COPY, MOVE, PROPFIND, PROPPATCH, REPORT, LOCK, UNLOCK";
 
 #[derive(Debug, thiserror::Error)]
 #[error("DAV request failed: {0}")]
@@ -61,7 +60,7 @@ async fn handler(
     response.headers_mut().insert(
         "dav",
         HeaderValue::from_static(
-            "1, calendar-access, addressbook, extended-mkcol, sync-collection",
+            "1, 2, calendar-access, addressbook, extended-mkcol, sync-collection",
         ),
     );
     response
@@ -79,7 +78,16 @@ pub fn xml_response(status: StatusCode, body: String) -> Response {
 }
 
 fn failure(error: anyhow::Error) -> Response {
-    let status = if let Some(status) = error.downcast_ref::<Status>() {
+    let status = if error.downcast_ref::<super::locking::Locked>().is_some() {
+        StatusCode::LOCKED
+    } else if error
+        .downcast_ref::<super::reports::Precondition>()
+        .is_some()
+    {
+        StatusCode::FORBIDDEN
+    } else if error.downcast_ref::<super::filters::Limit>().is_some() {
+        StatusCode::INSUFFICIENT_STORAGE
+    } else if let Some(status) = error.downcast_ref::<Status>() {
         status.0
     } else if let Some(error) = error.downcast_ref::<DavError>() {
         match error {
@@ -105,7 +113,17 @@ fn failure(error: anyhow::Error) -> Response {
             }
         }
     };
-    let detail = if let Some(DavError::UidConflict(namespace)) = error.downcast_ref::<DavError>() {
+    let detail = if error.downcast_ref::<super::locking::Locked>().is_some() {
+        "<d:lock-token-submitted/>".to_string()
+    } else if let Some(value) = error.downcast_ref::<super::reports::Precondition>() {
+        format!(
+            "<p:{} xmlns:p=\"{}\"/>",
+            value.name,
+            xml::escape(value.namespace)
+        )
+    } else if error.downcast_ref::<super::filters::Limit>().is_some() {
+        format!("<c:number-of-matches-within-limits xmlns:c=\"{CAL}\"/>")
+    } else if let Some(DavError::UidConflict(namespace)) = error.downcast_ref::<DavError>() {
         format!(
             "<p:no-uid-conflict xmlns:p=\"{}\"/>",
             xml::escape(namespace)
@@ -156,8 +174,8 @@ fn location(user: &User, path: &str) -> Result<Location> {
         config::dav_path(relative).map_err(crate::core::invalid)?,
     ))
 }
-fn conditions(headers: &HeaderMap) -> Conditions {
-    Conditions {
+pub(super) fn conditions(user: &User, path: &str, headers: &HeaderMap) -> Result<Conditions> {
+    Ok(Conditions {
         if_match: headers
             .get(header::IF_MATCH)
             .and_then(|value| value.to_str().ok())
@@ -166,8 +184,56 @@ fn conditions(headers: &HeaderMap) -> Conditions {
             .get(header::IF_NONE_MATCH)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string),
+        if_unmodified_since: headers
+            .get(header::IF_UNMODIFIED_SINCE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(http_date),
+        dav_if: headers
+            .get("if")
+            .map(|value| -> Result<_> {
+                super::locking::IfHeader::parse(value.to_str()?, path, |href| {
+                    resource_path(user, headers, href)
+                })
+            })
+            .transpose()?,
+    })
+}
+fn http_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()
+        .map(|value| value.with_timezone(&chrono::Utc))
+}
+pub(super) fn resource_path(user: &User, headers: &HeaderMap, href: &str) -> Result<String> {
+    let path = if href.starts_with('/') {
+        ensure!(!href.contains(['?', '#']), "invalid resource URI");
+        href.to_string()
+    } else {
+        let destination = url::Url::parse(href)?;
+        ensure!(
+            destination.scheme() == "https"
+                && destination.username().is_empty()
+                && destination.password().is_none()
+                && destination.query().is_none()
+                && destination.fragment().is_none(),
+            Status(StatusCode::BAD_GATEWAY)
+        );
+        let authority = &destination[url::Position::BeforeHost..url::Position::AfterPort];
+        ensure!(
+            headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                == Some(authority),
+            Status(StatusCode::BAD_GATEWAY)
+        );
+        destination.path().to_string()
+    };
+    if let Location::Resource(path) = location(user, &path)? {
+        Ok(path)
+    } else {
+        Err(CoreError::Forbidden.into())
     }
 }
+
 fn depth(headers: &HeaderMap, default: &str) -> Result<String> {
     Ok(headers
         .get("depth")
@@ -189,11 +255,9 @@ async fn execute(
     if method == Method::OPTIONS {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    // Fail closed until RFC 4918 tagged If-list evaluation is implemented.
-    ensure!(
-        !headers.contains_key("if"),
-        Status(StatusCode::PRECONDITION_FAILED)
-    );
+    if headers.contains_key("if") && !matches!(location, Location::Resource(_)) {
+        return Err(Status(StatusCode::PRECONDITION_FAILED).into());
+    }
     if method.as_str() == "PROPFIND" {
         let requested = Requested::parse(body)?;
         let depth = depth(headers, "infinity")?;
@@ -252,7 +316,14 @@ async fn execute(
                 }
             }
             Location::Resource(path) => {
-                let (nodes, snapshot) = app.dav_snapshot(user.id, &path, depth == "1").await?;
+                let (nodes, snapshot) = app
+                    .dav_snapshot_conditional(
+                        user.id,
+                        &path,
+                        depth == "1",
+                        &conditions(user, &path, headers)?,
+                    )
+                    .await?;
                 state = snapshot;
                 ensure!(
                     nodes.iter().any(|node| node.path == path),
@@ -282,26 +353,53 @@ async fn execute(
         return Err(Status(StatusCode::METHOD_NOT_ALLOWED).into());
     };
     match method.as_str() {
+        "REPORT" => {
+            let response = super::reports::execute(app, user, &path, headers, body).await?;
+            Ok(xml_response(StatusCode::MULTI_STATUS, response))
+        }
         "GET" | "HEAD" => {
+            let conditions = conditions(user, &path, headers)?;
             let node = app
-                .dav_node(user.id, &path)
+                .dav_node_with_if(user.id, &path, conditions.dav_if.as_ref())
                 .await?
                 .ok_or(CoreError::NotFound)?;
             ensure!(!node.collection, Status(StatusCode::METHOD_NOT_ALLOWED));
-            let conditions = conditions(headers);
+            if conditions.if_match.is_none() {
+                if let Some(since) = conditions.if_unmodified_since {
+                    ensure!(
+                        node.modified_at.timestamp() <= since.timestamp(),
+                        DavError::Precondition
+                    );
+                }
+            }
             if conditions.if_match.is_some() {
                 (Conditions {
                     if_match: conditions.if_match.clone(),
                     if_none_match: None,
+                    ..Conditions::default()
                 })
                 .check(Some(&node.etag))?;
             }
             if (Conditions {
                 if_match: None,
-                if_none_match: conditions.if_none_match,
+                if_none_match: conditions.if_none_match.clone(),
+                ..Conditions::default()
             })
             .check(Some(&node.etag))
             .is_err()
+            {
+                return Ok((
+                    StatusCode::NOT_MODIFIED,
+                    [(header::ETAG, format!("\"{}\"", node.etag))],
+                )
+                    .into_response());
+            }
+            if conditions.if_none_match.is_none()
+                && headers
+                    .get(header::IF_MODIFIED_SINCE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(http_date)
+                    .is_some_and(|date| node.modified_at.timestamp() <= date.timestamp())
             {
                 return Ok((
                     StatusCode::NOT_MODIFIED,
@@ -329,6 +427,15 @@ async fn execute(
                 HeaderValue::from_str(&size.to_string())?,
             );
             output.insert(
+                header::LAST_MODIFIED,
+                HeaderValue::from_str(
+                    &node
+                        .modified_at
+                        .format("%a, %d %b %Y %H:%M:%S GMT")
+                        .to_string(),
+                )?,
+            );
+            output.insert(
                 "content-security-policy",
                 HeaderValue::from_static("sandbox; default-src 'none'; frame-ancestors 'none'"),
             );
@@ -337,6 +444,71 @@ async fn execute(
                 HeaderValue::from_static("attachment"),
             );
             Ok(response)
+        }
+        "LOCK" => {
+            ensure!(body.len() <= 16384, Status(StatusCode::PAYLOAD_TOO_LARGE));
+            let depth = depth(headers, "infinity")?;
+            ensure!(
+                matches!(depth.as_str(), "0" | "infinity"),
+                "invalid lock depth"
+            );
+            let seconds = headers
+                .get("timeout")
+                .map(|value| value.to_str())
+                .transpose()?
+                .map(|value| {
+                    value.split(',').find_map(|value| {
+                        value
+                            .trim()
+                            .strip_prefix("Second-")
+                            .and_then(|value| value.parse::<i64>().ok())
+                    })
+                })
+                .flatten()
+                .unwrap_or(3600);
+            ensure!(seconds > 0, "invalid lock timeout");
+            let parsed = if body.is_empty() {
+                None
+            } else {
+                Some(xml::parse(body)?)
+            };
+            let (lock, created) = app
+                .dav_lock(
+                    user.id,
+                    &path,
+                    depth == "infinity",
+                    seconds,
+                    parsed.as_ref(),
+                    &conditions(user, &path, headers)?,
+                )
+                .await?;
+            let mut response = xml_response(
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                format!(
+                    "<?xml version=\"1.0\"?><d:prop xmlns:d=\"DAV:\"><d:lockdiscovery>{}</d:lockdiscovery></d:prop>",
+                    lock.render(user)
+                ),
+            );
+            if parsed.is_some() {
+                response.headers_mut().insert(
+                    "lock-token",
+                    HeaderValue::from_str(&format!("<{}>", lock.uri()))?,
+                );
+            }
+            Ok(response)
+        }
+        "UNLOCK" => {
+            let token = headers
+                .get("lock-token")
+                .context("Lock-Token is required")?
+                .to_str()?;
+            app.dav_unlock(user.id, &path, token, &conditions(user, &path, headers)?)
+                .await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
         }
         "PUT" => {
             ensure!(!uri.path().ends_with('/'), Status(StatusCode::CONFLICT));
@@ -354,7 +526,7 @@ async fn execute(
                     &path,
                     body.to_vec(),
                     content_type,
-                    &conditions(headers),
+                    &conditions(user, &path, headers)?,
                 )
                 .await?;
             Ok((
@@ -371,13 +543,20 @@ async fn execute(
                 .into_response())
         }
         "DELETE" => {
-            app.dav_delete(user.id, &path, &conditions(headers)).await?;
+            app.dav_delete(user.id, &path, &conditions(user, &path, headers)?)
+                .await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         "MKCOL" | "MKCALENDAR" => {
             let (kind, properties) = collection_request(method.as_str(), body)?;
-            app.dav_create_collection(user.id, &path, kind, properties)
-                .await?;
+            app.dav_create_collection_conditional(
+                user.id,
+                &path,
+                kind,
+                properties,
+                &conditions(user, &path, headers)?,
+            )
+            .await?;
             Ok(StatusCode::CREATED.into_response())
         }
         "PROPPATCH" => {
@@ -419,7 +598,7 @@ async fn execute(
                 !patch.is_empty() && patch.len() <= 256,
                 "property update limit exceeded"
             );
-            app.dav_patch_properties(user.id, &path, &patch, &conditions(headers))
+            app.dav_patch_properties(user.id, &path, &patch, &conditions(user, &path, headers)?)
                 .await?;
             let response = format!(
                 "<d:response><d:href>{}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
@@ -435,32 +614,7 @@ async fn execute(
                 .get("destination")
                 .context("Destination is required")?
                 .to_str()?;
-            let path_destination = if destination.starts_with('/') {
-                destination.to_string()
-            } else {
-                let destination = url::Url::parse(destination)?;
-                ensure!(
-                    destination.scheme() == "https"
-                        && destination.username().is_empty()
-                        && destination.password().is_none()
-                        && destination.query().is_none()
-                        && destination.fragment().is_none(),
-                    Status(StatusCode::BAD_GATEWAY)
-                );
-                let authority = &destination[url::Position::BeforeHost..url::Position::AfterPort];
-                ensure!(
-                    headers
-                        .get(header::HOST)
-                        .and_then(|value| value.to_str().ok())
-                        == Some(authority),
-                    Status(StatusCode::BAD_GATEWAY)
-                );
-                destination.path().to_string()
-            };
-            let Location::Resource(target) = location_for_destination(user, &path_destination)?
-            else {
-                return Err(CoreError::Forbidden.into());
-            };
+            let target = resource_path(user, headers, destination)?;
             let depth = depth(headers, "infinity")?;
             ensure!(
                 matches!(depth.as_str(), "0" | "infinity")
@@ -480,7 +634,7 @@ async fn execute(
                     method.as_str() == "MOVE",
                     depth == "infinity",
                     overwrite == "T",
-                    &conditions(headers),
+                    &conditions(user, &path, headers)?,
                 )
                 .await?;
             Ok(if created {
@@ -494,9 +648,6 @@ async fn execute(
     }
 }
 
-fn location_for_destination(user: &User, path: &str) -> Result<Location> {
-    location(user, path)
-}
 fn writable(node: &xml::Node) -> bool {
     match node.namespace.as_str() {
         DAV => node.name == "displayname",

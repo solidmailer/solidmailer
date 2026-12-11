@@ -1,13 +1,157 @@
 use crate::config::Config;
 use anyhow::{Context, Result, ensure};
+use rustix::{
+    fd::{AsFd, OwnedFd},
+    fs::{self as unixfs, Mode, OFlags},
+};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::Stdio,
 };
 use tokio::process::Command;
+
+fn directory_at(parent: impl AsFd, name: impl rustix::path::Arg) -> Result<OwnedFd> {
+    Ok(unixfs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+fn private_file(
+    parent: impl AsFd,
+    name: impl rustix::path::Arg,
+    owner: &fs::Metadata,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let fd = unixfs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = fs::File::from(fd);
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= limit,
+        "Invalid private runtime backup file"
+    );
+    let readable = (metadata.uid() == owner.uid() && metadata.mode() & 0o400 != 0)
+        || (metadata.gid() == owner.gid() && metadata.mode() & 0o040 != 0)
+        || metadata.mode() & 0o004 != 0;
+    ensure!(
+        readable,
+        "Runtime backup file is not readable by the service account"
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "Runtime backup file exceeds size limit"
+    );
+    Ok(bytes)
+}
+
+fn optional_file(
+    parent: impl AsFd,
+    name: &str,
+    owner: &fs::Metadata,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
+    match private_file(parent, name, owner, limit) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Anchor reads to directory descriptors: a daemon-controlled symlink cannot
+/// make the root updater archive secrets belonging to another server project.
+fn runtime_files(config: &Config) -> Result<Vec<(String, Vec<u8>)>> {
+    let root = unixfs::open(
+        &config.data_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let owner = fs::File::from(root.try_clone()?).metadata()?;
+    let mut files = Vec::new();
+    if let Some(token) = optional_file(&root, "bootstrap-token", &owner, 128)? {
+        files.push(("bootstrap-token".into(), token));
+    }
+    match directory_at(&root, "tls") {
+        Ok(tls) => {
+            match unixfs::readlinkat(&tls, "current", Vec::new()) {
+                Ok(link) => {
+                    let link = link.to_str()?;
+                    let (directory, version) =
+                        link.split_once('/').context("Invalid TLS backup link")?;
+                    ensure!(
+                        directory == "versions" && uuid::Uuid::parse_str(version).is_ok(),
+                        "TLS backup link must name a version inside the data directory"
+                    );
+                    let versions = directory_at(&tls, "versions")?;
+                    let version = directory_at(&versions, version)?;
+                    files.push((
+                        "tls/certificate.pem".into(),
+                        private_file(&version, "certificate.pem", &owner, 128 * 1024)?,
+                    ));
+                    files.push((
+                        "tls/private-key.pem".into(),
+                        private_file(&version, "private-key.pem", &owner, 64 * 1024)?,
+                    ));
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(account) = optional_file(&tls, "acme-account.json", &owner, 64 * 1024)? {
+                files.push(("tls/acme-account.json".into(), account));
+            }
+        }
+        Err(error)
+            if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error),
+    }
+    match directory_at(&root, "keys") {
+        Ok(directory) => {
+            let mut entries = unixfs::Dir::read_from(&directory)?;
+            let mut count = 0;
+            for entry in &mut entries {
+                let entry = entry?;
+                let name = entry.file_name().to_str()?;
+                if matches!(name, "." | "..") {
+                    continue;
+                }
+                count += 1;
+                ensure!(
+                    count <= 16
+                        && !name.is_empty()
+                        && name.len() <= 128
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
+                    "Invalid runtime key directory"
+                );
+                files.push((
+                    format!("keys/{name}"),
+                    private_file(&directory, name, &owner, 64 * 1024)?,
+                ));
+            }
+        }
+        Err(error)
+            if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(files)
+}
 
 /// Configure libpq without putting a password or connection URL in process arguments.
 pub fn postgres_command(program: &str, database_url: &str) -> Result<Command> {
@@ -115,7 +259,7 @@ pub async fn create(config: &Config, config_path: &Path, output: &Path) -> Resul
         "PostgreSQL produced an invalid custom-format backup"
     );
     let config_bytes = fs::read(config_path)?;
-    let certificate_dir = fs::canonicalize(config.data_dir.join("tls/current")).ok();
+    let private_files = runtime_files(config)?;
     let archive_path = temporary.path().join("backup.tar.gz");
     let archive_file = OpenOptions::new()
         .create_new(true)
@@ -124,27 +268,29 @@ pub async fn create(config: &Config, config_path: &Path, output: &Path) -> Resul
         .open(&archive_path)?;
     let encoder = flate2::write::GzEncoder::new(archive_file, flate2::Compression::fast());
     let mut archive = tar::Builder::new(encoder);
+    let mut files = serde_json::Map::new();
+    files.insert("config.toml".into(),serde_json::json!({"bytes":config_bytes.len(),"sha256":hex::encode(Sha256::digest(&config_bytes))}));
     add(&mut archive, "config.toml", &config_bytes)?;
-    if let Ok(token) = fs::read(config.data_dir.join("bootstrap-token")) {
-        add(&mut archive, "bootstrap-token", &token)?;
+    for (name, bytes) in private_files {
+        files.insert(
+            name.clone(),
+            serde_json::json!({"bytes":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))}),
+        );
+        add(&mut archive, &name, &bytes)?;
     }
+    let mut database = fs::File::open(&dump_path)?;
+    let mut hash = Sha256::new();
+    let mut block = [0u8; 64 * 1024];
+    loop {
+        let count = database.read(&mut block)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&block[..count]);
+    }
+    files.insert("database.dump".into(),serde_json::json!({"bytes":database.metadata()?.len(),"sha256":hex::encode(hash.finalize())}));
     archive.append_path_with_name(&dump_path, "database.dump")?;
-    if let Some(directory) = certificate_dir {
-        add(
-            &mut archive,
-            "tls/certificate.pem",
-            &fs::read(directory.join("certificate.pem"))?,
-        )?;
-        add(
-            &mut archive,
-            "tls/private-key.pem",
-            &fs::read(directory.join("private-key.pem"))?,
-        )?;
-    }
-    if let Ok(account) = fs::read(config.data_dir.join("tls/acme-account.json")) {
-        add(&mut archive, "tls/acme-account.json", &account)?;
-    }
-    add(&mut archive,"manifest.json",serde_json::to_string_pretty(&serde_json::json!({"format":1,"solidmailer":crate::VERSION,"created_at":chrono::Utc::now(),"database":"PostgreSQL","contains_secrets":true}))?.as_bytes())?;
+    add(&mut archive,"manifest.json",serde_json::to_string_pretty(&serde_json::json!({"format":1,"solidmailer":crate::VERSION,"created_at":chrono::Utc::now(),"database":"PostgreSQL","contains_secrets":true,"files":files}))?.as_bytes())?;
     let mut file = archive.into_inner()?.finish()?;
     file.flush()?;
     file.sync_all()?;

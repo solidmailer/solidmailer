@@ -40,6 +40,12 @@ assert client.append("INBOX", None, '"10-Dec-2026 12:00:00 +0000"', raw)[0] == "
 assert client.select()[1] == [b"1"]
 assert client.search(None, "ALL")[1] == [b"1"]
 assert client.search(None, "UNSEEN")[1] == [b"1"]
+try:
+    result = client.fetch("1", "(BODY[TEXT] INVALID[TEXT])")
+    assert result[0] != "OK", result
+except imaplib.IMAP4.error:
+    pass
+assert client.search(None, "UNSEEN")[1] == [b"1"]  # Invalid FETCH must not mark the message seen.
 assert client.search(None, "NEW")[1] == [b"1"]
 assert client.search(None, "SUBJECT", '"UTF-8"')[1] == [b"1"]
 result = client.fetch("1", "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE BODY.PEEK[])")

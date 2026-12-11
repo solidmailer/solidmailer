@@ -123,7 +123,19 @@ pub async fn connection(
                     continue;
                 };
                 let authenticated = match credentials {
-                    Ok((name, password)) => app.authenticate(&name, &password).await?,
+                    Ok((name, password)) => {
+                        match app
+                            .authenticate_from(&name, &password, wire.peer.ip())
+                            .await
+                        {
+                            Ok(user) => user,
+                            Err(error) => {
+                                tracing::debug!(error=%error,"SMTP authentication temporarily unavailable");
+                                wire.write("454 4.7.0 Authentication temporarily unavailable; retry later\r\n").await?;
+                                continue;
+                            }
+                        }
+                    }
                     Err(_) => None,
                 };
                 if let Some(user) = authenticated {

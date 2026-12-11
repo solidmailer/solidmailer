@@ -130,10 +130,12 @@ async fn listen(
             accepted=listener.accept()=>{
                 let (stream,peer)=accepted?;
                 let Ok(permit)=app.connections.clone().try_acquire_owned() else{drop(stream);continue};
+                let Some(peer_permit)=app.peer_connections.acquire(peer.ip(),app.config.max_connections_per_ip) else{drop(stream);continue};
                 stream.set_nodelay(true)?;
                 let app=app.clone();let tls=tls.clone();let router=router.clone();
                 connections.spawn(async move {
                     let _permit=permit;
+                    let _peer_permit=peer_permit;
                     let outcome=async {
                         let mut wire=Wire::plain(stream,peer);
                         if matches!(protocol,Protocol::Https|Protocol::Smtps|Protocol::Imaps|Protocol::Pop3s){wire=wire.upgrade(tls.server_config(matches!(protocol,Protocol::Https)).await).await?;}
@@ -206,14 +208,18 @@ async fn redirect(State(state): State<HttpState>) -> Response {
 }
 
 async fn housekeeping(app: Arc<App>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(3600));
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
     loop {
         interval.tick().await;
         let result=async {
             sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
-            Ok::<_,sqlx::Error>(())
+            app.collect_blobs().await?;
+            Ok::<_,anyhow::Error>(())
         }.await;
         if let Err(error) = result {
             tracing::warn!(error=%error,"scheduled cleanup failed");

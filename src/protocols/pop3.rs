@@ -29,6 +29,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     let mut username = String::new();
     let mut account: Option<User> = None;
     let mut guard = None;
+    let mut _snapshot_budget = None;
     let mut mailbox = Uuid::nil();
     let mut entries: Vec<(Uuid, i64)> = Vec::new();
     let mut deleted: HashSet<usize> = HashSet::new();
@@ -95,7 +96,17 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                     sasl_plain(&response)
                 };
                 let user = match credentials {
-                    Ok((name, password)) => app.authenticate(&name, &password).await?,
+                    Ok((name, password)) => match app
+                        .authenticate_from(&name, &password, wire.peer.ip())
+                        .await
+                    {
+                        Ok(user) => user,
+                        Err(error) => {
+                            tracing::debug!(error=%error,"POP3 authentication temporarily unavailable");
+                            wire.write("-ERR [SYS/TEMP] Authentication temporarily unavailable; retry later\r\n").await?;
+                            continue;
+                        }
+                    },
                     Err(_) => None,
                 };
                 let Some(user) = user else {
@@ -124,8 +135,29 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                 });
                 let inbox = app.mailbox_named(user.id, "INBOX").await?;
                 mailbox = inbox.id;
-                entries=sqlx::query_as("SELECT m.id,m.size FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid")
-                    .bind(mailbox).bind(user.id).fetch_all(&app.pool).await?;
+                let snapshot=async {
+                    let mut tx=app.pool.begin().await?;
+                    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+                    let count:i64=sqlx::query_scalar("SELECT count(*) FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2").bind(mailbox).bind(user.id).fetch_one(&mut *tx).await?;
+                    anyhow::ensure!((0..=100000).contains(&count),crate::core::CoreError::RateLimited);
+                    let budget=app.snapshot_budget.clone().try_acquire_many_owned(count as u32).map_err(|_|crate::core::CoreError::RateLimited)?;
+                    let rows:Vec<(Uuid,i64)>=sqlx::query_as("SELECT m.id,m.size FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001").bind(mailbox).bind(user.id).fetch_all(&mut *tx).await?;
+                    tx.commit().await?;
+                    Ok::<_,anyhow::Error>((rows,budget))
+                }.await;
+                match snapshot {
+                    Ok((rows, budget)) => {
+                        entries = rows;
+                        _snapshot_budget = Some(budget);
+                    }
+                    Err(error) => {
+                        tracing::debug!(error=%error,"POP3 snapshot unavailable");
+                        guard = None;
+                        wire.write("-ERR [SYS/TEMP] Maildrop capacity is busy; retry later\r\n")
+                            .await?;
+                        continue;
+                    }
+                }
                 wire.write(format!("+OK {} messages\r\n", entries.len()))
                     .await?;
                 account = Some(user);

@@ -115,7 +115,7 @@ impl TlsManager {
         Ok(())
     }
 
-    pub async fn obtain(&self, hostname: &str, email: &str) -> Result<()> {
+    pub async fn obtain(&self, hostname: &str, email: &str) -> Result<(String, String)> {
         ensure!(
             self.config.acme_bind.is_some(),
             "automatic TLS requires an HTTP-01 listener"
@@ -169,7 +169,7 @@ impl TlsManager {
             );
             let private = order.finalize().await?;
             let certificate = order.poll_certificate(&RetryPolicy::default()).await?;
-            self.install(&certificate, &private, hostname).await
+            Ok((certificate, private))
         }
         .await;
         let mut challenges = self.challenges.write().await;
@@ -219,12 +219,15 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
                 tls.obtain(&settings.hostname, &settings.acme_email),
             )
             .await;
+            // A timeout cancels obtain before its normal challenge cleanup.
+            tls.challenges.write().await.clear();
+            let issued = issued
+                .context("certificate order timed out")
+                .and_then(|result| result);
+            let result = finalize_order(&mut transaction, &tls, &settings, issued).await;
+            // Persist an error status too; rolling back would hide it from the panel.
             transaction.commit().await?;
-            issued.context("certificate order timed out")??;
-            sqlx::query("UPDATE settings SET tls_status='ready',tls_error=NULL WHERE singleton")
-                .execute(&app.pool)
-                .await?;
-            Ok(true)
+            result
         }
         .await;
         match work {
@@ -237,12 +240,6 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
                 failures = failures.saturating_add(1);
                 let description = error.to_string().chars().take(1000).collect::<String>();
                 tracing::warn!(error=%description,"automatic TLS is pending; check hostname DNS and public port 80");
-                let _ = sqlx::query(
-                    "UPDATE settings SET tls_status='error',tls_error=$1 WHERE singleton",
-                )
-                .bind(description)
-                .execute(&app.pool)
-                .await;
                 retry_at = tokio::time::Instant::now()
                     + Duration::from_secs(
                         (60u64.saturating_mul(2u64.pow(failures.min(6)))).min(3600),
@@ -250,6 +247,50 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             }
         }
         tokio::select! { _=tokio::time::sleep(Duration::from_secs(60))=>{}, _=app.configured.notified()=>{} }
+    }
+}
+
+/// Only fence the final local installation, never a network ACME order. A
+/// hostname/mode change makes the old result obsolete, including its errors.
+pub async fn finalize_order(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tls: &TlsManager,
+    expected: &crate::model::Settings,
+    issued: Result<(String, String)>,
+) -> Result<bool> {
+    let current: (String, String, String) = sqlx::query_as(
+        "SELECT hostname,acme_email,tls_mode FROM settings WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    if current
+        != (
+            expected.hostname.clone(),
+            expected.acme_email.clone(),
+            "automatic".to_string(),
+        )
+    {
+        return Ok(false);
+    }
+    let result = match issued {
+        Ok((certificate, key)) => tls.install(&certificate, &key, &expected.hostname).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => {
+            sqlx::query("UPDATE settings SET tls_status='ready',tls_error=NULL WHERE singleton")
+                .execute(&mut **transaction)
+                .await?;
+            Ok(true)
+        }
+        Err(error) => {
+            let description = error.to_string().chars().take(1000).collect::<String>();
+            sqlx::query("UPDATE settings SET tls_status='error',tls_error=$1 WHERE singleton")
+                .bind(description)
+                .execute(&mut **transaction)
+                .await?;
+            Err(error)
+        }
     }
 }
 

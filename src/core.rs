@@ -15,12 +15,11 @@ use mail_auth::{
 use sha2::{Digest, Sha256 as Digest256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::OpenOptions,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, Semaphore, broadcast};
 use uuid::Uuid;
@@ -60,7 +59,9 @@ pub struct App {
     pub connections: Arc<Semaphore>,
     pub snapshot_budget: Arc<Semaphore>,
     pub maildrop_locks: Mutex<HashSet<Uuid>>,
-    auth_rate: Mutex<HashMap<String, (Instant, u32)>>,
+    auth_rate: crate::limits::Authentication,
+    pub peer_connections: crate::limits::Connections,
+    pub response_bytes: Arc<Semaphore>,
     dummy_password: String,
 }
 
@@ -79,7 +80,9 @@ impl App {
             configured: Notify::new(),
             auth_slots: Semaphore::new(4),
             transfer_slots: Semaphore::new(4),
-            auth_rate: Mutex::new(HashMap::new()),
+            auth_rate: crate::limits::Authentication::default(),
+            peer_connections: crate::limits::Connections::default(),
+            response_bytes: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             dummy_password: auth::hash_password(auth::token()).await?,
             maildrop_locks: Mutex::new(HashSet::new()),
         });
@@ -228,32 +231,27 @@ impl App {
     }
 
     pub async fn authenticate(&self, address: &str, password: &str) -> Result<Option<User>> {
+        self.authenticate_from(address, password, std::net::Ipv4Addr::LOCALHOST.into())
+            .await
+    }
+    pub async fn authenticate_from(
+        &self,
+        address: &str,
+        password: &str,
+        peer: std::net::IpAddr,
+    ) -> Result<Option<User>> {
+        ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
+        let result = self.authenticate_inner(address, password).await;
+        if matches!(result, Ok(None)) {
+            self.auth_rate.failed(peer);
+        }
+        result
+    }
+    async fn authenticate_inner(&self, address: &str, password: &str) -> Result<Option<User>> {
         if address.len() > 254 || password.len() > 1024 {
             return Ok(None);
         }
         let normalized = address.trim().to_ascii_lowercase();
-        {
-            let mut attempts = self
-                .auth_rate
-                .lock()
-                .map_err(|_| anyhow::anyhow!("authentication limiter unavailable"))?;
-            if attempts.len() >= 8192 {
-                attempts.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(60));
-            }
-            if attempts.len() >= 8192 {
-                return Err(CoreError::RateLimited.into());
-            }
-            let entry = attempts
-                .entry(normalized.clone())
-                .or_insert((Instant::now(), 0));
-            if entry.0.elapsed() >= Duration::from_secs(60) {
-                *entry = (Instant::now(), 0);
-            }
-            if entry.1 >= 30 {
-                return Err(CoreError::RateLimited.into());
-            }
-            entry.1 += 1;
-        }
         let row = sqlx::query("SELECT id, password_hash, active FROM users WHERE email = $1")
             .bind(&normalized)
             .fetch_optional(&self.pool)
@@ -290,15 +288,15 @@ impl App {
             );
             if verified {
                 if let Some(owner) = owner {
-                    if let Ok(mut attempts) = self.auth_rate.lock() {
-                        attempts.remove(&normalized);
-                    }
                     return db::user(&self.pool, owner).await;
                 }
             }
             return Ok(None);
         }
-        let _slot = self.auth_slots.acquire().await?;
+        let _slot = self
+            .auth_slots
+            .try_acquire()
+            .map_err(|_| CoreError::RateLimited)?;
         let stored = row
             .as_ref()
             .map(|r| r.get::<String, _>("password_hash"))
@@ -312,9 +310,6 @@ impl App {
             return Ok(None);
         }
         if verified {
-            if let Ok(mut attempts) = self.auth_rate.lock() {
-                attempts.remove(&normalized);
-            }
             return db::user(&self.pool, id).await;
         }
         Ok(None)
@@ -325,10 +320,21 @@ impl App {
         address: &str,
         password: &str,
     ) -> Result<Option<User>> {
+        self.authenticate_password_from(address, password, std::net::Ipv4Addr::LOCALHOST.into())
+            .await
+    }
+    pub async fn authenticate_password_from(
+        &self,
+        address: &str,
+        password: &str,
+        peer: std::net::IpAddr,
+    ) -> Result<Option<User>> {
         if password.starts_with("smapp_") {
+            ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
+            self.auth_rate.failed(peer);
             return Ok(None);
         }
-        self.authenticate(address, password).await
+        self.authenticate_from(address, password, peer).await
     }
 
     pub async fn create_session(&self, owner: Uuid) -> Result<String> {
@@ -461,6 +467,13 @@ impl App {
         let result=sqlx::query("INSERT INTO domains(name,dkim_selector,dkim_private_key,dkim_public_key) VALUES ($1,'sm1',$2,$3) ON CONFLICT DO NOTHING")
             .bind(&name).bind(private).bind(public).execute(&mut *tx).await?;
         ensure!(result.rows_affected() == 1, CoreError::Conflict);
+        for local in ["postmaster", "abuse"] {
+            sqlx::query("INSERT INTO aliases(address,owner_id) VALUES($1,$2)")
+                .bind(format!("{local}@{name}"))
+                .bind(actor.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'domain.created',$2)")
             .bind(actor.id)
             .bind(name)
@@ -472,7 +485,7 @@ impl App {
 
     pub async fn resolve_recipient(&self, address: &str) -> Result<Option<Uuid>> {
         let normalized = config::email(address).map_err(invalid)?;
-        Ok(sqlx::query_scalar::<_,Uuid>("SELECT u.id FROM users u JOIN domains d ON d.name=u.domain WHERE u.active AND d.active AND (u.email=$1 OR u.id IN(SELECT owner_id FROM aliases WHERE address=$1)) LIMIT 1")
+        Ok(sqlx::query_scalar::<_,Uuid>("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR u.id IN(SELECT owner_id FROM aliases WHERE address=$1)) LIMIT 1")
             .bind(normalized).fetch_optional(&self.pool).await?)
     }
 
@@ -481,7 +494,7 @@ impl App {
             return Ok(false);
         };
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM domains WHERE name=$1 AND active)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM domains WHERE name=$1)")
                 .bind(domain.to_ascii_lowercase())
                 .fetch_one(&self.pool)
                 .await?,
@@ -490,11 +503,8 @@ impl App {
 
     pub async fn can_send_as(&self, user: &User, address: &str) -> Result<bool> {
         let normalized = config::email(address).map_err(invalid)?;
-        if user.email == normalized {
-            return Ok(true);
-        }
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM aliases WHERE owner_id=$1 AND address=$2)",
+            "SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))",
         )
         .bind(user.id)
         .bind(normalized)
@@ -589,39 +599,18 @@ impl App {
         ensure!(mailbox.role.is_none(), CoreError::Forbidden);
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        let messages: Vec<Uuid> =
-            sqlx::query_scalar("SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1")
-                .bind(id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let messages: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1 LIMIT 100001",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        unlink_tx(&mut tx, owner, id, &messages).await?;
         sqlx::query("DELETE FROM mailboxes WHERE id=$1 AND owner_id=$2")
             .bind(id)
             .bind(owner)
             .execute(&mut *tx)
             .await?;
-        for message in messages {
-            let remains: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM mailbox_messages WHERE message_id=$1)",
-            )
-            .bind(message)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !remains {
-                sqlx::query("DELETE FROM messages WHERE id=$1 AND owner_id=$2")
-                    .bind(message)
-                    .bind(owner)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            change(
-                &mut tx,
-                owner,
-                "Email",
-                &message.to_string(),
-                if remains { "updated" } else { "destroyed" },
-            )
-            .await?;
-        }
         let seq = change(&mut tx, owner, "Mailbox", &id.to_string(), "destroyed").await?;
         tx.commit().await?;
         self.notify(owner, seq, "Mailbox");
@@ -663,6 +652,7 @@ impl App {
         flags: Vec<String>,
         received: Option<DateTime<Utc>>,
     ) -> Result<(Uuid, i64)> {
+        let raw = mail::canonicalize(raw).map_err(invalid)?;
         ensure!(
             raw.len() <= self.config.max_message_bytes,
             CoreError::Invalid("message size limit exceeded".into())
@@ -695,12 +685,30 @@ impl App {
         raw: Vec<u8>,
         sender: Option<&User>,
     ) -> Result<Vec<Uuid>> {
+        self.deliver_with_sent(envelope_from, recipients, raw, sender, false)
+            .await
+    }
+    pub async fn deliver_with_sent(
+        &self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw: Vec<u8>,
+        sender: Option<&User>,
+        save_sent: bool,
+    ) -> Result<Vec<Uuid>> {
+        let raw = mail::canonicalize(raw).map_err(invalid)?;
+        let normalized_from = if envelope_from.is_empty() && sender.is_none() {
+            String::new()
+        } else {
+            config::email(envelope_from).map_err(invalid)?
+        };
+        let envelope_from = normalized_from.as_str();
         ensure!(
             !recipients.is_empty() && recipients.len() <= 100,
             CoreError::Invalid("between 1 and 100 recipients are required".into())
         );
         ensure!(
-            raw.len() <= self.config.max_message_bytes,
+            raw.len() <= self.config.max_message_bytes + 8192,
             CoreError::Invalid("message size limit exceeded".into())
         );
         if let Some(user) = sender {
@@ -716,33 +724,69 @@ impl App {
             }
         }
         let raw = if sender.is_some() {
-            self.sign_message(envelope_from, mail::without_bcc(&raw))
-                .await?
+            let from = mail::sender_addresses(&raw)
+                .map_err(invalid)?
+                .into_iter()
+                .next()
+                .context("missing From address")?;
+            // DMARC aligns DKIM with the visible From domain. The envelope may
+            // use another address owned by the same account.
+            self.sign_message(&from, mail::without_bcc(&raw)).await?
         } else {
             raw
         };
         let parsed = mail::metadata(&raw).map_err(invalid)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT singleton FROM settings WHERE singleton FOR SHARE")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(user) = sender {
+            for address in std::iter::once(envelope_from.to_string())
+                .chain(mail::sender_addresses(&raw).map_err(invalid)?)
+            {
+                let permitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(address).fetch_one(&mut *tx).await?;
+                ensure!(permitted, CoreError::Forbidden);
+            }
+        }
         let mut local = HashSet::new();
         let mut remote = HashSet::new();
         for recipient in recipients {
             let address = config::email(recipient).map_err(invalid)?;
-            match self.resolve_recipient(&address).await? {
-                Some(id) => {
-                    local.insert(id);
-                }
-                None if self.is_local_domain(&address).await? => {
-                    return Err(CoreError::NotFound.into());
-                }
-                None => {
-                    ensure!(sender.is_some(), CoreError::Forbidden);
-                    remote.insert(address);
-                }
+            let owner:Option<Uuid>=sqlx::query_scalar("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR EXISTS(SELECT 1 FROM aliases a WHERE a.address=$1 AND a.owner_id=u.id)) LIMIT 1").bind(&address).fetch_optional(&mut *tx).await?;
+            if let Some(owner) = owner {
+                local.insert(owner);
+            } else {
+                let hosted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM domains WHERE name=split_part($1,'@',2))",
+                )
+                .bind(&address)
+                .fetch_one(&mut *tx)
+                .await?;
+                ensure!(!hosted, CoreError::NotFound);
+                ensure!(sender.is_some(), CoreError::Forbidden);
+                remote.insert(address);
             }
+        }
+        if !remote.is_empty() {
+            sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
+                .execute(&mut *tx)
+                .await?;
+            let owner = sender.context("authenticated sender required")?.id;
+            let (pending,retained):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status='pending'),count(*) FROM queue WHERE owner_id=$1").bind(owner).fetch_one(&mut *tx).await?;
+            let global: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            ensure!(
+                pending + remote.len() as i64 <= 10000
+                    && retained + remote.len() as i64 <= 100000
+                    && global + remote.len() as i64 <= 100000,
+                CoreError::Quota
+            );
         }
         let mut owners: Vec<_> = local.iter().copied().chain(sender.map(|u| u.id)).collect();
         owners.sort();
         owners.dedup();
-        let mut tx = self.pool.begin().await?;
         for owner in owners {
             lock_owner(&mut tx, owner).await?;
         }
@@ -767,14 +811,8 @@ impl App {
             .await?;
             notices.push((owner, seq));
         }
-        let mut jobs = Vec::new();
-        for address in remote {
-            let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient) VALUES($1,$2,$3,$4,$5)")
-                .bind(id).bind(sender.map(|u|u.id)).bind(blob).bind(envelope_from).bind(address).execute(&mut *tx).await?;
-            jobs.push(id);
-        }
-        if let Some(sender) = sender {
+        if save_sent {
+            let sender = sender.context("saving Sent requires an authenticated sender")?;
             let sent: Uuid =
                 sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='sent'")
                     .bind(sender.id)
@@ -792,6 +830,21 @@ impl App {
             )
             .await?;
             notices.push((sender.id, seq));
+        }
+        if !remote.is_empty() {
+            let owner = sender.context("authenticated sender required")?.id;
+            let delta = if crate::storage::holds(&mut tx, owner, blob).await? {
+                0
+            } else {
+                raw.len() as i64
+            };
+            crate::storage::check(&mut tx, owner, delta).await?;
+        }
+        let mut jobs = Vec::new();
+        for address in remote {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient) VALUES($1,$2,$3,$4,$5)").bind(id).bind(sender.map(|user|user.id)).bind(blob).bind(envelope_from).bind(address).execute(&mut *tx).await?;
+            jobs.push(id);
         }
         tx.commit().await?;
         for (owner, seq) in notices {
@@ -823,11 +876,15 @@ impl App {
                 .selector(selector)
                 .headers([
                     "From",
+                    "Sender",
+                    "Reply-To",
                     "To",
                     "Cc",
                     "Subject",
                     "Date",
                     "Message-ID",
+                    "In-Reply-To",
+                    "References",
                     "MIME-Version",
                     "Content-Type",
                     "Content-Transfer-Encoding",
@@ -876,11 +933,14 @@ impl App {
         lock_owner(&mut tx, owner).await?;
         let rows:Vec<(Uuid,Vec<String>)>=sqlx::query_as("SELECT mm.mailbox_id,mm.flags FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE m.owner_id=$1 AND mm.message_id=$2")
             .bind(owner).bind(id).fetch_all(&mut *tx).await?;
-        let mut updated = rows
-            .iter()
-            .find(|row| row.0 == mailbox)
-            .map(|row| row.1.clone())
-            .ok_or(CoreError::NotFound)?;
+        let mut updated = mail::normalize_flags(
+            &rows
+                .iter()
+                .find(|row| row.0 == mailbox)
+                .map(|row| row.1.clone())
+                .ok_or(CoreError::NotFound)?,
+        )
+        .map_err(invalid)?;
         match operation {
             "replace" => updated = flags,
             "add" => {
@@ -950,29 +1010,21 @@ impl App {
             let target_id = if move_messages {
                 *id
             } else {
-                let quota: i64 = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id=$1")
-                    .bind(owner)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE((SELECT sum(size) FROM messages WHERE owner_id=$1),0)::bigint+COALESCE((SELECT sum(octet_length(content)) FROM dav_nodes WHERE owner_id=$1),0)::bigint",
-                )
-                .bind(owner)
-                .fetch_one(&mut *tx)
-                .await?;
                 let size: i64 =
                     sqlx::query_scalar("SELECT size FROM messages WHERE id=$1 AND owner_id=$2")
                         .bind(id)
                         .bind(owner)
                         .fetch_one(&mut *tx)
                         .await?;
-                ensure!(
-                    used.checked_add(size).is_some_and(|value| value <= quota),
-                    CoreError::Quota
-                );
+                crate::storage::check(&mut tx, owner, size).await?;
                 let copy = Uuid::new_v4();
                 sqlx::query("INSERT INTO messages(id,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at) SELECT $1,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at FROM messages WHERE id=$2 AND owner_id=$3")
                     .bind(copy).bind(id).bind(owner).execute(&mut *tx).await?;
+                let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM messages WHERE id=$1")
+                    .bind(copy)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                change(&mut tx, owner, "Thread", &thread.to_string(), "updated").await?;
                 copy
             };
             let existing: Option<i64> = sqlx::query_scalar(
@@ -1027,6 +1079,13 @@ impl App {
     pub async fn destroy_message(&self, owner: Uuid, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
+        let thread: Uuid =
+            sqlx::query_scalar("SELECT thread_id FROM messages WHERE id=$1 AND owner_id=$2")
+                .bind(id)
+                .bind(owner)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(CoreError::NotFound)?;
         let boxes:Vec<Uuid>=sqlx::query_scalar("SELECT mm.mailbox_id FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE m.id=$1 AND m.owner_id=$2").bind(id).bind(owner).fetch_all(&mut *tx).await?;
         let result = sqlx::query("DELETE FROM messages WHERE id=$1 AND owner_id=$2")
             .bind(id)
@@ -1034,6 +1093,7 @@ impl App {
             .execute(&mut *tx)
             .await?;
         ensure!(result.rows_affected() == 1, CoreError::NotFound);
+        thread_changed(&mut tx, owner, thread).await?;
         let mut seq = change(&mut tx, owner, "Email", &id.to_string(), "destroyed").await?;
         for mailbox in boxes {
             seq = change(&mut tx, owner, "Mailbox", &mailbox.to_string(), "updated").await?;
@@ -1044,45 +1104,9 @@ impl App {
     }
 
     pub async fn unlink(&self, owner: Uuid, mailbox: Uuid, ids: &[Uuid]) -> Result<()> {
-        self.mailbox(owner, mailbox).await?;
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        let mut latest = 0;
-        for id in ids {
-            let result =
-                sqlx::query("DELETE FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2")
-                    .bind(mailbox)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-            if result.rows_affected() == 0 {
-                continue;
-            }
-            let remaining: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM mailbox_messages WHERE message_id=$1)",
-            )
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !remaining {
-                sqlx::query("DELETE FROM messages WHERE id=$1 AND owner_id=$2")
-                    .bind(id)
-                    .bind(owner)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            latest = change(
-                &mut tx,
-                owner,
-                "Email",
-                &id.to_string(),
-                if remaining { "updated" } else { "destroyed" },
-            )
-            .await?;
-        }
-        if latest > 0 {
-            latest = change(&mut tx, owner, "Mailbox", &mailbox.to_string(), "updated").await?;
-        }
+        let latest = unlink_tx(&mut tx, owner, mailbox, ids).await?;
         tx.commit().await?;
         if latest > 0 {
             self.notify(owner, latest, "Email");
@@ -1152,7 +1176,58 @@ pub async fn change(
     Ok(seq)
 }
 
-async fn store_blob(tx: &mut Transaction<'_, Postgres>, raw: &[u8]) -> Result<Uuid> {
+pub(crate) async fn thread_changed(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    thread: Uuid,
+) -> Result<i64> {
+    let remains: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id=$1 AND thread_id=$2)",
+    )
+    .bind(owner)
+    .bind(thread)
+    .fetch_one(&mut **tx)
+    .await?;
+    change(
+        tx,
+        owner,
+        "Thread",
+        &thread.to_string(),
+        if remains { "updated" } else { "destroyed" },
+    )
+    .await
+}
+
+pub(crate) async fn unlink_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    mailbox: Uuid,
+    ids: &[Uuid],
+) -> Result<i64> {
+    ensure!(
+        ids.len() <= 100000,
+        CoreError::Invalid("message operation limit exceeded".into())
+    );
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=$1 AND owner_id=$2)")
+            .bind(mailbox)
+            .bind(owner)
+            .fetch_one(&mut **tx)
+            .await?;
+    ensure!(exists, CoreError::NotFound);
+    let removed:Vec<Uuid>=sqlx::query_scalar("DELETE FROM mailbox_messages mm USING messages m WHERE mm.mailbox_id=$1 AND mm.message_id=m.id AND m.owner_id=$2 AND mm.message_id=ANY($3) RETURNING mm.message_id").bind(mailbox).bind(owner).bind(ids).fetch_all(&mut **tx).await?;
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    let destroyed:Vec<(Uuid,Uuid)>=sqlx::query_as("DELETE FROM messages m WHERE m.owner_id=$1 AND m.id=ANY($2) AND NOT EXISTS(SELECT 1 FROM mailbox_messages mm WHERE mm.message_id=m.id) RETURNING m.id,m.thread_id").bind(owner).bind(&removed).fetch_all(&mut **tx).await?;
+    let destroyed_ids: Vec<Uuid> = destroyed.iter().map(|row| row.0).collect();
+    sqlx::query("INSERT INTO changes(owner_id,entity,object_id,operation) SELECT $1,'Email',id::text,CASE WHEN id=ANY($3) THEN 'destroyed' ELSE 'updated' END FROM unnest($2::uuid[]) AS records(id)").bind(owner).bind(&removed).bind(&destroyed_ids).execute(&mut **tx).await?;
+    let threads: Vec<Uuid> = destroyed.iter().map(|row| row.1).collect();
+    sqlx::query("INSERT INTO changes(owner_id,entity,object_id,operation) SELECT $1,'Thread',id::text,CASE WHEN EXISTS(SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.thread_id=records.id) THEN 'updated' ELSE 'destroyed' END FROM (SELECT DISTINCT unnest($2::uuid[]) AS id) AS records").bind(owner).bind(threads).execute(&mut **tx).await?;
+    change(tx, owner, "Mailbox", &mailbox.to_string(), "updated").await
+}
+
+pub(crate) async fn store_blob(tx: &mut Transaction<'_, Postgres>, raw: &[u8]) -> Result<Uuid> {
     let hash = hex::encode(Digest256::digest(raw));
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO blobs(id,sha256,raw) VALUES($1,$2,$3) ON CONFLICT(sha256) DO NOTHING")
@@ -1161,14 +1236,16 @@ async fn store_blob(tx: &mut Transaction<'_, Postgres>, raw: &[u8]) -> Result<Uu
         .bind(raw)
         .execute(&mut **tx)
         .await?;
-    Ok(sqlx::query_scalar("SELECT id FROM blobs WHERE sha256=$1")
-        .bind(hash)
-        .fetch_one(&mut **tx)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT id FROM blobs WHERE sha256=$1 FOR KEY SHARE")
+            .bind(hash)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn append_tx(
+pub(crate) async fn append_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     mailbox: Uuid,
@@ -1178,19 +1255,8 @@ async fn append_tx(
     flags: &[String],
     received: Option<DateTime<Utc>>,
 ) -> Result<(Uuid, i64, i64)> {
-    let quota: i64 = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id=$1")
-        .bind(owner)
-        .fetch_one(&mut **tx)
-        .await?;
-    let used: i64 =
-        sqlx::query_scalar("SELECT COALESCE((SELECT sum(size) FROM messages WHERE owner_id=$1),0)::bigint+COALESCE((SELECT sum(octet_length(content)) FROM dav_nodes WHERE owner_id=$1),0)::bigint")
-            .bind(owner)
-            .fetch_one(&mut **tx)
-            .await?;
-    ensure!(
-        used.checked_add(size).is_some_and(|n| n <= quota),
-        CoreError::Quota
-    );
+    let delta = crate::storage::message_delta(tx, owner, blob, size).await?;
+    crate::storage::check(tx, owner, delta).await?;
     let uid: Option<i64> = sqlx::query_scalar(
         "UPDATE mailboxes SET uid_next=uid_next+1 WHERE id=$1 AND owner_id=$2 RETURNING uid_next-1",
     )
@@ -1204,7 +1270,18 @@ async fn append_tx(
         CoreError::Invalid("mailbox UID capacity reached".into())
     );
     let id = Uuid::new_v4();
-    let mut thread = id;
+    let mut thread = if !parsed.message_id.is_empty() {
+        sqlx::query_scalar(
+            "SELECT thread_id FROM messages WHERE owner_id=$1 AND message_id=$2 LIMIT 1",
+        )
+        .bind(owner)
+        .bind(&parsed.message_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(id)
+    } else {
+        id
+    };
     for reference in parsed.references.iter().rev().take(100) {
         if let Some(existing) = sqlx::query_scalar::<_, Uuid>(
             "SELECT thread_id FROM messages WHERE owner_id=$1 AND message_id=$2 LIMIT 1",
@@ -1220,6 +1297,14 @@ async fn append_tx(
     }
     sqlx::query("INSERT INTO messages(id,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,now()))")
         .bind(id).bind(owner).bind(blob).bind(thread).bind(&parsed.subject).bind(&parsed.from).bind(&parsed.recipients).bind(&parsed.headers).bind(&parsed.preview).bind(size).bind(&parsed.message_id).bind(received).execute(&mut **tx).await?;
+    change(
+        tx,
+        owner,
+        "Thread",
+        &thread.to_string(),
+        if thread == id { "created" } else { "updated" },
+    )
+    .await?;
     let seq = change(tx, owner, "Email", &id.to_string(), "created").await?;
     sqlx::query("INSERT INTO mailbox_messages(mailbox_id,message_id,uid,flags,modseq) VALUES($1,$2,$3,$4,$5)").bind(mailbox).bind(id).bind(uid).bind(flags).bind(seq).execute(&mut **tx).await?;
     change(tx, owner, "Mailbox", &mailbox.to_string(), "updated").await?;

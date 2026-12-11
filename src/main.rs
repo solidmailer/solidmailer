@@ -5,8 +5,8 @@ use solidmailer::{config::Config, core::App, management::UserUpdate, model::User
 use std::{
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -126,8 +126,14 @@ enum TlsCommand {
     Renew,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[derive(Default)]
+struct Inputs {
+    config: Option<Config>,
+    password: Option<String>,
+    tls: Option<(String, String)>,
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -136,6 +142,71 @@ async fn main() -> Result<()> {
         .with_writer(io::stderr)
         .init();
     let cli = Cli::parse();
+    let mut inputs = Inputs::default();
+    let data_operation = matches!(
+        cli.command,
+        Command::SetupToken
+            | Command::Status
+            | Command::Doctor
+            | Command::User(_)
+            | Command::Domain(_)
+            | Command::Alias(_)
+            | Command::Queue(_)
+            | Command::Tls(_)
+    );
+    if data_operation && rustix::process::geteuid().is_root() {
+        let config = Config::load(&cli.config)?;
+        let metadata = std::fs::symlink_metadata(&config.data_dir)
+            .context("Server data directory is unavailable; start the service first")?;
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "The server data path must be a real directory"
+        );
+        if metadata.uid() != 0 {
+            // Read explicitly supplied root-private inputs before dropping privileges.
+            // Complete the drop before constructing Tokio or any worker threads.
+            match &cli.command {
+                Command::User(
+                    UserCommand::Add { password_stdin, .. }
+                    | UserCommand::Password { password_stdin, .. },
+                ) => inputs.password = Some(new_password(*password_stdin)?),
+                Command::Tls(TlsCommand::Import {
+                    certificate,
+                    private_key,
+                }) => {
+                    inputs.tls = Some((
+                        std::fs::read_to_string(certificate)?,
+                        std::fs::read_to_string(private_key)?,
+                    ))
+                }
+                _ => {}
+            }
+            ensure!(
+                std::fs::read_dir("/proc/self/task")?.count() == 1,
+                "Cannot drop credentials after worker threads have started"
+            );
+            let uid = rustix::process::Uid::from_raw(metadata.uid());
+            let gid = rustix::process::Gid::from_raw(metadata.gid());
+            rustix::thread::set_thread_groups(&[])?;
+            rustix::thread::set_thread_res_gid(gid, gid, gid)?;
+            rustix::thread::set_thread_res_uid(uid, uid, uid)?;
+            inputs.config = Some(config);
+        }
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli, inputs))
+}
+
+fn load_config(path: &Path, inputs: &Inputs) -> Result<Config> {
+    match &inputs.config {
+        Some(config) => Ok(config.clone()),
+        None => Config::load(path),
+    }
+}
+
+async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
     match cli.command {
         Command::Version => println!(
             "solidMailer {}\n{}\nAGPL-3.0-or-later",
@@ -171,12 +242,12 @@ async fn main() -> Result<()> {
             println!("Configuration created: {}", cli.config.display());
         }
         Command::SetupToken => {
-            let config = Config::load(&cli.config)?;
+            let config = load_config(&cli.config, &inputs)?;
             let token=std::fs::read_to_string(config.data_dir.join("bootstrap-token")).context("No setup token is present; start the service or check whether setup is already complete")?;
             print!("{token}");
         }
         Command::Check => {
-            let config = Config::load(&cli.config)?;
+            let config = load_config(&cli.config, &inputs)?;
             let pool = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(1)
                 .acquire_timeout(std::time::Duration::from_secs(10))
@@ -193,7 +264,7 @@ async fn main() -> Result<()> {
             version,
             release_dir,
         } => {
-            let config = Config::load(&cli.config)?;
+            let config = load_config(&cli.config, &inputs)?;
             solidmailer::update::update(
                 &config,
                 &cli.config,
@@ -204,11 +275,11 @@ async fn main() -> Result<()> {
             .await?;
         }
         Command::Rollback => {
-            let config = Config::load(&cli.config)?;
+            let config = load_config(&cli.config, &inputs)?;
             solidmailer::update::rollback(&config).await?;
         }
         command => {
-            let config = Config::load(&cli.config)?;
+            let config = load_config(&cli.config, &inputs)?;
             if let Command::Backup { output } = command {
                 solidmailer::backup::create(&config, &cli.config, &output).await?;
                 println!("Backup created: {}", output.display());
@@ -218,7 +289,7 @@ async fn main() -> Result<()> {
             if let Command::Serve = command {
                 return solidmailer::server::run(app).await;
             }
-            execute(app.clone(), command).await?;
+            execute(app.clone(), command, &mut inputs).await?;
             app.pool.close().await;
         }
     }
@@ -260,7 +331,7 @@ fn new_password(stdin: bool) -> Result<String> {
     Ok(password)
 }
 
-async fn execute(app: Arc<App>, command: Command) -> Result<()> {
+async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result<()> {
     match command {
         Command::Check => {
             let version: String = sqlx::query_scalar("SHOW server_version")
@@ -335,7 +406,10 @@ async fn execute(app: Arc<App>, command: Command) -> Result<()> {
                             &admin,
                             &email,
                             &name,
-                            new_password(password_stdin)?,
+                            match inputs.password.take() {
+                                Some(password) => password,
+                                None => new_password(password_stdin)?,
+                            },
                             &role,
                             quota,
                         )
@@ -347,8 +421,15 @@ async fn execute(app: Arc<App>, command: Command) -> Result<()> {
                     password_stdin,
                 } => {
                     let user = account(&app, &email).await?;
-                    app.set_password(&admin, user.id, new_password(password_stdin)?)
-                        .await?;
+                    app.set_password(
+                        &admin,
+                        user.id,
+                        match inputs.password.take() {
+                            Some(password) => password,
+                            None => new_password(password_stdin)?,
+                        },
+                    )
+                    .await?;
                     println!(
                         "Password changed and existing credentials revoked for {}",
                         user.email
@@ -412,25 +493,33 @@ async fn execute(app: Arc<App>, command: Command) -> Result<()> {
                     certificate,
                     private_key,
                 } => {
+                    let (certificate, private_key) = match inputs.tls.take() {
+                        Some(pair) => pair,
+                        None => (
+                            std::fs::read_to_string(certificate)?,
+                            std::fs::read_to_string(private_key)?,
+                        ),
+                    };
+                    let mut tx = app.pool.begin().await?;
+                    let hostname: String = sqlx::query_scalar(
+                        "SELECT hostname FROM settings WHERE singleton FOR UPDATE",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
                     manager
-                        .install(
-                            &std::fs::read_to_string(certificate)?,
-                            &std::fs::read_to_string(private_key)?,
-                            &app.settings().await?.hostname,
-                        )
+                        .install(&certificate, &private_key, &hostname)
                         .await?;
+                    sqlx::query("UPDATE settings SET tls_mode='manual',tls_status='ready',tls_error=NULL WHERE singleton").execute(&mut *tx).await?;
+                    tx.commit().await?;
                     println!("Certificate imported");
                 }
                 TlsCommand::Renew => {
-                    ensure!(
-                        app.settings().await?.tls_mode == "automatic",
-                        "Automatic TLS is not enabled"
-                    );
-                    sqlx::query(
-                        "UPDATE settings SET tls_status='pending',tls_error=NULL WHERE singleton",
+                    let changed=sqlx::query(
+                        "UPDATE settings SET tls_status='pending',tls_error=NULL WHERE singleton AND tls_mode='automatic'",
                     )
                     .execute(&app.pool)
                     .await?;
+                    ensure!(changed.rows_affected() == 1, "Automatic TLS is not enabled");
                     println!("Certificate renewal requested");
                 }
             }

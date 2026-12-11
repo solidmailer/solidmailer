@@ -92,6 +92,15 @@ impl Search {
             Self::Recent(value) => record.recent == *value,
             Self::Header(name, needle) => {
                 let raw = raw.unwrap_or_default();
+                if needle.is_empty() {
+                    return Ok(super::fetch::headers(raw).split(|byte| *byte == b'\n').any(
+                        |line| {
+                            line.split(|byte| *byte == b':')
+                                .next()
+                                .is_some_and(|field| field.eq_ignore_ascii_case(name.as_bytes()))
+                        },
+                    ));
+                }
                 let message = MessageParser::default().parse(raw);
                 let known = message.as_ref().and_then(|message| match name.as_str() {
                     "SUBJECT" => message.subject().map(str::to_string),

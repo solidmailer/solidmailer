@@ -41,6 +41,13 @@ impl App {
         core::lock_owner(&mut tx, owner).await?;
         let source_row=sqlx::query("SELECT id,collection,content_type,etag,resource_uid FROM dav_nodes WHERE owner_id=$1 AND path=$2").bind(owner).bind(&source).fetch_optional(&mut *tx).await?.ok_or(CoreError::NotFound)?;
         conditions.check(Some(&source_row.get::<String, _>("etag")))?;
+        let locks = super::locking::load(&mut tx, owner).await?;
+        if let Some(header) = &conditions.dav_if {
+            header.check(&mut tx, owner, &locks).await?;
+        }
+        if moving {
+            super::locking::guard(&mut tx, owner, &source, true, true, conditions).await?;
+        }
         let parent = parent(&target).map_err(invalid)?;
         let parent_type: Option<String> = sqlx::query_scalar(
             "SELECT content_type FROM dav_nodes WHERE owner_id=$1 AND path=$2 AND collection",
@@ -79,6 +86,13 @@ impl App {
         .fetch_one(&mut *tx)
         .await?;
         ensure!(overwrite || !existing, DavError::Precondition);
+        // HTTP preconditions apply to the source; tagged If conditions may also
+        // cover the destination. Lock requirements apply to every affected tree.
+        let target_conditions = Conditions {
+            dav_if: conditions.dav_if.clone(),
+            ..Conditions::default()
+        };
+        super::locking::guard(&mut tx, owner, &target, true, true, &target_conditions).await?;
         let source_prefix = format!("{source}/");
         let target_prefix = format!("{target}/");
         let source_paths:Vec<String>=sqlx::query_scalar("SELECT path FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($4 AND left(path,length($3))=$3)) ORDER BY path").bind(owner).bind(&source).bind(&source_prefix).bind(deep||moving).fetch_all(&mut *tx).await?;
@@ -134,6 +148,7 @@ impl App {
             CoreError::Invalid("resource count limit exceeded".into())
         );
         if moving {
+            super::locking::removed(&mut tx, owner, &source).await?;
             sqlx::query("UPDATE dav_nodes SET path=$4||substring(path from length($2)+1),modified_at=now() WHERE owner_id=$1 AND (path=$2 OR left(path,length($3))=$3)").bind(owner).bind(&source).bind(&source_prefix).bind(&target).execute(&mut *tx).await?;
         } else {
             sqlx::query("INSERT INTO dav_nodes(id,owner_id,path,collection,content,content_type,properties,resource_uid,resource_type,start_at,end_at,search_text,etag) SELECT gen_random_uuid(),owner_id,$4||substring(path from length($2)+1),collection,content,content_type,properties,resource_uid,resource_type,start_at,end_at,search_text,etag FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($5 AND left(path,length($3))=$3))")

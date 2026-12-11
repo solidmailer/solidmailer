@@ -212,7 +212,9 @@ async fn execute(
                 };
                 sasl_plain(&response)?
             };
-            let user = app.authenticate(&username, &password).await?;
+            let user = app
+                .authenticate_from(&username, &password, wire.peer.ip())
+                .await?;
             if user.is_none() {
                 session.failures += 1;
                 return Err(CoreError::Unauthorized.into());
@@ -750,22 +752,8 @@ async fn fetch_messages(
         } else {
             None
         };
-        let mark_seen = attributes.iter().any(|v| {
-            let v = v.to_ascii_uppercase();
-            v == "RFC822" || v == "RFC822.TEXT" || v.starts_with("BODY[")
-        });
-        if mark_seen && !selected.read_only && !record.flags.iter().any(|v| v == "\\Seen") {
-            selected.entries[index].flags = app
-                .store_flags(
-                    owner,
-                    selected.mailbox.id,
-                    record.id,
-                    "add",
-                    &["\\Seen".into()],
-                )
-                .await?;
-        }
-        let record = &selected.entries[index];
+        let mut mark_seen = false;
+        let mut response_bytes = 0usize;
         // Validate and prepare before starting a literal response, so errors cannot corrupt framing.
         let mut parts: Vec<(String, Option<Vec<u8>>)> = Vec::new();
         for attribute in &attributes {
@@ -798,8 +786,16 @@ async fn fetch_messages(
                     )
                 ),
                 _ => {
-                    let section =
-                        fetch::section(raw.as_deref().context("missing MIME data")?, attribute)?;
+                    let section = fetch::section_limited(
+                        raw.as_deref().context("missing MIME data")?,
+                        attribute,
+                        128 * 1024 * 1024 - response_bytes,
+                    )?;
+                    mark_seen |= section.marks_seen;
+                    response_bytes = response_bytes
+                        .checked_add(section.bytes.len() + section.label.len() + 32)
+                        .context("FETCH response overflow")?;
+                    ensure!(response_bytes <= 128 * 1024 * 1024, CoreError::RateLimited);
                     parts.push((
                         format!("{} {{{}}}\r\n", section.label, section.bytes.len()),
                         Some(section.bytes),
@@ -807,8 +803,30 @@ async fn fetch_messages(
                     continue;
                 }
             };
+            response_bytes = response_bytes
+                .checked_add(value.len())
+                .context("FETCH response overflow")?;
+            ensure!(response_bytes <= 128 * 1024 * 1024, CoreError::RateLimited);
             parts.push((value, None));
         }
+        if mark_seen && !selected.read_only && !record.flags.iter().any(|flag| flag == "\\Seen") {
+            selected.entries[index].flags = app
+                .store_flags(
+                    owner,
+                    selected.mailbox.id,
+                    record.id,
+                    "add",
+                    &["\\Seen".into()],
+                )
+                .await?;
+            let flags = format!("FLAGS ({})", visible_flags(&selected.entries[index]));
+            for (value, literal) in &mut parts {
+                if literal.is_none() && value.starts_with("FLAGS (") {
+                    *value = flags.clone();
+                }
+            }
+        }
+        let record = &selected.entries[index];
         wire.write(format!("* {} FETCH (", index + 1)).await?;
         for (index, (value, bytes)) in parts.into_iter().enumerate() {
             if index > 0 {

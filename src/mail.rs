@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use mail_parser::{AddressList, MessageParser};
+use mail_parser::{AddressList, MessageParser, PartFlags};
 use serde_json::{Value, json};
 
 pub struct Metadata {
@@ -10,6 +10,51 @@ pub struct Metadata {
     pub preview: String,
     pub message_id: String,
     pub references: Vec<String>,
+}
+
+/// Mail protocols use CRLF, including the final line. Reject binary NUL and bare
+/// CR rather than silently changing them. Generic DAV files/uploads stay binary.
+pub fn canonicalize(raw: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(
+        !raw.contains(&0),
+        "NUL is not allowed in an 8BITMIME message"
+    );
+    let mut bare_lf = 0usize;
+    for (index, byte) in raw.iter().enumerate() {
+        if *byte == b'\r' {
+            ensure!(raw.get(index + 1) == Some(&b'\n'), "bare CR in message");
+        }
+        if *byte == b'\n' && index.checked_sub(1).and_then(|index| raw.get(index)) != Some(&b'\r') {
+            bare_lf += 1;
+        }
+    }
+    if bare_lf == 0 && raw.ends_with(b"\r\n") {
+        return Ok(raw);
+    }
+    let mut output = Vec::with_capacity(
+        raw.len()
+            .checked_add(bare_lf + 2)
+            .context("message length overflow")?,
+    );
+    let mut previous = 0u8;
+    for byte in raw {
+        if byte == b'\n' && previous != b'\r' {
+            output.push(b'\r');
+        }
+        output.push(byte);
+        previous = byte;
+    }
+    if !output.ends_with(b"\r\n") {
+        output.extend_from_slice(b"\r\n");
+    }
+    Ok(output)
+}
+
+pub fn parser() -> MessageParser {
+    MessageParser::new()
+        .max_depth(32)
+        .max_parts(4096)
+        .max_encoded_nesting(3)
 }
 
 fn addresses(value: Option<AddressList<'_>>) -> Value {
@@ -25,9 +70,27 @@ fn addresses(value: Option<AddressList<'_>>) -> Value {
 }
 
 pub fn metadata(raw: &[u8]) -> Result<Metadata> {
-    let parsed = MessageParser::default()
-        .parse(raw)
-        .context("Cannot parse mail message")?;
+    ensure!(!raw.contains(&0), "NUL is not allowed in a mail message");
+    let header_end = raw
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .unwrap_or(raw.len());
+    ensure!(
+        header_end <= 256 * 1024,
+        "message header block exceeds 256 KiB"
+    );
+    let parsed = parser().parse(raw).context("Cannot parse mail message")?;
+    for part in parsed.parts() {
+        ensure!(
+            part.raw_headers().len() <= 256 * 1024,
+            "message header block exceeds 256 KiB"
+        );
+        ensure!(
+            !part.flags().contains(PartFlags::LIMIT_REACHED),
+            "message exceeds MIME nesting or part limit"
+        );
+    }
     let references: Vec<String> = parsed
         .references()
         .into_iter()
@@ -42,12 +105,7 @@ pub fn metadata(raw: &[u8]) -> Result<Metadata> {
         .to_string();
     let to = addresses(parsed.to());
     Ok(Metadata {
-        subject: parsed
-            .subject()
-            .unwrap_or_default()
-            .chars()
-            .take(998)
-            .collect(),
+        subject: parsed.subject().unwrap_or_default().to_string(),
         from,
         recipients: to.clone(),
         headers: json!({
@@ -64,14 +122,19 @@ pub fn metadata(raw: &[u8]) -> Result<Metadata> {
             .map(|preview| preview.into_owned())
             .unwrap_or_default(),
         message_id: parsed.message_id().unwrap_or_default().to_string(),
-        references,
+        references: if references.is_empty() {
+            parsed
+                .in_reply_to()
+                .map(|list| list.iter().map(str::to_string).collect())
+                .unwrap_or_default()
+        } else {
+            references
+        },
     })
 }
 
 pub fn sender_addresses(raw: &[u8]) -> Result<Vec<String>> {
-    let parsed = MessageParser::default()
-        .parse(raw)
-        .context("Cannot parse mail message")?;
+    let parsed = parser().parse(raw).context("Cannot parse mail message")?;
     ensure!(
         parsed.all_from().count() == 1,
         "exactly one From header is required for message submission"
@@ -132,20 +195,24 @@ pub fn normalize_flags(flags: &[String]) -> Result<Vec<String>> {
     let mut output = Vec::new();
     for flag in flags {
         ensure!(flag.len() <= 64 && !flag.is_empty(), "invalid message flag");
-        ensure!(
-            flag.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"\\$_.-".contains(&b)),
-            "invalid message flag"
-        );
-        let normalized = match flag.to_ascii_lowercase().as_str() {
-            "\\seen" => "\\Seen".to_string(),
-            "\\answered" => "\\Answered".to_string(),
-            "\\flagged" => "\\Flagged".to_string(),
-            "\\deleted" => "\\Deleted".to_string(),
-            "\\draft" => "\\Draft".to_string(),
-            "\\recent" => continue,
-            _ => flag.to_string(),
-        };
+        let normalized =
+            match flag.to_ascii_lowercase().as_str() {
+                "\\seen" => "\\Seen".to_string(),
+                "\\answered" => "\\Answered".to_string(),
+                "\\flagged" => "\\Flagged".to_string(),
+                "\\deleted" => "\\Deleted".to_string(),
+                "\\draft" => "\\Draft".to_string(),
+                "\\recent" => continue,
+                _ => {
+                    ensure!(
+                        !flag.starts_with('\\')
+                            && flag.bytes().all(|b| b.is_ascii_alphanumeric()
+                                || b"!#$&'+,-./:=?@^_`|~".contains(&b)),
+                        "invalid message flag"
+                    );
+                    flag.to_ascii_lowercase()
+                }
+            };
         if !output.contains(&normalized) {
             output.push(normalized);
         }
@@ -171,9 +238,29 @@ mod tests {
             sender_addresses(b"From: a@example.com\r\nFrom: b@example.com\r\n\r\nbody").is_err()
         );
         assert!(normalize_flags(&["\\Seen\r\nX".into()]).is_err());
+        assert!(normalize_flags(&["\\Unknown".into()]).is_err());
+        assert_eq!(
+            normalize_flags(&["Custom".into(), "CUSTOM".into(), "$Forwarded".into()]).unwrap(),
+            vec!["custom", "$forwarded"]
+        );
         assert_eq!(
             normalize_flags(&["\\seen".into(), "\\Seen".into(), "\\Recent".into()]).unwrap(),
             vec!["\\Seen"]
         );
+    }
+    #[test]
+    fn canonical_mail_rejects_binary_controls_and_preserves_wire_bytes() {
+        let raw = b"From: a@example.test\r\nSubject: Message\r\n\r\nbody\r\n";
+        assert_eq!(canonicalize(raw.to_vec()).unwrap(), raw);
+        assert_eq!(
+            canonicalize(b"From: a@example.test\n\nbody".to_vec()).unwrap(),
+            b"From: a@example.test\r\n\r\nbody\r\n"
+        );
+        assert!(canonicalize(b"From: a@example.test\r\n\r\nbin\0ary".to_vec()).is_err());
+        assert!(canonicalize(b"From: a@example.test\r\n\r\nbare\rcarriage".to_vec()).is_err());
+        let mut oversized = b"Subject: ".to_vec();
+        oversized.extend(vec![b'x'; 256 * 1024]);
+        oversized.extend_from_slice(b"\r\n\r\nbody\r\n");
+        assert!(metadata(&oversized).is_err());
     }
 }

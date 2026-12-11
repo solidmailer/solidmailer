@@ -87,23 +87,33 @@ impl Wire {
     }
 
     pub async fn dot_message(&mut self, raw: &[u8]) -> Result<()> {
-        let mut start = 0;
-        while start < raw.len() {
-            let end = raw[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|n| start + n + 1)
-                .unwrap_or(raw.len());
-            if raw[start] == b'.' {
-                self.write(b".").await?;
+        let mut block = Vec::with_capacity(64 * 1024);
+        for line in raw.split_inclusive(|byte| *byte == b'\n') {
+            if line.starts_with(b".") {
+                self.buffered(&mut block, b".").await?;
             }
-            self.write(&raw[start..end]).await?;
-            if end == raw.len() && !raw.ends_with(b"\n") {
-                self.write(b"\r\n").await?;
-            }
-            start = end;
+            self.buffered(&mut block, line).await?;
         }
-        self.write(b".\r\n").await
+        if !raw.ends_with(b"\n") {
+            self.buffered(&mut block, b"\r\n").await?;
+        }
+        self.buffered(&mut block, b".\r\n").await?;
+        if !block.is_empty() {
+            self.write(&block).await?;
+        }
+        Ok(())
+    }
+    async fn buffered(&mut self, block: &mut Vec<u8>, mut input: &[u8]) -> Result<()> {
+        while !input.is_empty() {
+            let count = input.len().min(64 * 1024 - block.len());
+            block.extend_from_slice(&input[..count]);
+            input = &input[count..];
+            if block.len() == 64 * 1024 {
+                self.write(block.as_slice()).await?;
+                block.clear();
+            }
+        }
+        Ok(())
     }
 
     pub fn auth_allowed(&self, development_loopback: bool) -> bool {

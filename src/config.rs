@@ -58,6 +58,7 @@ pub struct Config {
     pub pop3s_bind: Option<SocketAddr>,
     pub max_message_bytes: usize,
     pub max_connections: usize,
+    pub max_connections_per_ip: usize,
     pub database_connections: u32,
     pub allow_insecure_auth_on_loopback: bool,
     pub outbound_require_tls: bool,
@@ -119,6 +120,7 @@ impl Default for Config {
             pop3s_bind: Some("0.0.0.0:995".parse().expect("constant address")),
             max_message_bytes: 25 * 1024 * 1024,
             max_connections: 256,
+            max_connections_per_ip: 64,
             database_connections: 16,
             allow_insecure_auth_on_loopback: false,
             outbound_require_tls: false,
@@ -131,7 +133,22 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Cannot read configuration {}", path.display()))?;
-        let mut config: Self = toml::from_str(&text).context("Invalid configuration")?;
+        let mut config: Self = toml::from_str(&text).map_err(|error: toml::de::Error| {
+            let line = error
+                .span()
+                .map(|span| {
+                    text.as_bytes()[..span.start.min(text.len())]
+                        .iter()
+                        .filter(|byte| **byte == b'\n')
+                        .count()
+                        + 1
+                })
+                .unwrap_or(1);
+            // TOML's normal error display can quote a database password from the input.
+            anyhow::anyhow!(
+                "Invalid TOML configuration near line {line}; check field names, types and syntax"
+            )
+        })?;
         if let Ok(value) = std::env::var("SOLIDMAILER_DATABASE_URL") {
             config.database_url = value;
         }
@@ -140,6 +157,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=4096).contains(&self.max_connections_per_ip),
+            "max_connections_per_ip must be between 1 and 4096"
+        );
         ensure!(
             self.database_url.starts_with("postgres://")
                 || self.database_url.starts_with("postgresql://"),

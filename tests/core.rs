@@ -860,6 +860,528 @@ fn calendar(uid: &str, summary: &str) -> Vec<u8> {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn certificate_orders_cannot_overwrite_a_changed_server_identity() {
+    use solidmailer::tls::{TlsManager, finalize_order};
+    let fixture = Fixture::new().await;
+    fixture.admin().await;
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    sqlx::query("UPDATE settings SET tls_mode='automatic',tls_status='pending' WHERE singleton")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let expected = fixture.app.settings().await.unwrap();
+    let pair = rcgen::generate_simple_self_signed(vec![expected.hostname.clone()]).unwrap();
+    sqlx::query("UPDATE settings SET hostname='new.example.test' WHERE singleton")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    assert!(
+        !finalize_order(
+            &mut tx,
+            &tls,
+            &expected,
+            Ok((pair.cert.pem(), pair.signing_key.serialize_pem()))
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(tls.info().unwrap().names, vec!["localhost"]);
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    assert!(
+        !finalize_order(
+            &mut tx,
+            &tls,
+            &expected,
+            Err(anyhow::anyhow!("an obsolete CA error"))
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(fixture.app.settings().await.unwrap().tls_status, "pending");
+    let expected = fixture.app.settings().await.unwrap();
+    let pair = rcgen::generate_simple_self_signed(vec![expected.hostname.clone()]).unwrap();
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    assert!(
+        finalize_order(
+            &mut tx,
+            &tls,
+            &expected,
+            Ok((pair.cert.pem(), pair.signing_key.serialize_pem()))
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(tls.info().unwrap().names, vec!["new.example.test"]);
+    assert_eq!(fixture.app.settings().await.unwrap().tls_status, "ready");
+    sqlx::query("UPDATE settings SET tls_mode='manual' WHERE singleton")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    assert!(
+        !finalize_order(
+            &mut tx,
+            &tls,
+            &expected,
+            Err(anyhow::anyhow!("obsolete after manual import"))
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(fixture.app.settings().await.unwrap().tls_status, "ready");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn uploaded_and_queued_blobs_keep_owner_acls_and_cannot_bypass_quota() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let alice = fixture
+        .app
+        .create_user(
+            &admin,
+            "alice@example.test",
+            "Alice",
+            "correct alice password".into(),
+            "user",
+            1000000,
+        )
+        .await
+        .unwrap();
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let raw = message(&admin.email);
+    let blob = fixture
+        .app
+        .upload_blob(admin.id, raw.clone(), "message/rfc822", "test.eml")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.app.storage_usage(admin.id).await.unwrap().0,
+        raw.len() as i64
+    );
+    assert!(fixture.app.download_blob(alice.id, blob).await.is_err());
+    let alice_inbox = fixture.app.mailbox_named(alice.id, "INBOX").await.unwrap();
+    assert!(
+        fixture
+            .app
+            .import_blob(alice.id, blob, alice_inbox.id, vec![])
+            .await
+            .is_err()
+    );
+    let (id, _) = fixture
+        .app
+        .import_blob(admin.id, blob, inbox.id, vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.app.storage_usage(admin.id).await.unwrap().0,
+        raw.len() as i64
+    );
+    fixture.app.destroy_message(admin.id, id).await.unwrap();
+    assert_eq!(
+        fixture.app.storage_usage(admin.id).await.unwrap().0,
+        raw.len() as i64
+    );
+    fixture.app.collect_blobs().await.unwrap();
+    assert_eq!(
+        fixture.app.download_blob(admin.id, blob).await.unwrap(),
+        raw
+    );
+    sqlx::query("UPDATE uploads SET expires_at=now()-interval '1 second' WHERE owner_id=$1")
+        .bind(admin.id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.app.storage_usage(admin.id).await.unwrap().0, 0);
+    assert!(fixture.app.download_blob(admin.id, blob).await.is_err());
+    sqlx::query("DELETE FROM uploads WHERE expires_at<now()")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.app.collect_blobs().await.unwrap(), 1);
+    let jobs = fixture
+        .app
+        .deliver_with_sent(
+            &admin.email,
+            &["recipient@example.net".into()],
+            raw,
+            Some(&admin),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let used = fixture.app.storage_usage(admin.id).await.unwrap().0;
+    let sent = fixture.app.mailbox_named(admin.id, "Sent").await.unwrap();
+    let messages = fixture
+        .app
+        .messages(admin.id, Some(sent.id), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    fixture
+        .app
+        .destroy_message(admin.id, messages[0].id)
+        .await
+        .unwrap();
+    assert_eq!(fixture.app.storage_usage(admin.id).await.unwrap().0, used);
+    sqlx::query("UPDATE users SET quota_bytes=$1 WHERE id=$2")
+        .bind(used + 10)
+        .bind(admin.id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .app
+            .append(admin.id, inbox.id, message(&admin.email), vec![], None)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .app
+            .dav_put(
+                admin.id,
+                "files/over-quota.bin",
+                vec![0; 11],
+                "application/octet-stream",
+                &Default::default()
+            )
+            .await
+            .is_err()
+    );
+    fixture.app.collect_blobs().await.unwrap();
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM blobs b JOIN queue q ON q.blob_id=b.id WHERE q.id=$1)",
+    )
+    .bind(jobs[0])
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert!(exists);
+    sqlx::query("UPDATE queue SET status='delivered',blob_id=NULL,completed_at=now() WHERE id=$1")
+        .bind(jobs[0])
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.app.storage_usage(admin.id).await.unwrap().0, 0);
+    assert_eq!(fixture.app.collect_blobs().await.unwrap(), 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn permanent_delivery_failure_is_retired_even_when_the_sender_mailbox_is_full() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recipients = Arc::new(AtomicUsize::new(0));
+    let received = recipients.clone();
+    let smtp = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 test ESMTP\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let command = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let reply = match command.as_str() {
+                    "EHLO" => "250 test\r\n",
+                    "MAIL" => "250 Sender accepted\r\n",
+                    "RCPT" => {
+                        received.fetch_add(1, Ordering::SeqCst);
+                        "550 5.1.1 Recipient rejected\r\n"
+                    }
+                    "QUIT" => "221 Bye\r\n",
+                    _ => "500 Unsupported\r\n",
+                };
+                if reader.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                    break;
+                }
+                if command == "QUIT" {
+                    break;
+                }
+                line.clear();
+            }
+        }
+    });
+    let mut config = fixture.app.config.clone();
+    config.allow_insecure_auth_on_loopback = true;
+    config.outbound_relay = Some(solidmailer::config::Relay {
+        host: "127.0.0.1".into(),
+        port,
+        implicit_tls: false,
+        username: None,
+        password: None,
+    });
+    let app = App::open(config).await.unwrap();
+    let jobs = app
+        .deliver(
+            &admin.email,
+            &["recipient@example.net".into()],
+            message(&admin.email),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET quota_bytes=1 WHERE id=$1")
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let resolver = hickory_resolver::TokioResolver::builder(
+        hickory_resolver::name_server::TokioConnectionProvider::default(),
+    )
+    .unwrap()
+    .build();
+    assert!(
+        solidmailer::delivery::attempt(&app, &resolver)
+            .await
+            .unwrap()
+    );
+    let (status, pending, payload): (String, bool, Option<Uuid>) =
+        sqlx::query_as("SELECT status,notification_pending,blob_id FROM queue WHERE id=$1")
+            .bind(jobs[0])
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert!(pending);
+    assert!(payload.is_none());
+    assert!(solidmailer::delivery::attempt_notice(&app).await.is_err());
+    assert!(
+        !solidmailer::delivery::attempt(&app, &resolver)
+            .await
+            .unwrap()
+    );
+    assert_eq!(recipients.load(Ordering::SeqCst), 1);
+    sqlx::query("UPDATE users SET quota_bytes=1000000 WHERE id=$1")
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE queue SET notification_next_at=now() WHERE id=$1")
+        .bind(jobs[0])
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert!(solidmailer::delivery::attempt_notice(&app).await.unwrap());
+    assert!(!solidmailer::delivery::attempt_notice(&app).await.unwrap());
+    let inbox = app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    assert_eq!(
+        app.messages(admin.id, Some(inbox.id), 10, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    smtp.abort();
+    let _ = smtp.await;
+    app.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn authentication_abuse_is_peer_scoped_and_slow_downloads_retain_their_memory_budget() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use futures::StreamExt;
+    use solidmailer::{
+        http::{HttpState, Transport},
+        tls::TlsManager,
+    };
+    use tower::ServiceExt;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let attacker = "192.0.2.1".parse().unwrap();
+    let other = "192.0.2.2".parse().unwrap();
+    for index in 0..60 {
+        assert!(
+            fixture
+                .app
+                .authenticate_from(
+                    &format!("unknown-{index}@example.test"),
+                    "smapp_invalid",
+                    attacker
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        fixture
+            .app
+            .authenticate_from(&admin.email, "correct admin test password", attacker)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .app
+            .authenticate_from(&admin.email, "correct admin test password", other)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: fixture.app.clone(),
+        tls,
+    });
+    let token = fixture.app.create_session(admin.id).await.unwrap();
+    let bytes = vec![42u8; 1024 * 1024];
+    fixture
+        .app
+        .dav_put(
+            admin.id,
+            "files/budget.bin",
+            bytes,
+            "application/octet-stream",
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let request = || {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/dav/{}/files/budget.bin", admin.id))
+            .header("Authorization", format!("Bearer {token}"))
+            .extension(Transport {
+                peer: "192.0.2.2:40000".parse().unwrap(),
+                secure: true,
+            })
+            .body(Body::empty())
+            .unwrap()
+    };
+    let capacity = fixture.app.response_bytes.available_permits();
+    let response = router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        fixture.app.response_bytes.available_permits(),
+        capacity - 1024 * 1024
+    );
+    let mut stream = response.into_body().into_data_stream();
+    let retained_chunk = stream.next().await.unwrap().unwrap();
+    drop(stream);
+    // Dropping the producer must not release bytes still held by a socket writer.
+    assert_eq!(
+        fixture.app.response_bytes.available_permits(),
+        capacity - 1024 * 1024
+    );
+    drop(retained_chunk);
+    assert_eq!(fixture.app.response_bytes.available_permits(), capacity);
+    let full = fixture
+        .app
+        .response_bytes
+        .clone()
+        .try_acquire_many_owned(capacity as u32)
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(full);
+    assert_eq!(
+        router.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and tests/requirements.txt; executed by the integration test job"]
+async fn dkim_signatures_verify_independently_and_align_with_the_visible_sender() {
+    use base64::Engine;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    fixture
+        .app
+        .add_domain(&admin, "secondary.test")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .app
+            .resolve_recipient("postmaster@secondary.test")
+            .await
+            .unwrap(),
+        Some(admin.id)
+    );
+    let raw = format!(
+        "From: Alias <abuse@secondary.test>\r\nTo: {}\r\nBcc: hidden@example.test\r\nSubject: Integrity test\r\nDate: {}\r\nMessage-ID: <{}@secondary.test>\r\n\r\nSigned body.\r\n",
+        admin.email,
+        chrono::Utc::now().to_rfc2822(),
+        Uuid::new_v4()
+    );
+    fixture
+        .app
+        .deliver(
+            &admin.email,
+            &[admin.email.clone()],
+            raw.into_bytes(),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let message = fixture
+        .app
+        .messages(admin.id, Some(inbox.id), 10, 0)
+        .await
+        .unwrap()
+        .remove(0);
+    let raw = fixture.app.raw_message(admin.id, message.id).await.unwrap();
+    let public: String =
+        sqlx::query_scalar("SELECT dkim_public_key FROM domains WHERE name='secondary.test'")
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    let input=serde_json::to_vec(&serde_json::json!({"domain":"secondary.test","public_key":public,"raw":base64::engine::general_purpose::STANDARD.encode(raw)})).unwrap();
+    let python = std::env::var("SOLIDMAILER_TEST_PYTHON").unwrap_or("python3".into());
+    let mut child = tokio::process::Command::new(python)
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dkim_client.py"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).await.unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn dav_conditional_writes_are_atomic_and_maintain_unique_collection_uids() {
     use solidmailer::dav::store::{Conditions, DavError};
     let fixture = Fixture::new().await;
@@ -1076,5 +1598,203 @@ async fn mail_and_dav_share_one_atomic_account_quota() {
         .append(alice.id, inbox.id, message(&alice.email), vec![], None)
         .await
         .unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn administrator_revocation_cancels_an_already_started_account_creation() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    fixture
+        .app
+        .create_user(
+            &admin,
+            "other@example.test",
+            "Other",
+            "correct other password".into(),
+            "admin",
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+    let mut role_change = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
+        .execute(&mut *role_change)
+        .await
+        .unwrap();
+    let app = fixture.app.clone();
+    let actor = admin.clone();
+    let creating = tokio::spawn(async move {
+        app.create_user(
+            &actor,
+            "forbidden@example.test",
+            "Unauthorized",
+            "a sufficiently long password".into(),
+            "admin",
+            1024 * 1024,
+        )
+        .await
+    });
+    // Wait until account creation has authenticated and reached its write transaction.
+    tokio::time::timeout(std::time::Duration::from_secs(20),async {
+        loop {
+            let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=$1 AND wait_event_type='Lock' AND query LIKE '%settings%')").bind(&fixture.database).fetch_one(&fixture.maintenance).await.unwrap();
+            if blocked{break}tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    sqlx::query("UPDATE users SET role='user' WHERE id=$1")
+        .bind(admin.id)
+        .execute(&mut *role_change)
+        .await
+        .unwrap();
+    role_change.commit().await.unwrap();
+    assert!(creating.await.unwrap().is_err());
+    let created: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE email='forbidden@example.test')",
+    )
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert!(!created);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn dav_http_works_with_an_independent_https_xml_client() {
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    let fixture = Fixture::new().await;
+    fixture.admin().await;
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: fixture.app.clone(),
+        tls: tls.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let wire=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await.unwrap();let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true}).await;});}
+                _=connections.join_next(),if !connections.is_empty()=>{}
+            }
+        }
+    });
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dav_clients.py"))
+            .arg(port.to_string())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and root; executed by the root integration test job"]
+async fn root_cli_imports_certificates_as_the_service_data_owner() {
+    use std::{
+        io::Write,
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+    };
+    assert!(
+        rustix::process::geteuid().is_root(),
+        "Run this credential-boundary test as root"
+    );
+    let fixture = Fixture::new().await;
+    fixture.admin().await;
+    let directory = fixture._directory.path();
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o711)).unwrap();
+    let data = directory.join("service-data");
+    std::fs::create_dir(&data).unwrap();
+    rustix::fs::chown(
+        &data,
+        Some(rustix::process::Uid::from_raw(62212)),
+        Some(rustix::process::Gid::from_raw(62212)),
+    )
+    .unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.join("root-private-config.toml");
+    let mut configuration = fixture.app.config.clone();
+    configuration.data_dir = data.clone();
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&config)
+        .unwrap();
+    file.write_all(toml::to_string(&configuration).unwrap().as_bytes())
+        .unwrap();
+    drop(file);
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["mail.example.test".into()]).unwrap();
+    let certificate = directory.join("certificate.pem");
+    let key = directory.join("root-private-key.pem");
+    std::fs::write(&certificate, cert.pem()).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    file.write_all(signing_key.serialize_pem().as_bytes())
+        .unwrap();
+    drop(file);
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+        .env_remove("SOLIDMAILER_DATABASE_URL")
+        .arg("--config")
+        .arg(&config)
+        .args(["tls", "import"])
+        .arg(&certificate)
+        .arg(&key)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "CLI certificate import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let current = std::fs::canonicalize(data.join("tls/current")).unwrap();
+    for path in [
+        &current,
+        &current.join("certificate.pem"),
+        &current.join("private-key.pem"),
+    ] {
+        assert_eq!(std::fs::metadata(path).unwrap().uid(), 62212);
+    }
+    std::fs::remove_dir_all(data.join("tls")).unwrap();
+    let protected = directory.join("root-protected");
+    std::fs::create_dir(&protected).unwrap();
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&protected, data.join("tls")).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+        .env_remove("SOLIDMAILER_DATABASE_URL")
+        .arg("--config")
+        .arg(&config)
+        .args(["tls", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!protected.join("versions").exists());
+    assert_eq!(std::fs::metadata(&protected).unwrap().mode() & 0o777, 0o700);
     fixture.close().await;
 }

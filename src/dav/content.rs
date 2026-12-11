@@ -178,14 +178,7 @@ fn parse_line(line: &str) -> Result<Property> {
         );
         let values = split_quoted(value, ',')?
             .iter()
-            .map(|value| {
-                value
-                    .trim_matches('"')
-                    .replace("^n", "\n")
-                    .replace("^N", "\n")
-                    .replace("^'", "\"")
-                    .replace("^^", "^")
-            })
+            .map(|value| parameter_unescape(value.trim_matches('"')))
             .collect();
         ensure!(
             parameters.insert(key, values).is_none(),
@@ -197,6 +190,33 @@ fn parse_line(line: &str) -> Result<Property> {
         parameters,
         value,
     })
+}
+
+fn parameter_unescape(value: &str) -> String {
+    let mut output = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '^' {
+            match chars.peek() {
+                Some('n' | 'N') => {
+                    chars.next();
+                    output.push('\n');
+                }
+                Some('\'') => {
+                    chars.next();
+                    output.push('"');
+                }
+                Some('^') => {
+                    chars.next();
+                    output.push('^');
+                }
+                _ => output.push('^'),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    output
 }
 
 pub fn unescape(value: &str) -> String {
@@ -285,6 +305,8 @@ pub fn duration(value: &str) -> Result<Duration> {
     let mut number = String::new();
     let mut time = false;
     let mut units = 0;
+    let mut last_unit = 0;
+    let mut after_time = 0;
     for character in value.chars() {
         if character.is_ascii_digit() {
             ensure!(number.len() < 10, "calendar duration overflow");
@@ -292,21 +314,32 @@ pub fn duration(value: &str) -> Result<Duration> {
             continue;
         }
         if character == 'T' {
-            ensure!(!time && number.is_empty(), "invalid calendar duration");
+            ensure!(
+                !time && number.is_empty() && last_unit != 1,
+                "invalid calendar duration"
+            );
             time = true;
             continue;
         }
         let amount = number.parse::<i64>().context("invalid calendar duration")?;
         number.clear();
         units += 1;
-        let factor = match character {
-            'W' if !time => 7 * 86400,
-            'D' if !time => 86400,
-            'H' if time => 3600,
-            'M' if time => 60,
-            'S' if time => 1,
+        let (order, factor) = match character {
+            'W' if !time && units == 1 => (1, 7 * 86400),
+            'D' if !time && units == 1 => (2, 86400),
+            'H' if time => (3, 3600),
+            'M' if time => (4, 60),
+            'S' if time => (5, 1),
             _ => bail!("invalid calendar duration unit"),
         };
+        ensure!(
+            order > last_unit,
+            "duplicate or misordered calendar duration unit"
+        );
+        last_unit = order;
+        if time {
+            after_time += 1;
+        }
         seconds = seconds
             .checked_add(
                 amount
@@ -315,7 +348,10 @@ pub fn duration(value: &str) -> Result<Duration> {
             )
             .context("calendar duration overflow")?;
     }
-    ensure!(number.is_empty() && units > 0, "invalid calendar duration");
+    ensure!(
+        number.is_empty() && units > 0 && (!time || after_time > 0),
+        "invalid calendar duration"
+    );
     let duration = Duration::try_seconds(seconds).context("calendar duration overflow")?;
     Ok(if negative { -duration } else { duration })
 }
@@ -490,6 +526,10 @@ mod tests {
         assert!(metadata.text.contains("Hello, world"));
         assert_eq!(duration("P1DT2H30M").unwrap(), Duration::minutes(1590));
         assert!(duration("P99999999999W").is_err());
+        for invalid in ["P1W1D", "P1DT", "P1D1D", "PT1M2H", "PT", "P1WT1S"] {
+            assert!(duration(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(parameter_unescape("^^n ^n ^' ^x"), "^n \n \" ^x");
         assert!(
             calendar(
                 b"BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:x\nEND:VTODO\nEND:VCALENDAR"

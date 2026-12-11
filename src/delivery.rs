@@ -10,6 +10,37 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Permanent(&'static str);
+
+pub async fn attempt_notice(app: &App) -> Result<bool> {
+    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='failed' AND notification_pending AND notification_next_at<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY notification_next_at,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '5 minutes',lease_token=gen_random_uuid() FROM candidate c WHERE q.id=c.id RETURNING q.id,q.owner_id,q.recipient,q.last_error,q.lease_token").fetch_optional(&app.pool).await?;
+    let Some(row) = row else { return Ok(false) };
+    let id: Uuid = row.get("id");
+    let lease: Uuid = row.get("lease_token");
+    let result = if let Some(owner) = row.get::<Option<Uuid>, _>("owner_id") {
+        failure_notice(
+            app,
+            owner,
+            id,
+            &row.get::<String, _>("recipient"),
+            row.get::<Option<String>, _>("last_error")
+                .as_deref()
+                .unwrap_or("Delivery failed"),
+        )
+        .await
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,notification_next_at=now()+interval '1 hour' WHERE id=$1 AND lease_token=$2").bind(id).bind(lease).execute(&app.pool).await?;
+        return Err(error);
+    }
+    sqlx::query("UPDATE queue SET notification_pending=false,lease_until=NULL,lease_token=NULL WHERE id=$1 AND lease_token=$2").bind(id).bind(lease).execute(&app.pool).await?;
+    Ok(true)
+}
+
 pub async fn worker(app: Arc<App>) {
     let resolver = match TokioResolver::builder(TokioConnectionProvider::default()) {
         Ok(builder) => builder.build(),
@@ -19,6 +50,9 @@ pub async fn worker(app: Arc<App>) {
         }
     };
     loop {
+        if let Err(error) = attempt_notice(&app).await {
+            tracing::warn!(error=%error,"delivery failure notification remains pending");
+        }
         match attempt(&app, &resolver).await {
             Ok(true) => {}
             Ok(false) => tokio::time::sleep(Duration::from_secs(2)).await,
@@ -31,11 +65,11 @@ pub async fn worker(app: Arc<App>) {
 }
 
 pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
-    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='pending' AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_attempt,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '15 minutes',attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*")
+    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='pending' AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_attempt,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '15 minutes',lease_token=gen_random_uuid(),attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*")
         .fetch_optional(&app.pool).await?;
     let Some(row) = row else { return Ok(false) };
     let id: Uuid = row.get("id");
-    let owner: Option<Uuid> = row.get("owner_id");
+    let lease: Uuid = row.get("lease_token");
     let blob: Uuid = row.get("blob_id");
     let sender: String = row.get("envelope_from");
     let recipient: String = row.get("recipient");
@@ -56,32 +90,24 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
     };
     match outcome {
         Ok(()) => {
-            sqlx::query("UPDATE queue SET status='delivered',completed_at=now(),lease_until=NULL,last_error=NULL WHERE id=$1").bind(id).execute(&app.pool).await?;
+            sqlx::query("UPDATE queue SET status='delivered',blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=NULL WHERE id=$1 AND lease_token=$2 AND status='pending'").bind(id).bind(lease).execute(&app.pool).await?;
             tracing::info!(queue_id=%id,"outbound delivery completed");
         }
         Err(error) => {
-            let permanent =
-                error
-                    .downcast_ref::<mail_send::Error>()
-                    .is_some_and(|error| match error {
-                        mail_send::Error::UnexpectedReply(response) => response.code / 100 == 5,
-                        _ => false,
-                    });
+            let permanent=error.downcast_ref::<Permanent>().is_some() || error.downcast_ref::<mail_send::Error>().is_some_and(|error|matches!(error,mail_send::Error::UnexpectedReply(response) if response.code/100==5));
             let expired = chrono::Utc::now() - created > chrono::Duration::days(5);
             let description = sanitize(&error.to_string());
             if permanent || expired {
-                // Store the local delivery failure notification before retiring its queue item.
-                if let Some(owner) = owner {
-                    failure_notice(app, owner, id, &recipient, &description).await?;
-                }
-                sqlx::query("UPDATE queue SET status='failed',completed_at=now(),lease_until=NULL,last_error=$2 WHERE id=$1").bind(id).bind(description).execute(&app.pool).await?;
-                tracing::warn!(queue_id=%id,"outbound delivery permanently failed; sender notification stored");
+                // Retire the delivery independently of mailbox quota. A durable
+                // metadata flag retries only its local notification, never the SMTP send.
+                sqlx::query("UPDATE queue SET status='failed',blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$2,notification_pending=(owner_id IS NOT NULL),notification_next_at=now() WHERE id=$1 AND lease_token=$3 AND status='pending'").bind(id).bind(description).bind(lease).execute(&app.pool).await?;
+                tracing::warn!(queue_id=%id,"outbound delivery permanently failed; sender notification scheduled");
             } else {
                 let retry = (1800i64
                     .saturating_mul(2i64.pow((attempts.saturating_sub(1) as u32).min(4))))
                 .min(6 * 3600);
-                sqlx::query("UPDATE queue SET lease_until=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1")
-                    .bind(id).bind(description).bind(retry as f64).execute(&app.pool).await?;
+                sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1 AND lease_token=$4 AND status='pending'")
+                    .bind(id).bind(description).bind(retry as f64).bind(lease).execute(&app.pool).await?;
                 tracing::info!(queue_id=%id,"temporary delivery failure; retry scheduled");
             }
         }
@@ -139,14 +165,18 @@ async fn send(
             // RFC 7505 null MX explicitly states that a domain accepts no mail.
             ensure!(
                 !mx.iter().any(|(_, host)| host == "."),
-                "recipient domain publishes a null MX"
+                Permanent("recipient domain publishes a null MX")
             );
             mx.sort_by_key(|entry| entry.0);
             mx.into_iter()
                 .map(|(_, host)| host.trim_end_matches('.').to_string())
                 .collect::<Vec<_>>()
         }
-        Err(_) => Vec::new(),
+        Err(error) if error.is_nx_domain() => {
+            return Err(Permanent("recipient domain does not exist").into());
+        }
+        Err(error) if error.is_no_records_found() => Vec::new(),
+        Err(error) => return Err(error.into()),
     };
     if hosts.is_empty() {
         hosts.push(domain.to_string());
@@ -260,7 +290,7 @@ async fn failure_notice(
     reason: &str,
 ) -> Result<()> {
     let Some(user) = crate::db::user(&app.pool, owner).await? else {
-        return Ok(());
+        return Err(crate::core::CoreError::Forbidden.into());
     };
     let settings = app.settings().await?;
     let inbox = app.mailbox_named(owner, "INBOX").await?;
@@ -272,19 +302,8 @@ async fn failure_notice(
         settings.hostname,
         settings.hostname
     );
-    // A deterministic Message-ID prevents duplicate local reports if a worker retries retirement.
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id=$1 AND message_id=$2)",
-    )
-    .bind(owner)
-    .bind(format!("failure-{id}@{}", settings.hostname))
-    .fetch_one(&app.pool)
-    .await?;
-    if !exists {
-        app.append(owner, inbox.id, body.into_bytes(), vec![], None)
-            .await?;
-    }
-    Ok(())
+    app.append_delivery_notice(owner, inbox.id, body.into_bytes(), id)
+        .await
 }
 
 #[cfg(test)]

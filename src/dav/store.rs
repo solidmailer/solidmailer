@@ -23,6 +23,8 @@ pub enum DavError {
 pub struct Conditions {
     pub if_match: Option<String>,
     pub if_none_match: Option<String>,
+    pub if_unmodified_since: Option<DateTime<Utc>>,
+    pub dav_if: Option<super::locking::IfHeader>,
 }
 impl Conditions {
     pub fn check(&self, current: Option<&str>) -> Result<()> {
@@ -64,6 +66,8 @@ pub struct Resource {
     pub resource_type: Option<String>,
     pub start_at: Option<DateTime<Utc>>,
     pub end_at: Option<DateTime<Utc>>,
+    #[sqlx(skip)]
+    pub lock_discovery: String,
 }
 
 #[derive(Debug)]
@@ -110,6 +114,17 @@ impl App {
         path: &str,
         children: bool,
     ) -> Result<(Vec<Resource>, i64)> {
+        self.dav_snapshot_conditional(owner, path, children, &Conditions::default())
+            .await
+    }
+
+    pub async fn dav_snapshot_conditional(
+        &self,
+        owner: Uuid,
+        path: &str,
+        children: bool,
+        conditions: &Conditions,
+    ) -> Result<(Vec<Resource>, i64)> {
         let path = config::dav_path(path).map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -120,12 +135,30 @@ impl App {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(CoreError::NotFound)?;
-        let resources:Vec<Resource>=sqlx::query_as("SELECT id,path,collection,content_type,octet_length(content)::bigint size,etag,properties,modified_at,created_at,change_seq,resource_uid,resource_type,start_at,end_at FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($3 AND (parent_path=$2 OR ($2='' AND parent_path IS NULL)))) ORDER BY path LIMIT 10001")
-            .bind(owner).bind(path).bind(children).fetch_all(&mut *tx).await?;
+        let mut resources:Vec<Resource>=sqlx::query_as("SELECT id,path,collection,content_type,octet_length(content)::bigint size,etag,properties,modified_at,created_at,change_seq,resource_uid,resource_type,start_at,end_at FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($3 AND (parent_path=$2 OR ($2='' AND parent_path IS NULL)))) ORDER BY path LIMIT 10001")
+            .bind(owner).bind(&path).bind(children).fetch_all(&mut *tx).await?;
         ensure!(
             resources.len() <= 10000,
             CoreError::Invalid("collection result limit exceeded".into())
         );
+        let locks = super::locking::load(&mut tx, owner).await?;
+        if let Some(header) = &conditions.dav_if {
+            header.check(&mut tx, owner, &locks).await?;
+        }
+        let current = resources.iter().find(|node| node.path == path);
+        conditions.check(current.map(|node| node.etag.as_str()))?;
+        if conditions.if_match.is_none() {
+            if let Some(since) = conditions.if_unmodified_since {
+                ensure!(
+                    current.is_none_or(|node| node.modified_at.timestamp() <= since.timestamp()),
+                    DavError::Precondition
+                );
+            }
+        }
+        let user: crate::model::User = sqlx::query_as("SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE id=$1 AND active").bind(owner).fetch_optional(&mut *tx).await?.ok_or(CoreError::Unauthorized)?;
+        for node in &mut resources {
+            node.lock_discovery = super::locking::discovery(&user, node, &locks);
+        }
         tx.commit().await?;
         Ok((resources, state))
     }
@@ -174,6 +207,7 @@ impl App {
         );
         let tag = previous.as_ref().map(|row| row.get::<String, _>("etag"));
         conditions.check(tag.as_deref())?;
+        super::locking::guard(&mut tx, owner, &path, false, previous.is_none(), conditions).await?;
         let typed = parent_type.clone();
         let (bytes, metadata) = tokio::task::spawn_blocking(move || -> Result<_> {
             let metadata = match typed.as_str() {
@@ -254,6 +288,24 @@ impl App {
         kind: CollectionKind,
         properties: Value,
     ) -> Result<Uuid> {
+        self.dav_create_collection_conditional(
+            owner,
+            path,
+            kind,
+            properties,
+            &Conditions::default(),
+        )
+        .await
+    }
+
+    pub async fn dav_create_collection_conditional(
+        &self,
+        owner: Uuid,
+        path: &str,
+        kind: CollectionKind,
+        properties: Value,
+        conditions: &Conditions,
+    ) -> Result<Uuid> {
         let path = config::dav_path(path).map_err(invalid)?;
         ensure!(
             !protected(&path) && properties.is_object(),
@@ -266,6 +318,8 @@ impl App {
         let parent = parent(&path).map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
         core::lock_owner(&mut tx, owner).await?;
+        conditions.check(None)?;
+        super::locking::guard(&mut tx, owner, &path, false, true, conditions).await?;
         let parent_type: Option<String> = sqlx::query_scalar(
             "SELECT content_type FROM dav_nodes WHERE owner_id=$1 AND path=$2 AND collection",
         )
@@ -321,6 +375,7 @@ impl App {
                 .await?;
         conditions.check(tag.as_deref())?;
         ensure!(tag.is_some(), CoreError::NotFound);
+        super::locking::guard(&mut tx, owner, &path, true, true, conditions).await?;
         let prefix = format!("{path}/");
         let removed:Vec<String>=sqlx::query_scalar("DELETE FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR left(path,length($3))=$3) RETURNING path")
             .bind(owner).bind(&path).bind(prefix).fetch_all(&mut *tx).await?;
@@ -328,6 +383,7 @@ impl App {
         for path in removed {
             latest = core::change(&mut tx, owner, "Dav", &path, "destroyed").await?;
         }
+        super::locking::removed(&mut tx, owner, &path).await?;
         latest = touch_parents(&mut tx, owner, &path, latest).await?;
         tx.commit().await?;
         self.notify(owner, latest, "Dav");
@@ -356,6 +412,7 @@ impl App {
                 .await?;
         let (tag, mut properties) = row.ok_or(CoreError::NotFound)?;
         conditions.check(Some(&tag))?;
+        super::locking::guard(&mut tx, owner, &path, false, false, conditions).await?;
         let map = properties
             .as_object_mut()
             .context("invalid stored resource properties")?;
@@ -399,17 +456,7 @@ pub(super) async fn check_quota(
     owner: Uuid,
     delta: i64,
 ) -> Result<()> {
-    let row=sqlx::query("SELECT quota_bytes,COALESCE((SELECT sum(size) FROM messages WHERE owner_id=$1),0)::bigint+COALESCE((SELECT sum(octet_length(content)) FROM dav_nodes WHERE owner_id=$1),0)::bigint used FROM users WHERE id=$1")
-        .bind(owner).fetch_one(&mut **tx).await?;
-    ensure!(
-        delta <= 0
-            || row
-                .get::<i64, _>("used")
-                .checked_add(delta)
-                .is_some_and(|used| used <= row.get::<i64, _>("quota_bytes")),
-        CoreError::Quota
-    );
-    Ok(())
+    crate::storage::check(tx, owner, delta).await
 }
 
 #[cfg(test)]

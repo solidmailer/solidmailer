@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use uuid::Uuid;
 
 pub const DAV: &str = "DAV:";
 pub const CAL: &str = "urn:ietf:params:xml:ns:caldav";
@@ -45,8 +46,8 @@ pub fn href(user: &User, path: &str, collection: bool) -> String {
 pub fn principal(user: &User) -> String {
     format!("/dav/principals/{}/", user.id)
 }
-pub fn token(user: &User, state: i64) -> String {
-    format!("urn:solidmailer:sync:{}:{state}", user.id)
+pub fn token(user: &User, collection: Uuid, state: i64) -> String {
+    format!("urn:solidmailer:sync:{}:{collection}:{state}", user.id)
 }
 
 pub struct Requested {
@@ -69,6 +70,8 @@ impl Requested {
                 (DAV, "current-user-privilege-set"),
                 (DAV, "supported-report-set"),
                 (DAV, "sync-token"),
+                (DAV, "supportedlock"),
+                (DAV, "lockdiscovery"),
                 (CS, "getctag"),
             ]
             .into_iter()
@@ -241,10 +244,12 @@ fn property(
         (DAV,"creationdate")=>node?.created_at.to_rfc3339(),
         (DAV,"getcontentlength")=>node?.size.to_string(),
         (DAV,"getcontenttype")=>xml::escape(&node?.content_type),
+        (DAV,"supportedlock") if node.is_some()=>"<d:lockentry><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype></d:lockentry><d:lockentry><d:lockscope><d:shared/></d:lockscope><d:locktype><d:write/></d:locktype></d:lockentry>".into(),
+        (DAV,"lockdiscovery")=>node?.lock_discovery.clone(),
         (DAV,"current-user-principal"|"owner"|"principal-URL")=>format!("<d:href>{}</d:href>",principal(user)),
         (DAV,"principal-collection-set")=>"<d:href>/dav/principals/</d:href>".into(),
         (DAV,"current-user-privilege-set")=>"<d:privilege><d:read/></d:privilege><d:privilege><d:write/></d:privilege><d:privilege><d:read-current-user-privilege-set/></d:privilege>".into(),
-        (DAV,"sync-token") if collection=>xml::escape(&token(user,state)),
+        (DAV,"sync-token") if collection=>xml::escape(&token(user,node.map(|node|node.id).unwrap_or(user.id),state)),
         (CS,"getctag") if collection=>state.to_string(),
         (DAV,"supported-report-set")=>{
             let mut reports=String::new();if collection{reports.push_str("<d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>");}
@@ -256,6 +261,8 @@ fn property(
         (CAL,"calendar-user-type")=>"INDIVIDUAL".into(),
         (CAL,"supported-calendar-component-set") if calendar=>"<c:comp name=\"VEVENT\"/><c:comp name=\"VTODO\"/>".into(),
         (CAL,"supported-calendar-data") if calendar=>"<c:calendar-data content-type=\"text/calendar\" version=\"2.0\"/>".into(),
+        (CAL,"supported-collation-set") if calendar=>"<c:supported-collation>i;ascii-casemap</c:supported-collation><c:supported-collation>i;octet</c:supported-collation><c:supported-collation>i;unicode-casemap</c:supported-collation>".into(),
+        (CARD,"supported-collation-set") if addressbook=>"<a:supported-collation>i;unicode-casemap</a:supported-collation><a:supported-collation>i;ascii-casemap</a:supported-collation><a:supported-collation>i;octet</a:supported-collation>".into(),
         (CARD,"supported-address-data") if addressbook=>"<a:address-data-type content-type=\"text/vcard\" version=\"3.0\"/><a:address-data-type content-type=\"text/vcard\" version=\"4.0\"/>".into(),
         (CAL,"calendar-data") if !collection&&node?.content_type=="text/calendar"=>xml::escape(data?),
         (CARD,"address-data") if !collection&&node?.content_type=="text/vcard"=>xml::escape(data?),
