@@ -24,6 +24,10 @@ mail-folder synchronization. These operations share the Rust mail core with
 SMTP, IMAP and JMAP. MIME edits replace the immutable native Email and IMAP UID
 while retaining the Exchange object's public identity. A bounded membership
 journal records folder removals even when the message remains elsewhere.
+EWS message identifiers include their folder view, so `ParentFolderId`, moves,
+deletions and synchronization refer to the selected membership. Moving or
+deleting one view preserves the same native Email in its other JMAP labels.
+Editing a draft's immutable MIME retains its public EWS identity in each folder.
 
 The independent HTTPS test also checks cross-account denials, stale change keys,
 binary attachment preservation, native JMAP parity, Bcc removal, synchronization
@@ -35,7 +39,8 @@ cargo test --locked --test core exchange_discovery_and_ntlm_work_with_an_indepen
 ```
 
 `SoftDelete` is refused until a recoverable-items store is implemented. Ordinary
-deletion can move an item to Trash; explicit `HardDelete` removes it permanently.
+deletion can move a view to Trash; `HardDelete` removes the selected folder view.
+Deleting the last view removes the native message permanently.
 
 The ActiveSync development adapter uses native, bounded WBXML and advertises
 version 14.1. Independent pyactivesync checks cover provisioning, folder discovery

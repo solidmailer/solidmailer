@@ -58,6 +58,9 @@ def run(port, fixture, tls):
     hierarchy_state = hierarchy.find(".//m:SyncState", NS).text
     assert hierarchy.find(".//t:CalendarFolder", NS) is not None
     assert hierarchy.find(".//t:ContactsFolder", NS) is not None
+    shallow = soap("FindFolder", folder_shape + '<m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds>')
+    assert shallow.find(".//t:CalendarFolder", NS) is not None
+    assert shallow.find(".//t:ContactsFolder", NS) is not None
     result = soap("GetFolder", folder_shape + '<m:FolderIds><t:DistinguishedFolderId Id="inbox"/></m:FolderIds>')
     assert result.find(".//t:DisplayName", NS).text == "INBOX"
     inbox_id = result.find(".//t:FolderId", NS).attrib["Id"]
@@ -139,13 +142,37 @@ def run(port, fixture, tls):
     # Copy/move remain owned and preserve binary attachments.
     result = soap("CopyItem", '<m:ToFolderId><t:FolderId Id=' + quoteattr(folder_id.attrib["Id"]) + '/></m:ToFolderId><m:ItemIds>' + identifier(jmap_item(soap, shape)) + '</m:ItemIds>')
     copied = result.find(".//t:ItemId", NS)
+    copied_source_id = copied.attrib["Id"]
+    native_folders = jmap("Mailbox/get", {})["list"]
+    native_source_folder = next(row["id"] for row in native_folders if row["name"] == "Renamed")
+    all_mail = jmap("Email/get", {"ids": jmap("Email/query", {})["ids"], "properties": ["mailboxIds"]})["list"]
+    native_copy = next(row["id"] for row in all_mail if native_source_folder in row["mailboxIds"])
+    native_label = jmap("Mailbox/set", {"create": {"retained": {"name": "Retained EWS label"}}})["created"]["retained"]["id"]
+    assert native_copy in jmap("Email/set", {"update": {native_copy: {"mailboxIds/" + native_label: True}}})["updated"]
+    copied = soap("GetItem", shape + '<m:ItemIds>' + identifier(copied) + '</m:ItemIds>').find(".//t:ItemId", NS)
+    hierarchy = soap("FindFolder", folder_shape + '<m:ParentFolderIds><t:DistinguishedFolderId Id="msgfolderroot"/></m:ParentFolderIds>', 'Traversal="Deep"')
+    retained_folder = next(row.find("t:FolderId", NS).attrib["Id"] for row in hierarchy.findall(".//t:Folder", NS) if row.find("t:DisplayName", NS).text == "Retained EWS label")
+    other_view = soap("FindItem", '<m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape><m:ParentFolderIds><t:FolderId Id=' + quoteattr(retained_folder) + '/></m:ParentFolderIds>')
+    assert other_view.find(".//t:ParentFolderId", NS).attrib["Id"] == retained_folder
+    other_view = other_view.find(".//t:ItemId", NS)
+    assert other_view.attrib["Id"] != copied_source_id
     _, moved_from = synchronize('<t:FolderId Id=' + quoteattr(folder_id.attrib["Id"]) + '/>')
     result = soap("MoveItem", '<m:ToFolderId><t:DistinguishedFolderId Id="archive"/></m:ToFolderId><m:ItemIds>' + identifier(copied) + '</m:ItemIds>')
     copied = result.find(".//t:ItemId", NS)
+    assert copied.attrib["Id"] != copied_source_id, "EWS ids must identify a folder view"
     removed, moved_from = synchronize('<t:FolderId Id=' + quoteattr(folder_id.attrib["Id"]) + '/>', moved_from)
-    assert removed.find(".//t:Delete/t:ItemId", NS).attrib["Id"] == copied.attrib["Id"]
+    assert removed.find(".//t:Delete/t:ItemId", NS).attrib["Id"] == copied_source_id
+    soap("GetItem", shape + '<m:ItemIds><t:ItemId Id=' + quoteattr(copied_source_id) + '/></m:ItemIds>', error="ErrorItemNotFound")
+    retained = soap("GetItem", shape + '<m:ItemIds>' + identifier(other_view) + '</m:ItemIds>')
+    assert retained.find(".//t:ParentFolderId", NS).attrib["Id"] == retained_folder
     soap("DeleteItem", '<m:ItemIds>' + identifier(copied) + '</m:ItemIds>', 'DeleteType="HardDelete"')
     soap("GetItem", shape + '<m:ItemIds>' + identifier(copied) + '</m:ItemIds>', error="ErrorItemNotFound")
+    retained = soap("GetItem", shape + '<m:ItemIds>' + identifier(other_view) + '</m:ItemIds>')
+    assert retained.find(".//t:ParentFolderId", NS).attrib["Id"] == retained_folder
+    assert jmap("Email/get", {"ids": [native_copy], "properties": ["mailboxIds"]})["list"][0]["mailboxIds"] == {native_label: True}
+    other_view = retained.find(".//t:ItemId", NS)
+    soap("DeleteItem", '<m:ItemIds>' + identifier(other_view) + '</m:ItemIds>', 'DeleteType="HardDelete"')
+    soap("DeleteFolder", '<m:FolderIds><t:FolderId Id=' + quoteattr(retained_folder) + '/></m:FolderIds>', 'DeleteType="HardDelete"')
     soap("DeleteFolder", '<m:FolderIds><t:FolderId Id=' + quoteattr(folder_id.attrib["Id"]) + '/></m:FolderIds>', 'DeleteType="HardDelete"')
     soap("GetFolder", folder_shape + '<m:FolderIds><t:FolderId Id=' + quoteattr(inbox_id) + '/></m:FolderIds>', auth=alice, error="ErrorItemNotFound")
     connection.close()

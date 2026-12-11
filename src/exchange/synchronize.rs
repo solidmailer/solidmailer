@@ -1,6 +1,6 @@
 use super::{
     folders,
-    ids::{Id, Kind},
+    ids::{Id, Kind, MessageView},
     items,
     journal::{self, Scope},
     soap::{self, M, Out, T, fail},
@@ -60,6 +60,12 @@ pub(super) async fn execute(app: &App, user: &User, op: &Node, out: &mut Out) ->
         .into_iter()
         .map(|node| {
             ensure!(node.is(T, "ItemId"), fail("ErrorInvalidRequest"));
+            if !hierarchy {
+                if let Some(view) = MessageView::parse(owner, soap::attr(node, "Id")?)? {
+                    ensure!(view.folder == collection, fail("ErrorInvalidIdMalformed"));
+                    return Ok((Kind::Message as u8, view.public));
+                }
+            }
             Id::parse(owner, soap::attr(node, "Id")?).map(|id| (id.kind as u8, id.public))
         })
         .collect::<Result<HashSet<_>>>()?;
@@ -101,11 +107,19 @@ pub(super) async fn execute(app: &App, user: &User, op: &Node, out: &mut Out) ->
             out.raw(&format!(
                 "<t:{} Id=\"{}\"/>",
                 if hierarchy { "FolderId" } else { "ItemId" },
-                Id {
-                    kind: delta.kind,
-                    public: delta.public
+                if hierarchy {
+                    Id {
+                        kind: delta.kind,
+                        public: delta.public,
+                    }
+                    .encode(owner)
+                } else {
+                    MessageView {
+                        public: delta.public,
+                        folder: collection,
+                    }
+                    .encode(owner)
                 }
-                .encode(owner)
             ))?;
         } else if hierarchy {
             let folder = all
@@ -114,11 +128,12 @@ pub(super) async fn execute(app: &App, user: &User, op: &Node, out: &mut Out) ->
                 .ok_or_else(|| fail("ErrorFolderNotFound"))?;
             folder.render(owner, &all, out, items::id_only(op.child(M, "FolderShape")))?;
         } else {
-            items::render(
+            items::render_at(
                 app,
                 &mut tx,
                 owner,
                 delta.source,
+                collection,
                 op.child(M, "ItemShape"),
                 true,
                 out,

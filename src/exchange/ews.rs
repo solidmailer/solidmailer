@@ -270,9 +270,19 @@ async fn single(
             out.raw("</m:Folders>")?;
         }
         "GetItem" => {
-            let (_, source) = items::source(tx, owner, input).await?;
+            let (view, source) = items::source(tx, owner, input).await?;
             out.raw("<m:Items>")?;
-            items::render(app, tx, owner, source, op.child(M, "ItemShape"), false, out).await?;
+            items::render_at(
+                app,
+                tx,
+                owner,
+                source,
+                view.folder,
+                op.child(M, "ItemShape"),
+                false,
+                out,
+            )
+            .await?;
             out.raw("</m:Items>")?;
         }
         "CreateFolder" | "UpdateFolder" | "MoveFolder" | "DeleteFolder" => {
@@ -501,8 +511,7 @@ async fn item_write(
             op.attr("DeleteType") == Some("HardDelete"),
             fail("ErrorInvalidRequest")
         );
-        jmap::interop::remove(tx, owner, source).await?;
-        sqlx::query("UPDATE exchange_objects SET deleted=true WHERE owner_id=$1 AND kind='message' AND source_id=$2").bind(owner).bind(source).execute(&mut **tx).await?;
+        core::unlink_tx(tx, owner, id.folder, &[source]).await?;
         return Ok(());
     }
     let properties = [
@@ -536,6 +545,7 @@ async fn item_write(
     .await?
     .ok_or_else(|| fail("ErrorItemNotFound"))?;
     let mut returned = source;
+    let mut returned_folder = id.folder;
     if name == "UpdateItem" {
         ensure!(
             op.attr("MessageDisposition")
@@ -747,6 +757,7 @@ async fn item_write(
             folder.id.kind == Kind::Folder,
             fail("ErrorInvalidFolderType")
         );
+        returned_folder = folder.source;
         if name == "CopyItem" {
             let raw:Vec<u8>=sqlx::query_scalar("SELECT b.raw FROM messages m JOIN blobs b ON b.id=m.blob_id WHERE m.owner_id=$1 AND m.id=$2").bind(owner).bind(source).fetch_one(&mut **tx).await?;
             let date = value["receivedAt"]
@@ -764,19 +775,35 @@ async fn item_write(
             )
             .await?;
         } else {
+            let mut memberships = value["mailboxIds"].clone();
+            let memberships = memberships
+                .as_object_mut()
+                .ok_or_else(|| fail("ErrorInvalidItemForOperation"))?;
+            memberships.remove(&id.folder.to_string());
+            memberships.insert(folder.source.to_string(), true.into());
             jmap::interop::labels(
                 app,
                 tx,
                 owner,
                 source,
-                &serde_json::json!({"mailboxIds":{folder.source.to_string():true}}),
+                &serde_json::json!({"mailboxIds":memberships}),
             )
             .await?;
         }
     }
     if name != "DeleteItem" {
         out.raw("<m:Items>")?;
-        items::render(app, tx, owner, returned, Some(&id_shape()), false, out).await?;
+        items::render_at(
+            app,
+            tx,
+            owner,
+            returned,
+            returned_folder,
+            Some(&id_shape()),
+            false,
+            out,
+        )
+        .await?;
         out.raw("</m:Items>")?;
     }
     Ok(())
@@ -901,7 +928,9 @@ async fn find(app: &App, user: &User, op: &Node, out: &mut Out) -> Result<()> {
             .filter(|folder| {
                 folder.source != parent.source
                     && if parent.path.is_empty() {
-                        deep || !folder.path.contains('/')
+                        deep || folder.id.kind == Kind::DavFolder || !folder.path.contains('/')
+                    } else if parent.id.kind != Kind::Folder || folder.id.kind != Kind::Folder {
+                        false
                     } else if deep {
                         folder.path.starts_with(&format!("{}/", parent.path))
                     } else {
@@ -954,7 +983,17 @@ async fn find(app: &App, user: &User, op: &Node, out: &mut Out) -> Result<()> {
         let total = total as usize;
         out.raw(&format!("<m:RootFolder IndexedPagingOffset=\"{}\" TotalItemsInView=\"{total}\" IncludesLastItemInRange=\"{}\"><t:Items>",offset.saturating_add(page.len()).min(total),offset.saturating_add(page.len())>=total))?;
         for id in page {
-            items::render(app, &mut tx, owner, id, op.child(M, "ItemShape"), true, out).await?;
+            items::render_at(
+                app,
+                &mut tx,
+                owner,
+                id,
+                parent.source,
+                op.child(M, "ItemShape"),
+                true,
+                out,
+            )
+            .await?;
         }
         out.raw("</t:Items></m:RootFolder>")?;
     }

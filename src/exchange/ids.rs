@@ -30,6 +30,30 @@ mod tests {
         assert!(Id::parse(Uuid::new_v4(), &value).is_err());
         assert!(Id::parse(owner, &format!(" {value}")).is_err());
         assert!(Id::parse(owner, &value[..value.len() - 1]).is_err());
+        let view = MessageView {
+            public,
+            folder: Uuid::new_v4(),
+        };
+        let encoded = view.encode(owner);
+        assert_eq!(
+            MessageView::parse(owner, &encoded).unwrap().unwrap().folder,
+            view.folder
+        );
+        assert!(MessageView::parse(Uuid::new_v4(), &encoded).is_err());
+        assert!(MessageView::parse(owner, &(encoded.clone() + "=")).is_err());
+        assert!(
+            Id::parse(owner, &encoded).is_err(),
+            "ActiveSync identifiers keep their compact collection-scoped format"
+        );
+        assert_ne!(
+            encoded,
+            MessageView {
+                folder: Uuid::new_v4(),
+                ..view
+            }
+            .encode(owner)
+        );
+        assert!(MessageView::parse(owner, &value).unwrap().is_none());
     }
 }
 impl Kind {
@@ -48,6 +72,46 @@ impl Kind {
 pub(super) struct Id {
     pub kind: Kind,
     pub public: Uuid,
+}
+
+/// EWS addresses a message instance in one folder. ActiveSync has a separate
+/// CollectionId and retains the compact Id format instead.
+#[derive(Clone, Copy)]
+pub(super) struct MessageView {
+    pub public: Uuid,
+    pub folder: Uuid,
+}
+impl MessageView {
+    pub fn encode(self, owner: Uuid) -> String {
+        let mut bytes = b"SMV1".to_vec();
+        bytes.extend_from_slice(owner.as_bytes());
+        bytes.extend_from_slice(self.public.as_bytes());
+        bytes.extend_from_slice(self.folder.as_bytes());
+        STANDARD.encode(bytes)
+    }
+    /// Old unscoped development identifiers may resolve only if unambiguous.
+    pub fn parse(owner: Uuid, value: &str) -> Result<Option<Self>> {
+        ensure!(value.len() <= 256, fail("ErrorInvalidIdMalformed"));
+        let bytes = STANDARD
+            .decode(value)
+            .map_err(|_| fail("ErrorInvalidIdMalformed"))?;
+        ensure!(
+            STANDARD.encode(&bytes) == value,
+            fail("ErrorInvalidIdMalformed")
+        );
+        if bytes.len() == 37 && bytes.starts_with(b"SME1") {
+            return Ok(None);
+        }
+        ensure!(
+            bytes.len() == 52 && bytes.starts_with(b"SMV1"),
+            fail("ErrorInvalidIdMalformed")
+        );
+        ensure!(&bytes[4..20] == owner.as_bytes(), fail("ErrorItemNotFound"));
+        Ok(Some(Self {
+            public: Uuid::from_slice(&bytes[20..36])?,
+            folder: Uuid::from_slice(&bytes[36..52])?,
+        }))
+    }
 }
 impl Id {
     pub fn encode(self, owner: Uuid) -> String {

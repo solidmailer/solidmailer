@@ -1,5 +1,5 @@
 use super::{
-    ids::{Id, Kind},
+    ids::{Id, Kind, MessageView},
     soap::{self, Out, T, fail},
 };
 use crate::{
@@ -18,9 +18,18 @@ pub(super) async fn source(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     node: &Node,
-) -> Result<(Id, Uuid)> {
+) -> Result<(MessageView, Uuid)> {
     ensure!(node.is(T, "ItemId"), fail("ErrorInvalidIdMalformed"));
-    let id = Id::parse(owner, soap::attr(node, "Id")?)?;
+    let value = soap::attr(node, "Id")?;
+    let view = MessageView::parse(owner, value)?;
+    let id = if let Some(view) = view {
+        Id {
+            kind: Kind::Message,
+            public: view.public,
+        }
+    } else {
+        Id::parse(owner, value)?
+    };
     ensure!(id.kind == Kind::Message, fail("ErrorInvalidIdMalformed"));
     let source = id.source(tx, owner).await?;
     let exists: bool =
@@ -30,7 +39,19 @@ pub(super) async fn source(
             .fetch_one(&mut **tx)
             .await?;
     ensure!(exists, fail("ErrorItemNotFound"));
-    Ok((id, source))
+    let boxes: Vec<Uuid> = sqlx::query_scalar("SELECT mailbox_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2 ORDER BY mailbox_id")
+        .bind(owner).bind(source).fetch_all(&mut **tx).await?;
+    let view = if let Some(view) = view {
+        ensure!(boxes.contains(&view.folder), fail("ErrorItemNotFound"));
+        view
+    } else {
+        ensure!(boxes.len() == 1, fail("ErrorInvalidIdMalformed"));
+        MessageView {
+            public: id.public,
+            folder: boxes[0],
+        }
+    };
+    Ok((view, source))
 }
 pub(super) async fn sequence(
     tx: &mut Transaction<'_, Postgres>,
@@ -110,12 +131,33 @@ pub(super) async fn render(
     summary: bool,
     out: &mut Out,
 ) -> Result<()> {
+    let folder: Uuid = sqlx::query_scalar("SELECT mailbox_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2 ORDER BY mailbox_id LIMIT 1")
+        .bind(owner).bind(source).fetch_optional(&mut **tx).await?.ok_or_else(|| fail("ErrorItemNotFound"))?;
+    render_at(app, tx, owner, source, folder, shape, summary, out).await
+}
+pub(super) async fn render_at(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    source: Uuid,
+    folder: Uuid,
+    shape: Option<&Node>,
+    summary: bool,
+    out: &mut Out,
+) -> Result<()> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 AND message_id=$3)")
+        .bind(owner).bind(folder).bind(source).fetch_one(&mut **tx).await?;
+    ensure!(exists, fail("ErrorItemNotFound"));
     let id = Id::for_source(tx, owner, Kind::Message, source).await?;
+    let view = MessageView {
+        public: id.public,
+        folder,
+    };
     let seq = sequence(tx, owner, source).await?;
     let only = id_only(shape);
     out.raw(&format!(
         "<t:Message><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/>",
-        id.encode(owner),
+        view.encode(owner),
         STANDARD.encode(seq.to_be_bytes())
     ))?;
     if only
@@ -175,17 +217,11 @@ pub(super) async fn render(
         out.raw("</t:MimeContent>")?;
     }
     if requested(shape, "item:ParentFolderId", true) {
-        if let Some(mailbox) = value["mailboxIds"]
-            .as_object()
-            .and_then(|boxes| boxes.keys().next())
-            .and_then(|id| Uuid::parse_str(id).ok())
-        {
-            let parent = Id::for_source(tx, owner, Kind::Folder, mailbox).await?;
-            out.raw(&format!(
-                "<t:ParentFolderId Id=\"{}\"/>",
-                parent.encode(owner)
-            ))?;
-        }
+        let parent = Id::for_source(tx, owner, Kind::Folder, folder).await?;
+        out.raw(&format!(
+            "<t:ParentFolderId Id=\"{}\"/>",
+            parent.encode(owner)
+        ))?;
     }
     for (field, name, property) in [
         ("item:ItemClass", "t:ItemClass", ""),
