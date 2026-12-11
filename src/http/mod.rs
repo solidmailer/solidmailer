@@ -1,0 +1,593 @@
+use crate::{
+    core::{App, CoreError},
+    management::{IdentityUpdate, UserUpdate},
+    model::{Setup, User},
+    tls::TlsManager,
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct HttpState {
+    pub app: Arc<App>,
+    pub tls: Arc<TlsManager>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Transport {
+    pub peer: SocketAddr,
+    pub secure: bool,
+}
+
+pub struct ApiError(pub anyhow::Error);
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(error: E) -> Self {
+        Self(error.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self.0.downcast_ref::<CoreError>() {
+            Some(CoreError::Unauthorized) => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Authentication required".to_string(),
+            ),
+            Some(CoreError::Forbidden) => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Permission denied".into(),
+            ),
+            Some(CoreError::NotFound) => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Object not found".into(),
+            ),
+            Some(CoreError::Conflict) => (
+                StatusCode::CONFLICT,
+                "conflict",
+                "Object exists or changed".into(),
+            ),
+            Some(CoreError::Quota) => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "over_quota",
+                "Account quota exceeded".into(),
+            ),
+            Some(CoreError::RateLimited) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Retry later".into(),
+            ),
+            Some(CoreError::Invalid(message)) => {
+                (StatusCode::BAD_REQUEST, "invalid", message.clone())
+            }
+            None => {
+                tracing::error!(error=%self.0,"HTTP operation failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "Temporary server failure".into(),
+                )
+            }
+        };
+        let mut response = (status, Json(json!({"error":code,"message":message}))).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"solidMailer\", charset=\"UTF-8\""),
+            );
+        }
+        response
+    }
+}
+
+pub struct Actor {
+    pub user: User,
+    pub session: Option<String>,
+    pub app_password: bool,
+}
+
+impl FromRequestParts<HttpState> for Actor {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &HttpState,
+    ) -> Result<Self, Self::Rejection> {
+        require_secure(&parts.extensions, state)?;
+        let actor = authenticate(state, &parts.headers).await?;
+        if actor.app_password && parts.uri.path().starts_with("/api/") {
+            return Err(CoreError::Forbidden.into());
+        }
+        Ok(actor)
+    }
+}
+
+fn require_secure(extensions: &axum::http::Extensions, state: &HttpState) -> Result<(), ApiError> {
+    let transport = extensions.get::<Transport>().ok_or(CoreError::Forbidden)?;
+    if transport.secure
+        || (state.app.config.allow_insecure_auth_on_loopback && transport.peer.ip().is_loopback())
+    {
+        Ok(())
+    } else {
+        Err(CoreError::Forbidden.into())
+    }
+}
+
+pub async fn authenticate(state: &HttpState, headers: &HeaderMap) -> Result<Actor, ApiError> {
+    if let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(token) = value.strip_prefix("Bearer ") {
+            let user = state
+                .app
+                .session(token)
+                .await?
+                .ok_or(CoreError::Unauthorized)?;
+            return Ok(Actor {
+                user,
+                session: Some(token.to_string()),
+                app_password: false,
+            });
+        }
+        if let Some(encoded) = value.strip_prefix("Basic ") {
+            if encoded.len() > 4096 {
+                return Err(CoreError::Unauthorized.into());
+            }
+            let decoded = STANDARD
+                .decode(encoded)
+                .map_err(|_| CoreError::Unauthorized)?;
+            let decoded = std::str::from_utf8(&decoded).map_err(|_| CoreError::Unauthorized)?;
+            let (email, password) = decoded.split_once(':').ok_or(CoreError::Unauthorized)?;
+            let user = state
+                .app
+                .authenticate(email, password)
+                .await?
+                .ok_or(CoreError::Unauthorized)?;
+            return Ok(Actor {
+                user,
+                session: None,
+                app_password: password.starts_with("smapp_"),
+            });
+        }
+        return Err(CoreError::Unauthorized.into());
+    }
+    let token = cookie_token(headers).ok_or(CoreError::Unauthorized)?;
+    let user = state
+        .app
+        .session(&token)
+        .await?
+        .ok_or(CoreError::Unauthorized)?;
+    Ok(Actor {
+        user,
+        session: Some(token),
+        app_password: false,
+    })
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|value| {
+            value
+                .trim()
+                .strip_prefix("solidmailer_session=")
+                .map(str::to_string)
+        })
+}
+
+pub fn router(state: HttpState) -> Router {
+    let limit = state.app.config.max_message_bytes + 1024 * 1024;
+    Router::new()
+        .merge(crate::dav::http::routes())
+        .route("/healthz", get(health))
+        .route("/api/status", get(status))
+        .route(
+            "/api/setup",
+            post(setup).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/login",
+            post(login).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/password", put(password))
+        .route("/api/credentials", get(credentials).post(create_credential))
+        .route("/api/credentials/{id}", delete(delete_credential))
+        .route("/api/admin/overview", get(overview))
+        .route("/api/admin/identity", put(identity))
+        .route("/api/admin/tls", post(install_tls))
+        .route("/api/admin/users", get(users).post(create_user))
+        .route("/api/admin/users/{id}", put(update_user))
+        .route("/api/admin/users/{id}/password", put(reset_password))
+        .route("/api/admin/domains", get(domains).post(add_domain))
+        .route("/api/admin/aliases", get(aliases).post(add_alias))
+        .route("/api/admin/aliases/{address}", delete(remove_alias))
+        .route("/api/admin/queue", get(queue))
+        .route("/api/admin/queue/{id}/retry", post(retry_queue))
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_secs(300),
+        ))
+        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(8))
+        .layer(middleware::from_fn(security))
+        .with_state(state)
+}
+
+async fn security(request: Request, next: Next) -> Response {
+    if !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
+        if let Some(origin) = request.headers().get(header::ORIGIN) {
+            let origin = origin
+                .to_str()
+                .ok()
+                .and_then(|value| url::Url::parse(value).ok());
+            let host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok());
+            let secure = request
+                .extensions()
+                .get::<Transport>()
+                .is_some_and(|t| t.secure);
+            let valid = origin.as_ref().is_some_and(|origin| {
+                origin.scheme() == if secure { "https" } else { "http" }
+                    && origin.path() == "/"
+                    && origin.query().is_none()
+                    && origin.fragment().is_none()
+                    && origin.username().is_empty()
+                    && origin.password().is_none()
+                    && Some(&origin[url::Position::BeforeHost..url::Position::AfterPort]) == host
+            });
+            if !valid {
+                return ApiError(CoreError::Forbidden.into()).into_response();
+            }
+        }
+        if request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|value| value == "cross-site")
+        {
+            return ApiError(CoreError::Forbidden.into()).into_response();
+        }
+    }
+    let secure = request
+        .extensions()
+        .get::<Transport>()
+        .is_some_and(|t| t.secure);
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if !headers.contains_key("content-security-policy") {
+        headers.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"));
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if secure {
+        headers.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
+}
+
+async fn health(State(state): State<HttpState>) -> Result<StatusCode, ApiError> {
+    sqlx::query("SELECT 1").execute(&state.app.pool).await?;
+    Ok(StatusCode::OK)
+}
+async fn status(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
+    let settings = state.app.settings().await?;
+    Ok(Json(
+        json!({"configured":settings.configured,"hostname":settings.hostname,"version":crate::VERSION,"source":crate::SOURCE_URL}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SetupRequest {
+    claim_token: String,
+    #[serde(flatten)]
+    setup: Setup,
+}
+async fn setup(State(state): State<HttpState>, request: Request) -> Result<Response, ApiError> {
+    require_secure(request.extensions(), &state)?;
+    let Json(input) = Json::<SetupRequest>::from_request(request, &state)
+        .await
+        .map_err(|_| CoreError::Invalid("invalid setup request".into()))?;
+    let user = state
+        .app
+        .complete_setup(&input.claim_token, input.setup)
+        .await?;
+    session_response(&state, user).await
+}
+
+#[derive(Deserialize)]
+struct Login {
+    email: String,
+    password: String,
+}
+async fn login(State(state): State<HttpState>, request: Request) -> Result<Response, ApiError> {
+    require_secure(request.extensions(), &state)?;
+    let Json(input) = Json::<Login>::from_request(request, &state)
+        .await
+        .map_err(|_| CoreError::Invalid("invalid login request".into()))?;
+    let user = state
+        .app
+        .authenticate_password(&input.email, &input.password)
+        .await?
+        .ok_or(CoreError::Unauthorized)?;
+    session_response(&state, user).await
+}
+
+async fn session_response(state: &HttpState, user: User) -> Result<Response, ApiError> {
+    let token = state.app.create_session(user.id).await?;
+    let mut response = Json(json!({"user":user})).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!(
+            "solidmailer_session={token}; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Strict"
+        ))?,
+    );
+    Ok(response)
+}
+
+async fn logout(State(state): State<HttpState>, actor: Actor) -> Result<Response, ApiError> {
+    if let Some(token) = actor.session {
+        state.app.logout(&token).await?;
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "solidmailer_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict",
+        ),
+    );
+    Ok(response)
+}
+async fn me(actor: Actor) -> Json<User> {
+    Json(actor.user)
+}
+
+#[derive(Deserialize)]
+struct Password {
+    password: String,
+    current_password: Option<String>,
+}
+async fn password(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<Password>,
+) -> Result<StatusCode, ApiError> {
+    let current = input.current_password.ok_or(CoreError::Unauthorized)?;
+    if state
+        .app
+        .authenticate_password(&actor.user.email, &current)
+        .await?
+        .is_none()
+    {
+        return Err(CoreError::Unauthorized.into());
+    }
+    state
+        .app
+        .set_password(&actor.user, actor.user.id, input.password)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn reset_password(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Password>,
+) -> Result<StatusCode, ApiError> {
+    state.app.require_admin(&actor.user).await?;
+    state
+        .app
+        .set_password(&actor.user, id, input.password)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Label {
+    label: String,
+}
+async fn credentials(
+    State(state): State<HttpState>,
+    actor: Actor,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.app.app_passwords(actor.user.id).await?)))
+}
+async fn create_credential(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<Label>,
+) -> Result<Json<Value>, ApiError> {
+    let (id, password) = state
+        .app
+        .create_app_password(actor.user.id, &input.label)
+        .await?;
+    Ok(Json(json!({"id":id,"password":password})))
+}
+async fn delete_credential(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    state.app.remove_app_password(actor.user.id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn overview(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    state.app.require_admin(&actor.user).await?;
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&state.app.pool)
+        .await?;
+    let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+        .fetch_one(&state.app.pool)
+        .await?;
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
+        .fetch_one(&state.app.pool)
+        .await?;
+    let bytes: i64 = sqlx::query_scalar("SELECT COALESCE(sum(size),0)::bigint FROM messages")
+        .fetch_one(&state.app.pool)
+        .await?;
+    Ok(Json(
+        json!({"settings":state.app.settings().await?,"certificate":state.tls.info()?,"users":users,"messages":messages,"queued":pending,"mail_bytes":bytes,"version":crate::VERSION}),
+    ))
+}
+async fn identity(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<IdentityUpdate>,
+) -> Result<StatusCode, ApiError> {
+    state.app.update_identity(&actor.user, input).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Certificate {
+    certificate: String,
+    private_key: String,
+}
+async fn install_tls(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<Certificate>,
+) -> Result<StatusCode, ApiError> {
+    state.app.require_admin(&actor.user).await?;
+    if input.certificate.len() > 128 * 1024 || input.private_key.len() > 64 * 1024 {
+        return Err(CoreError::Invalid("certificate size limit exceeded".into()).into());
+    }
+    let mut tx = state.app.pool.begin().await?;
+    crate::management::lock_admin(&mut tx, &actor.user).await?;
+    let hostname: String = sqlx::query_scalar("SELECT hostname FROM settings WHERE singleton")
+        .fetch_one(&mut *tx)
+        .await?;
+    state
+        .tls
+        .install(&input.certificate, &input.private_key, &hostname)
+        .await
+        .map_err(crate::core::invalid)?;
+    sqlx::query("UPDATE settings SET tls_status='ready',tls_error=NULL WHERE singleton")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn users(State(state): State<HttpState>, actor: Actor) -> Result<Json<Vec<User>>, ApiError> {
+    Ok(Json(state.app.users(&actor.user).await?))
+}
+#[derive(Deserialize)]
+struct NewUser {
+    email: String,
+    display_name: String,
+    password: String,
+    role: String,
+    quota_bytes: i64,
+}
+async fn create_user(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<NewUser>,
+) -> Result<Json<User>, ApiError> {
+    Ok(Json(
+        state
+            .app
+            .create_user(
+                &actor.user,
+                &input.email,
+                &input.display_name,
+                input.password,
+                &input.role,
+                input.quota_bytes,
+            )
+            .await?,
+    ))
+}
+async fn update_user(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+    Json(input): Json<UserUpdate>,
+) -> Result<StatusCode, ApiError> {
+    state.app.update_user(&actor.user, id, input).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn domains(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.app.domains(&actor.user).await?)))
+}
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+async fn add_domain(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<Name>,
+) -> Result<StatusCode, ApiError> {
+    state.app.add_domain(&actor.user, &input.name).await?;
+    Ok(StatusCode::CREATED)
+}
+async fn aliases(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.app.aliases(&actor.user).await?)))
+}
+#[derive(Deserialize)]
+struct Alias {
+    address: String,
+    owner_id: Uuid,
+}
+async fn add_alias(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<Alias>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .app
+        .add_alias(&actor.user, &input.address, input.owner_id)
+        .await?;
+    Ok(StatusCode::CREATED)
+}
+async fn remove_alias(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Path(address): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.app.remove_alias(&actor.user, &address).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn queue(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.app.queue(&actor.user).await?)))
+}
+async fn retry_queue(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    state.app.retry_queue(&actor.user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+use axum::extract::FromRequest;

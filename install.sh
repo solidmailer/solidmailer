@@ -1,0 +1,421 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Universal solidMailer Linux installer. Run on the intended mail-server host.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+sm_version=latest
+sm_bundle=
+sm_database_file=
+sm_start=yes
+sm_root=/opt/solidmailer
+sm_tmp=
+sm_stage=
+sm_locked=no
+
+fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+Usage: sh install.sh [--version 0.0.1] [--database-url-file /private/file]
+                     [--release-dir /path/to/signed/release] [--no-start]
+
+Installs a verified release, PostgreSQL 19, a private service account, and a
+systemd/OpenRC service. Complete identity, domains, administrator and TLS setup
+in the web panel using the one-time token printed after installation.
+
+--database-url-file  Use an existing PostgreSQL 19 database instead of creating one.
+--release-dir        Use locally supplied signed release assets (offline assets).
+--no-start           Install the service without starting it.
+HELP
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) [ "$#" -ge 2 ] || fail 'Missing version'; sm_version=$2; shift 2 ;;
+        --database-url-file) [ "$#" -ge 2 ] || fail 'Missing database URL file'; sm_database_file=$2; shift 2 ;;
+        --release-dir) [ "$#" -ge 2 ] || fail 'Missing signed release directory'; sm_bundle=$2; shift 2 ;;
+        --no-start) sm_start=no; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) fail "Unknown argument: $1" ;;
+    esac
+done
+[ "$(uname -s)" = Linux ] || fail 'Linux is required'
+[ "$(id -u)" = 0 ] || fail 'Run this installer as root'
+[ ! -e /etc/solidmailer/config.toml ] || fail 'solidMailer is already configured. Use solidmailer update.'
+for sm_existing in /etc/solidmailer /var/lib/solidmailer; do
+    [ ! -e "$sm_existing" ] && [ ! -L "$sm_existing" ] || fail "Existing state at $sm_existing must be reviewed before a fresh installation";
+done
+[ ! -e /usr/local/bin/solidmailer ] && [ ! -L /usr/local/bin/solidmailer ] || fail '/usr/local/bin/solidmailer already exists'
+[ -r /etc/os-release ] || fail 'Cannot identify this Linux distribution'
+# /etc/os-release is supplied by the operating system and controlled by root.
+# shellcheck disable=SC1091
+. /etc/os-release
+case "$(uname -m)" in
+    x86_64) sm_arch=x86_64; sm_target=x86_64-unknown-linux-musl ;;
+    aarch64|arm64) sm_arch=aarch64; sm_target=aarch64-unknown-linux-musl ;;
+    *) fail 'Supported CPU architectures: x86_64 and aarch64' ;;
+esac
+case "${ID:-}" in
+    ubuntu|debian) sm_family=apt ;;
+    rocky|almalinux|rhel|centos) sm_family=rpm ;;
+    fedora) sm_family=fedora ;;
+    alpine) sm_family=alpine ;;
+    arch) sm_family=arch ;;
+    opensuse-leap|opensuse-tumbleweed) sm_family=suse ;;
+    *) fail "Unsupported distribution: ${ID:-unknown}. See the installation support matrix." ;;
+esac
+if [ -d /run/systemd/system ]; then sm_manager=systemd
+elif [ -d /run/openrc ]; then sm_manager=openrc
+else fail 'A running systemd or OpenRC service manager is required'; fi
+
+mkdir /run/solidmailer-install.lock 2>/dev/null || fail 'Another installer is running (lock: /run/solidmailer-install.lock)'
+sm_locked=yes
+cleanup() {
+    case "$sm_tmp" in /tmp/solidmailer-install.*) rm -rf -- "$sm_tmp" ;; esac
+    case "$sm_stage" in /opt/solidmailer/releases/.install.*) rm -rf -- "$sm_stage" ;; esac
+    if [ "$sm_locked" = yes ]; then rmdir /run/solidmailer-install.lock 2>/dev/null || :; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+sm_tmp=$(mktemp -d /tmp/solidmailer-install.XXXXXXXX)
+printf 'Installing solidMailer on %s (%s), %s\n' "${PRETTY_NAME:-$ID}" "$sm_arch" "$sm_manager"
+
+case "$sm_family" in
+    apt) apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl openssl python3 gnupg util-linux ;;
+    rpm|fedora) dnf install -y ca-certificates curl openssl python3 gnupg2 util-linux shadow-utils ;;
+    alpine) apk add --no-cache ca-certificates curl openssl python3 su-exec libcap-utils ;;
+    arch) pacman -Sy --needed --noconfirm ca-certificates curl openssl python util-linux shadow ;;
+    suse) zypper --non-interactive install ca-certificates curl openssl python3 util-linux shadow ;;
+esac
+openssl version | python3 -I -c 'import sys; v=sys.stdin.read().split(); assert len(v)>1 and v[0]=="OpenSSL" and int(v[1].split(".")[0])>=3, "OpenSSL 3 or newer is required"'
+
+# Check conflicts before provisioning a database or installing any mail service.
+python3 -I - <<'PY'
+import socket
+import os
+for port in (25,80,110,143,443,465,587,993,995,8080):
+    families=[(socket.AF_INET,"127.0.0.1" if port==8080 else "0.0.0.0")]
+    if socket.has_ipv6 and port!=8080: families.append((socket.AF_INET6,"::"))
+    for family,host in families:
+        s=socket.socket(family,socket.SOCK_STREAM)
+        try:
+            if family==socket.AF_INET6: s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+            s.bind((host,port))
+        except OSError as e:
+            if e.errno not in (97,99): raise SystemExit(f"Port {port} is already in use; resolve the conflict before installing solidMailer")
+        finally: s.close()
+if os.statvfs("/var").f_bavail*os.statvfs("/var").f_frsize<2*1024**3:
+    raise SystemExit("At least 2 GiB of free space in /var is required")
+PY
+
+fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --max-filesize "$3" --output "$2" "$1"; }
+if [ -n "$sm_bundle" ]; then
+    [ -d "$sm_bundle" ] || fail 'Signed release directory not found'
+    cp -- "$sm_bundle/manifest.json" "$sm_tmp/manifest.json"
+    cp -- "$sm_bundle/manifest.json.sig" "$sm_tmp/manifest.json.sig"
+else
+    if [ "$sm_version" = latest ]; then
+        fetch https://api.github.com/repos/solidmailer/solidmailer/releases/latest "$sm_tmp/latest.json" 1048576
+        sm_version=$(python3 -I - "$sm_tmp/latest.json" <<'PY'
+import json,re,sys
+r=json.load(open(sys.argv[1])); v=r["tag_name"]
+assert not r["draft"] and not r["prerelease"] and re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",v),"A stable release is required"
+print(v[1:])
+PY
+)
+    fi
+    python3 -I -c 'import re,sys; assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",sys.argv[1]),"Invalid version"' "$sm_version"
+    sm_release="https://github.com/solidmailer/solidmailer/releases/download/v$sm_version"
+    fetch "$sm_release/manifest.json" "$sm_tmp/manifest.json" 65536
+    fetch "$sm_release/manifest.json.sig" "$sm_tmp/manifest.json.sig" 64
+fi
+cat > "$sm_tmp/release-public-key.pem" <<'KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAWhZ09YcNrGDClflGRAGBa5ax8WZjmOKxcw+iHpemrZM=
+-----END PUBLIC KEY-----
+KEY
+openssl pkeyutl -verify -pubin -inkey "$sm_tmp/release-public-key.pem" -rawin -in "$sm_tmp/manifest.json" -sigfile "$sm_tmp/manifest.json.sig" >/dev/null || fail 'Release signature verification failed'
+python3 -I - "$sm_tmp" "$sm_target" "$sm_version" <<'PY'
+import json,re,pathlib,sys
+root=pathlib.Path(sys.argv[1]); data=(root/"manifest.json").read_bytes(); assert len(data)<=65536
+m=json.loads(data); assert set(m)=={"format","repository","version","database_schema","assets"}
+assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"]==1
+v=m["version"]; assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",v)
+assert sys.argv[3] in ("latest",v),"Requested version and signed manifest disagree"
+assert 1<=len(m["assets"])<=4
+targets=set(); selected=None
+for a in m["assets"]:
+    assert set(a)=={"target","name","size","sha256","binary_sha256"}
+    assert a["target"] in ("x86_64-unknown-linux-musl","aarch64-unknown-linux-musl") and a["target"] not in targets
+    targets.add(a["target"])
+    assert a["name"]==f'solidmailer-v{v}-{a["target"]}.tar.gz'
+    assert type(a["size"]) is int and 0<a["size"]<=160*1024**2
+    assert all(re.fullmatch(r"[0-9a-f]{64}",a[k]) for k in ("sha256","binary_sha256"))
+    if a["target"]==sys.argv[2]: selected=a
+assert selected is not None,"Release has no asset for this CPU"
+for k in ("name","size","sha256","binary_sha256"): (root/k).write_text(str(selected[k]))
+(root/"version").write_text(v)
+PY
+sm_version=$(cat "$sm_tmp/version")
+sm_asset=$(cat "$sm_tmp/name")
+sm_size=$(cat "$sm_tmp/size")
+if [ -n "$sm_bundle" ]; then cp -- "$sm_bundle/$sm_asset" "$sm_tmp/release.tar.gz"
+else fetch "$sm_release/$sm_asset" "$sm_tmp/release.tar.gz" "$sm_size"; fi
+python3 -I - "$sm_tmp" <<'PY'
+import hashlib,pathlib,sys
+p=pathlib.Path(sys.argv[1]); f=p/"release.tar.gz"
+assert f.stat().st_size==int((p/"size").read_text()),"Release length mismatch"
+digest=hashlib.sha256()
+with f.open("rb") as stream:
+    for chunk in iter(lambda:stream.read(65536),b""): digest.update(chunk)
+digest=digest.hexdigest()
+assert digest==(p/"sha256").read_text(),"Release checksum mismatch"
+PY
+
+for sm_directory in /opt "$sm_root" "$sm_root/releases"; do
+    if [ ! -e "$sm_directory" ] && [ ! -L "$sm_directory" ]; then install -d -m 755 "$sm_directory"; fi
+    python3 -I - "$sm_directory" <<'PY'
+import os,stat,sys
+s=os.lstat(sys.argv[1]); assert stat.S_ISDIR(s.st_mode) and s.st_uid==0 and s.st_mode&0o022==0,"Installation paths must be root-owned directories without group/other write permission"
+PY
+done
+[ ! -e "$sm_root/releases/v$sm_version" ] || fail 'Release directory already exists; inspect the previous installation attempt'
+sm_stage=$(mktemp -d "$sm_root/releases/.install.XXXXXXXX")
+python3 -I - "$sm_tmp" "$sm_stage" <<'PY'
+import tarfile,pathlib,sys,hashlib,os
+source=pathlib.Path(sys.argv[1]); dest=pathlib.Path(sys.argv[2]); seen=set()
+with tarfile.open(source/"release.tar.gz",mode="r|gz") as archive:
+    for entry in archive:
+        assert entry.name in ("solidmailer","LICENSE","README.md","release-public-key.pem") and entry.name not in seen and entry.isfile(),"Unsafe archive member"
+        seen.add(entry.name); limit=256*1024**2 if entry.name=="solidmailer" else 1024**2
+        assert 0<=entry.size<=limit,"Oversized archive member"
+        stream=archive.extractfile(entry); assert stream is not None
+        with (dest/entry.name).open("xb") as output:
+            total=0
+            while chunk:=stream.read(65536):
+                total+=len(chunk); assert total<=limit; output.write(chunk)
+            assert total==entry.size; output.flush(); os.fsync(output.fileno())
+assert {"solidmailer","LICENSE"}<=seen,"Incomplete release archive"
+digest=hashlib.sha256()
+with (dest/"solidmailer").open("rb") as stream:
+    for chunk in iter(lambda:stream.read(65536),b""): digest.update(chunk)
+digest=digest.hexdigest()
+assert digest==(source/"binary_sha256").read_text(),"Binary checksum mismatch"
+PY
+install -m 644 "$sm_tmp/manifest.json" "$sm_stage/manifest.json"
+install -m 644 "$sm_tmp/manifest.json.sig" "$sm_stage/manifest.json.sig"
+chmod 755 "$sm_stage/solidmailer" "$sm_stage"
+[ "$("$sm_stage/solidmailer" --version)" = "solidmailer $sm_version" ] || fail 'Release binary version mismatch'
+
+# Install a PostgreSQL client on every host and a server only for a local database.
+case "$sm_family" in
+    apt)
+        case "${VERSION_CODENAME:-}" in jammy|noble|resolute|stonking|bookworm|trixie|forky|sid) : ;; *) fail 'This Debian/Ubuntu release is not supported by PGDG' ;; esac
+        fetch https://www.postgresql.org/media/keys/ACCC4CF8.asc "$sm_tmp/pgdg.asc" 32768
+        gpg --batch --show-keys --with-colons "$sm_tmp/pgdg.asc" | python3 -I -c 'import sys; assert any(l.startswith("fpr:") and l.split(":")[9]=="B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" for l in sys.stdin),"Unexpected PGDG signing key"'
+        install -m 644 "$sm_tmp/pgdg.asc" /usr/share/keyrings/solidmailer-pgdg.asc
+        sm_deb_arch=$(dpkg --print-architecture)
+        cat > /etc/apt/sources.list.d/solidmailer-pgdg.sources <<PGDG
+Types: deb
+URIs: https://apt.postgresql.org/pub/repos/apt
+Suites: ${VERSION_CODENAME}-pgdg
+Components: main
+Architectures: $sm_deb_arch
+Signed-By: /usr/share/keyrings/solidmailer-pgdg.asc
+PGDG
+        apt-get update
+        if [ -z "$sm_database_file" ]; then DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-19 postgresql-client-19
+        else DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client-19; fi
+        sm_pg_bin=/usr/lib/postgresql/19/bin
+        if [ -z "$sm_database_file" ]; then
+            sm_pg_port=$(pg_lsclusters --no-header | awk '$1=="19" && $2=="main" {print $3}')
+            [ -n "$sm_pg_port" ] || { pg_createcluster 19 main; sm_pg_port=$(pg_lsclusters --no-header | awk '$1=="19" && $2=="main" {print $3}'); }
+            systemctl enable --now postgresql.service
+            systemctl start postgresql@19-main.service
+        fi
+        ;;
+    rpm|fedora)
+        if [ "$sm_family" = rpm ]; then
+            sm_os_major=${VERSION_ID%%.*}; case "$sm_os_major" in 9|10) : ;; *) fail 'PGDG setup requires Enterprise Linux 9 or 10' ;; esac
+            sm_repo="https://download.postgresql.org/pub/repos/yum/reporpms/EL-$sm_os_major-$sm_arch/pgdg-redhat-repo-latest.noarch.rpm"
+        else sm_repo="https://download.postgresql.org/pub/repos/yum/reporpms/F-$VERSION_ID-$sm_arch/pgdg-fedora-repo-latest.noarch.rpm"; fi
+        fetch https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL "$sm_tmp/pgdg-rpm.asc" 32768
+        rpm --import "$sm_tmp/pgdg-rpm.asc"
+        fetch "$sm_repo" "$sm_tmp/pgdg-repo.rpm" 1048576
+        rpmkeys --checksig "$sm_tmp/pgdg-repo.rpm" >/dev/null || fail 'PGDG repository RPM signature check failed'
+        dnf install -y "$sm_tmp/pgdg-repo.rpm"
+        if [ "$sm_family" = rpm ]; then dnf -qy module disable postgresql 2>/dev/null || :; fi
+        if [ -z "$sm_database_file" ]; then dnf install -y postgresql19-server postgresql19
+        else dnf install -y postgresql19; fi
+        sm_pg_bin=/usr/pgsql-19/bin
+        if [ -z "$sm_database_file" ]; then
+            [ -e /var/lib/pgsql/19/data/PG_VERSION ] || /usr/pgsql-19/bin/postgresql-19-setup initdb
+            systemctl enable --now postgresql-19.service
+        fi
+        sm_pg_port=5432
+        ;;
+    alpine)
+        if [ -z "$sm_database_file" ]; then apk add --no-cache postgresql19 postgresql19-client postgresql19-openrc
+        else apk add --no-cache postgresql19-client; fi
+        sm_pg_bin=/usr/bin; sm_pg_port=5432
+        if [ -z "$sm_database_file" ]; then rc-update add postgresql default; rc-service postgresql start; fi
+        ;;
+    arch)
+        if [ -z "$sm_database_file" ]; then pacman -S --needed --noconfirm postgresql
+        else pacman -S --needed --noconfirm postgresql-libs postgresql; fi
+        sm_pg_bin=/usr/bin; sm_pg_port=5432
+        if [ -z "$sm_database_file" ]; then
+            if [ ! -e /var/lib/postgres/data/PG_VERSION ]; then runuser -u postgres -- initdb -D /var/lib/postgres/data --auth-local=peer --auth-host=scram-sha-256; fi
+            systemctl enable --now postgresql.service
+        fi
+        ;;
+    suse)
+        if [ -z "$sm_database_file" ]; then zypper --non-interactive install postgresql19-server postgresql19
+        else zypper --non-interactive install postgresql19; fi
+        sm_pg_bin=/usr/lib/postgresql19/bin; sm_pg_port=5432
+        if [ -z "$sm_database_file" ]; then systemctl enable --now postgresql.service; fi
+        ;;
+esac
+[ -x "$sm_pg_bin/psql" ] || fail 'PostgreSQL 19 client is unavailable in the configured repositories'
+"$sm_pg_bin/psql" --version | python3 -I -c 'import re,sys; assert re.search(r"\b19\.",sys.stdin.read()),"PostgreSQL 19 is required"'
+
+if [ -n "$sm_database_file" ]; then
+    sm_database_url=$(python3 -I - "$sm_database_file" <<'PY'
+import os,stat,sys,urllib.parse
+p=sys.argv[1]; s=os.lstat(p); assert stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_mode&0o077==0,"Database URL file must be a private regular file owned by root"
+v=open(p).read().strip(); u=urllib.parse.urlparse(v); assert u.scheme in ("postgres","postgresql") and "\n" not in v and "\r" not in v
+print(v)
+PY
+)
+else
+    sm_database_password=$(openssl rand -hex 32)
+    as_postgres() { if command -v runuser >/dev/null; then runuser -u postgres -- "$@"; else su-exec postgres "$@"; fi; }
+    # Password is freshly generated hexadecimal, passed on stdin and never in argv.
+    as_postgres "$sm_pg_bin/psql" -X -p "$sm_pg_port" -v ON_ERROR_STOP=1 > "$sm_tmp/database-provision.log" <<SQL
+SET password_encryption='scram-sha-256';
+CREATE ROLE solidmailer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '$sm_database_password';
+CREATE DATABASE solidmailer OWNER solidmailer;
+SQL
+    sm_database_url="postgresql://solidmailer:$sm_database_password@127.0.0.1:$sm_pg_port/solidmailer?sslmode=disable"
+fi
+sm_pg_version=$(SM_DATABASE_URL="$sm_database_url" python3 -I - "$sm_pg_bin/psql" <<'PY'
+import os,subprocess,sys,urllib.parse
+u=urllib.parse.urlparse(os.environ["SM_DATABASE_URL"])
+env={k:v for k,v in os.environ.items() if not k.startswith("PG") and k!="SM_DATABASE_URL"}
+env.update(PGHOST=u.hostname or "localhost",PGPORT=str(u.port or 5432),PGUSER=urllib.parse.unquote(u.username or ""),PGPASSWORD=urllib.parse.unquote(u.password or ""),PGDATABASE=urllib.parse.unquote(u.path.lstrip("/")),PGPASSFILE="/dev/null",PGCONNECT_TIMEOUT="15",PGSSLMODE="prefer")
+names={"host":"PGHOST","port":"PGPORT","sslmode":"PGSSLMODE","sslrootcert":"PGSSLROOTCERT","sslcert":"PGSSLCERT","sslkey":"PGSSLKEY","options":"PGOPTIONS"}
+for key,value in urllib.parse.parse_qsl(u.query):
+    if key in names: env[names[key]]=value
+r=subprocess.run([sys.argv[1],"-XAt","-v","ON_ERROR_STOP=1","-c","SHOW server_version_num"],env=env,capture_output=True,text=True)
+if r.returncode: raise SystemExit("Cannot connect to PostgreSQL using the configured database URL")
+print(r.stdout.strip())
+PY
+)
+case "$sm_pg_version" in 19[0-9][0-9][0-9][0-9]) : ;; *) fail 'The selected database must run PostgreSQL 19';; esac
+
+if ! id solidmailer >/dev/null 2>&1; then
+    if [ "$sm_family" = alpine ]; then addgroup -S solidmailer; adduser -S -D -H -h /var/lib/solidmailer -s /sbin/nologin -G solidmailer solidmailer
+    else useradd --system --user-group --home-dir /var/lib/solidmailer --no-create-home --shell /usr/sbin/nologin solidmailer; fi
+fi
+python3 -I - <<'PY'
+import pwd,grp
+user=pwd.getpwnam("solidmailer"); group=grp.getgrnam("solidmailer")
+assert 0<user.pw_uid<1000 and user.pw_dir=="/var/lib/solidmailer" and user.pw_shell in ("/sbin/nologin","/usr/sbin/nologin"),"Existing solidmailer user is not a suitable private service account"
+assert user.pw_gid==group.gr_gid and set(group.gr_mem)<={"solidmailer"},"The solidmailer group must be private"
+PY
+install -d -o root -g solidmailer -m 750 /etc/solidmailer
+install -d -o solidmailer -g solidmailer -m 700 /var/lib/solidmailer
+mv -- "$sm_stage" "$sm_root/releases/v$sm_version"
+sm_stage=
+SOLIDMAILER_DATABASE_URL="$sm_database_url" "$sm_root/releases/v$sm_version/solidmailer" init
+chown root:solidmailer /etc/solidmailer/config.toml
+chmod 640 /etc/solidmailer/config.toml
+unset sm_database_url sm_database_password
+python3 -I - "$sm_root" "$sm_version" <<'PY'
+import os,pathlib,sys
+p=pathlib.Path(sys.argv[1]); temporary=p/".current-install"
+os.symlink(f"releases/v{sys.argv[2]}",temporary); os.replace(temporary,p/"current")
+fd=os.open(p,os.O_RDONLY); os.fsync(fd); os.close(fd)
+PY
+install -d -m 755 /usr/local/bin
+ln -s /opt/solidmailer/current/solidmailer /usr/local/bin/solidmailer
+# pg_dump must be the same major version as the database for CLI backups/updates.
+if [ "$sm_pg_bin" != /usr/bin ]; then ln -s "$sm_pg_bin/pg_dump" "$sm_root/pg_dump"; fi
+if [ "$sm_manager" = systemd ]; then
+    cat > /etc/systemd/system/solidmailer.service <<'UNIT'
+[Unit]
+Description=solidMailer mail and collaboration server
+After=network-online.target postgresql.service postgresql-19.service
+Wants=network-online.target
+[Service]
+Type=simple
+User=solidmailer
+Group=solidmailer
+UMask=0077
+Environment=PATH=/opt/solidmailer:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/solidmailer/current/solidmailer --config /etc/solidmailer/config.toml serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+StateDirectory=solidmailer
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/solidmailer
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+[Install]
+WantedBy=multi-user.target
+UNIT
+    chmod 644 /etc/systemd/system/solidmailer.service
+    systemctl daemon-reload
+    systemctl enable solidmailer.service
+    if [ "$sm_start" = yes ]; then systemctl start solidmailer.service; fi
+else
+    cat > /etc/init.d/solidmailer <<'RC'
+#!/sbin/openrc-run
+name="solidMailer"
+description="solidMailer mail and collaboration server"
+command="/opt/solidmailer/current/solidmailer"
+command_args="--config /etc/solidmailer/config.toml serve"
+command_user="solidmailer:solidmailer"
+command_background=true
+pidfile="/run/solidmailer.pid"
+output_log="/var/log/solidmailer/server.log"
+error_log="/var/log/solidmailer/server.log"
+depend() { need net; after postgresql; }
+RC
+    chmod 755 /etc/init.d/solidmailer
+    install -d -o root -g root -m 750 /var/log/solidmailer
+    setcap cap_net_bind_service=ep "$sm_root/releases/v$sm_version/solidmailer"
+    rc-update add solidmailer default
+    if [ "$sm_start" = yes ]; then rc-service solidmailer start; fi
+fi
+
+printf '\nsolidMailer %s installed.\n' "$sm_version"
+if [ "$sm_start" = yes ]; then
+    sm_attempt=0
+    until curl --fail --silent --max-time 2 http://127.0.0.1:8080/healthz >/dev/null; do
+        sm_attempt=$((sm_attempt+1)); [ "$sm_attempt" -lt 30 ] || fail 'Service did not become healthy; inspect its service log'
+        sleep 1
+    done
+    printf 'Open https://SERVER-IP/ to complete setup. The initial certificate is self-signed.\n'
+    printf 'One-time setup token (also available with solidmailer setup-token):\n'
+    /usr/local/bin/solidmailer setup-token
+else printf 'Start the solidmailer service, then run: solidmailer setup-token\n'; fi
+printf 'Required TCP ports: 25, 80, 110, 143, 443, 465, 587, 993, 995.\n'
+printf 'After setup: solidmailer doctor\nFuture updates: solidmailer update\n'

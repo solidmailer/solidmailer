@@ -1,0 +1,311 @@
+use crate::{core::App, net::BoxConnection};
+use anyhow::{Context, Result, bail, ensure};
+use hickory_resolver::{TokioResolver, name_server::TokioConnectionProvider};
+use mail_send::{Credentials, SmtpClient, SmtpClientBuilder, smtp::message::Message};
+use sqlx::Row;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub async fn worker(app: Arc<App>) {
+    let resolver = match TokioResolver::builder(TokioConnectionProvider::default()) {
+        Ok(builder) => builder.build(),
+        Err(error) => {
+            tracing::error!(error=%error,"outbound DNS initialization failed");
+            return;
+        }
+    };
+    loop {
+        match attempt(&app, &resolver).await {
+            Ok(true) => {}
+            Ok(false) => tokio::time::sleep(Duration::from_secs(2)).await,
+            Err(error) => {
+                tracing::error!(error=%error,"outbound queue worker failed; stored messages remain queued");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
+    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='pending' AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_attempt,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '15 minutes',attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*")
+        .fetch_optional(&app.pool).await?;
+    let Some(row) = row else { return Ok(false) };
+    let id: Uuid = row.get("id");
+    let owner: Option<Uuid> = row.get("owner_id");
+    let blob: Uuid = row.get("blob_id");
+    let sender: String = row.get("envelope_from");
+    let recipient: String = row.get("recipient");
+    let attempts: i32 = row.get("attempts");
+    let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT raw FROM blobs WHERE id=$1")
+        .bind(blob)
+        .fetch_one(&app.pool)
+        .await?;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(180),
+        send(app, resolver, &sender, &recipient, &raw),
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(value) => value,
+        Err(_) => Err(anyhow::anyhow!("Delivery attempt timed out")),
+    };
+    match outcome {
+        Ok(()) => {
+            sqlx::query("UPDATE queue SET status='delivered',completed_at=now(),lease_until=NULL,last_error=NULL WHERE id=$1").bind(id).execute(&app.pool).await?;
+            tracing::info!(queue_id=%id,"outbound delivery completed");
+        }
+        Err(error) => {
+            let permanent =
+                error
+                    .downcast_ref::<mail_send::Error>()
+                    .is_some_and(|error| match error {
+                        mail_send::Error::UnexpectedReply(response) => response.code / 100 == 5,
+                        _ => false,
+                    });
+            let expired = chrono::Utc::now() - created > chrono::Duration::days(5);
+            let description = sanitize(&error.to_string());
+            if permanent || expired {
+                // Store the local delivery failure notification before retiring its queue item.
+                if let Some(owner) = owner {
+                    failure_notice(app, owner, id, &recipient, &description).await?;
+                }
+                sqlx::query("UPDATE queue SET status='failed',completed_at=now(),lease_until=NULL,last_error=$2 WHERE id=$1").bind(id).bind(description).execute(&app.pool).await?;
+                tracing::warn!(queue_id=%id,"outbound delivery permanently failed; sender notification stored");
+            } else {
+                let retry = (1800i64
+                    .saturating_mul(2i64.pow((attempts.saturating_sub(1) as u32).min(4))))
+                .min(6 * 3600);
+                sqlx::query("UPDATE queue SET lease_until=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1")
+                    .bind(id).bind(description).bind(retry as f64).execute(&app.pool).await?;
+                tracing::info!(queue_id=%id,"temporary delivery failure; retry scheduled");
+            }
+        }
+    }
+    Ok(true)
+}
+
+async fn send(
+    app: &App,
+    resolver: &TokioResolver,
+    sender: &str,
+    recipient: &str,
+    raw: &[u8],
+) -> Result<()> {
+    let settings = app.settings().await?;
+    if let Some(relay) = &app.config.outbound_relay {
+        let mut builder = SmtpClientBuilder::new(relay.host.clone(), relay.port)
+            .map_err(anyhow::Error::msg)?
+            .implicit_tls(relay.implicit_tls)
+            .helo_host(&settings.hostname)
+            .timeout(Duration::from_secs(60));
+        if let (Some(username), Some(password)) = (&relay.username, &relay.password) {
+            builder = builder.credentials(Credentials::Plain {
+                username: username.clone(),
+                secret: password.clone(),
+            });
+        }
+        let mut client = match builder.connect().await {
+            Ok(client) => boxed(client),
+            Err(mail_send::Error::MissingStartTls)
+                if app.config.allow_insecure_auth_on_loopback
+                    && relay
+                        .host
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()) =>
+            {
+                boxed(builder.connect_plain().await?)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        client.send(Message::new(sender, [recipient], raw)).await?;
+        let _ = client.quit().await;
+        return Ok(());
+    }
+    let domain = recipient
+        .rsplit_once('@')
+        .context("recipient domain is missing")?
+        .1;
+    let mut hosts = match resolver.mx_lookup(domain).await {
+        Ok(records) => {
+            let mut mx: Vec<_> = records
+                .iter()
+                .map(|record| (record.preference(), record.exchange().to_utf8()))
+                .collect();
+            // RFC 7505 null MX explicitly states that a domain accepts no mail.
+            ensure!(
+                !mx.iter().any(|(_, host)| host == "."),
+                "recipient domain publishes a null MX"
+            );
+            mx.sort_by_key(|entry| entry.0);
+            mx.into_iter()
+                .map(|(_, host)| host.trim_end_matches('.').to_string())
+                .collect::<Vec<_>>()
+        }
+        Err(_) => Vec::new(),
+    };
+    if hosts.is_empty() {
+        hosts.push(domain.to_string());
+    }
+    let mut last = None;
+    for host in hosts.into_iter().take(10) {
+        let addresses = match resolver.lookup_ip(&host).await {
+            Ok(values) => values,
+            Err(error) => {
+                last = Some(anyhow::anyhow!(error));
+                continue;
+            }
+        };
+        for address in addresses
+            .iter()
+            .filter(|ip| public_destination(*ip))
+            .take(8)
+        {
+            let mut builder = SmtpClientBuilder::new(host.clone(), 25)
+                .map_err(anyhow::Error::msg)?
+                .implicit_tls(false)
+                .helo_host(&settings.hostname)
+                .timeout(Duration::from_secs(30));
+            builder.addr = SocketAddr::new(address, 25).to_string();
+            let client = match builder.connect().await {
+                Ok(client) => Ok(boxed(client)),
+                Err(mail_send::Error::MissingStartTls) if !app.config.outbound_require_tls => {
+                    builder.connect_plain().await.map(boxed)
+                }
+                Err(mail_send::Error::Tls(_)) if !app.config.outbound_require_tls => builder
+                    .clone()
+                    .allow_invalid_certs()
+                    .connect()
+                    .await
+                    .map(boxed),
+                Err(error) => Err(error),
+            };
+            match client {
+                Ok(mut client) => match client.send(Message::new(sender, [recipient], raw)).await {
+                    Ok(_) => {
+                        let _ = client.quit().await;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        let permanent = matches!(&error,mail_send::Error::UnexpectedReply(reply) if reply.code/100==5);
+                        if permanent {
+                            return Err(error.into());
+                        }
+                        last = Some(error.into());
+                    }
+                },
+                Err(error) => last = Some(error.into()),
+            }
+        }
+    }
+    match last {
+        Some(error) => Err(error),
+        None => bail!("No permitted public SMTP destination is available for this domain"),
+    }
+}
+
+fn boxed<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    client: SmtpClient<T>,
+) -> SmtpClient<BoxConnection> {
+    SmtpClient {
+        stream: Box::new(client.stream),
+        timeout: client.timeout,
+    }
+}
+
+pub fn public_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && octets[0] != 0
+                && octets[0] < 224
+                && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                return public_destination(IpAddr::V4(ip));
+            }
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unique_local()
+                && !ip.is_unicast_link_local()
+        }
+    }
+}
+
+fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(1000)
+        .collect()
+}
+
+async fn failure_notice(
+    app: &App,
+    owner: Uuid,
+    id: Uuid,
+    recipient: &str,
+    reason: &str,
+) -> Result<()> {
+    let Some(user) = crate::db::user(&app.pool, owner).await? else {
+        return Ok(());
+    };
+    let settings = app.settings().await?;
+    let inbox = app.mailbox_named(owner, "INBOX").await?;
+    let body = format!(
+        "From: Mail Delivery System <postmaster@{}>\r\nTo: {}\r\nSubject: Delivery failed\r\nDate: {}\r\nMessage-ID: <failure-{id}@{}>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=sm-{id}\r\n\r\n--sm-{id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour message could not be delivered to {recipient}.\r\n{reason}\r\n\r\n--sm-{id}\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; {}\r\n\r\nFinal-Recipient: rfc822; {recipient}\r\nAction: failed\r\nStatus: 5.0.0\r\nDiagnostic-Code: smtp; {reason}\r\n\r\n--sm-{id}--\r\n",
+        settings.primary_domain,
+        user.email,
+        chrono::Utc::now().to_rfc2822(),
+        settings.hostname,
+        settings.hostname
+    );
+    // A deterministic Message-ID prevents duplicate local reports if a worker retries retirement.
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id=$1 AND message_id=$2)",
+    )
+    .bind(owner)
+    .bind(format!("failure-{id}@{}", settings.hostname))
+    .fetch_one(&app.pool)
+    .await?;
+    if !exists {
+        app.append(owner, inbox.id, body.into_bytes(), vec![], None)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recipient_mx_cannot_reach_local_services() {
+        for address in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.2",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+        ] {
+            assert!(!public_destination(address.parse().unwrap()), "{address}");
+        }
+        assert!(public_destination("8.8.8.8".parse().unwrap()));
+        assert!(public_destination("2606:4700:4700::1111".parse().unwrap()));
+    }
+}

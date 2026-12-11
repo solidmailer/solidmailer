@@ -1,0 +1,462 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use solidmailer::{config::Config, core::App, management::UserUpdate, model::User};
+use std::{
+    fs::OpenOptions,
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "solidmailer",
+    version,
+    about = "solidMailer server and management CLI"
+)]
+struct Cli {
+    /// Path to the private server configuration.
+    #[arg(long, global = true, default_value = "/etc/solidmailer/config.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print build and source information.
+    Version,
+    /// Run the server in the foreground (normally managed by systemd or OpenRC).
+    Serve,
+    /// Create a server configuration. Read the database URL from SOLIDMAILER_DATABASE_URL.
+    Init {
+        #[arg(long, default_value = "/var/lib/solidmailer")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        http_bind: std::net::SocketAddr,
+    },
+    /// Validate configuration and database connectivity.
+    Check,
+    /// Print the one-time setup token while the server is unconfigured.
+    SetupToken,
+    /// Print server, storage and queue status as JSON.
+    Status,
+    /// Inspect DNS records, TLS and database status.
+    Doctor,
+    #[command(subcommand)]
+    User(UserCommand),
+    #[command(subcommand)]
+    Domain(DomainCommand),
+    #[command(subcommand)]
+    Alias(AliasCommand),
+    #[command(subcommand)]
+    Queue(QueueCommand),
+    #[command(subcommand)]
+    Tls(TlsCommand),
+    /// Create a private PostgreSQL and server-configuration backup.
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Fetch and verify a GitHub release; apply an atomic update with a backup.
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        version: Option<String>,
+        /// Apply a locally supplied release bundle verified with the pinned public key.
+        #[arg(long)]
+        release_dir: Option<PathBuf>,
+    },
+    /// Restore the previous binary within the same database compatibility generation.
+    Rollback,
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    List,
+    Add {
+        email: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "user")]
+        role: String,
+        #[arg(long, default_value_t = 1073741824i64)]
+        quota: i64,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Password {
+        email: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Disable {
+        email: String,
+    },
+    Enable {
+        email: String,
+    },
+}
+#[derive(Subcommand)]
+enum DomainCommand {
+    List,
+    Add { name: String },
+}
+#[derive(Subcommand)]
+enum AliasCommand {
+    List,
+    Add { address: String, email: String },
+    Remove { address: String },
+}
+#[derive(Subcommand)]
+enum QueueCommand {
+    List,
+    Retry { id: uuid::Uuid },
+}
+#[derive(Subcommand)]
+enum TlsCommand {
+    Status,
+    Import {
+        certificate: PathBuf,
+        private_key: PathBuf,
+    },
+    Renew,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "solidmailer=info".into()),
+        )
+        .with_writer(io::stderr)
+        .init();
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Version => println!(
+            "solidMailer {}\n{}\nAGPL-3.0-or-later",
+            solidmailer::VERSION,
+            solidmailer::SOURCE_URL
+        ),
+        Command::Init {
+            data_dir,
+            http_bind,
+        } => {
+            let database_url = std::env::var("SOLIDMAILER_DATABASE_URL")
+                .context("Set SOLIDMAILER_DATABASE_URL before creating the configuration")?;
+            let config = Config {
+                database_url,
+                data_dir,
+                http_bind,
+                ..Config::default()
+            };
+            config.validate()?;
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o640)
+                .open(&cli.config)
+                .with_context(|| {
+                    format!(
+                        "Cannot create {}; an existing configuration is preserved",
+                        cli.config.display()
+                    )
+                })?;
+            file.write_all(toml::to_string_pretty(&config)?.as_bytes())?;
+            file.sync_all()?;
+            println!("Configuration created: {}", cli.config.display());
+        }
+        Command::SetupToken => {
+            let config = Config::load(&cli.config)?;
+            let token=std::fs::read_to_string(config.data_dir.join("bootstrap-token")).context("No setup token is present; start the service or check whether setup is already complete")?;
+            print!("{token}");
+        }
+        Command::Check => {
+            let config = Config::load(&cli.config)?;
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+                .connect(&config.database_url)
+                .await?;
+            let version: String = sqlx::query_scalar("SHOW server_version")
+                .fetch_one(&pool)
+                .await?;
+            pool.close().await;
+            println!("Configuration and PostgreSQL {version} are available");
+        }
+        Command::Update {
+            check,
+            version,
+            release_dir,
+        } => {
+            let config = Config::load(&cli.config)?;
+            solidmailer::update::update(
+                &config,
+                &cli.config,
+                version.as_deref(),
+                check,
+                release_dir.as_deref(),
+            )
+            .await?;
+        }
+        Command::Rollback => {
+            let config = Config::load(&cli.config)?;
+            solidmailer::update::rollback(&config).await?;
+        }
+        command => {
+            let config = Config::load(&cli.config)?;
+            if let Command::Backup { output } = command {
+                solidmailer::backup::create(&config, &cli.config, &output).await?;
+                println!("Backup created: {}", output.display());
+                return Ok(());
+            }
+            let app = App::open(config).await?;
+            if let Command::Serve = command {
+                return solidmailer::server::run(app).await;
+            }
+            execute(app.clone(), command).await?;
+            app.pool.close().await;
+        }
+    }
+    Ok(())
+}
+
+async fn administrator(app: &App) -> Result<User> {
+    sqlx::query_as("SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE active AND role='admin' ORDER BY created_at,id LIMIT 1").fetch_optional(&app.pool).await?.context("Complete first-run setup before managing accounts")
+}
+
+async fn account(app: &App, email: &str) -> Result<User> {
+    let email = solidmailer::config::email(email)?;
+    sqlx::query_as(
+        "SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE email=$1",
+    )
+    .bind(email)
+    .fetch_optional(&app.pool)
+    .await?
+    .context("Account not found")
+}
+
+fn new_password(stdin: bool) -> Result<String> {
+    let password = if stdin {
+        let mut password = String::new();
+        io::stdin().take(1026).read_to_string(&mut password)?;
+        password.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        let password = rpassword::prompt_password("New password: ")?;
+        ensure!(
+            password == rpassword::prompt_password("Confirm password: ")?,
+            "Passwords do not match"
+        );
+        password
+    };
+    ensure!(
+        (12..=1024).contains(&password.len()),
+        "Password must contain 12 to 1024 bytes"
+    );
+    Ok(password)
+}
+
+async fn execute(app: Arc<App>, command: Command) -> Result<()> {
+    match command {
+        Command::Check => {
+            let version: String = sqlx::query_scalar("SHOW server_version")
+                .fetch_one(&app.pool)
+                .await?;
+            println!("Configuration and PostgreSQL {version} are available");
+        }
+        Command::Status | Command::Doctor => {
+            let settings = app.settings().await?;
+            let pending: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
+                    .fetch_one(&app.pool)
+                    .await?;
+            let failed: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='failed'")
+                    .fetch_one(&app.pool)
+                    .await?;
+            let version: String = sqlx::query_scalar("SHOW server_version")
+                .fetch_one(&app.pool)
+                .await?;
+            let mut output = json!({"version":solidmailer::VERSION,"settings":settings,"database_version":version,"pending_deliveries":pending,"failed_deliveries":failed});
+            if matches!(command, Command::Doctor) && settings.configured {
+                let resolver = hickory_resolver::TokioResolver::builder(
+                    hickory_resolver::name_server::TokioConnectionProvider::default(),
+                )?
+                .build();
+                let mx = resolver
+                    .mx_lookup(&settings.primary_domain)
+                    .await
+                    .map(|records| {
+                        records
+                            .iter()
+                            .map(|record| format!("{} {}", record.preference(), record.exchange()))
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|error| error.to_string());
+                let ips = resolver
+                    .lookup_ip(&settings.hostname)
+                    .await
+                    .map(|records| records.iter().map(|ip| ip.to_string()).collect::<Vec<_>>())
+                    .map_err(|error| error.to_string());
+                let spf = resolver
+                    .txt_lookup(&settings.primary_domain)
+                    .await
+                    .map(|records| records.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .map_err(|error| error.to_string());
+                let dmarc = resolver
+                    .txt_lookup(format!("_dmarc.{}", settings.primary_domain))
+                    .await
+                    .map(|records| records.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .map_err(|error| error.to_string());
+                output["dns"] = json!({"mx":mx,"addresses":ips,"txt":spf,"dmarc":dmarc});
+            }
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        Command::User(command) => {
+            let admin = administrator(&app).await?;
+            match command {
+                UserCommand::List => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.users(&admin).await?)?
+                ),
+                UserCommand::Add {
+                    email,
+                    name,
+                    role,
+                    quota,
+                    password_stdin,
+                } => {
+                    let user = app
+                        .create_user(
+                            &admin,
+                            &email,
+                            &name,
+                            new_password(password_stdin)?,
+                            &role,
+                            quota,
+                        )
+                        .await?;
+                    println!("Created {} ({})", user.email, user.id);
+                }
+                UserCommand::Password {
+                    email,
+                    password_stdin,
+                } => {
+                    let user = account(&app, &email).await?;
+                    app.set_password(&admin, user.id, new_password(password_stdin)?)
+                        .await?;
+                    println!(
+                        "Password changed and existing credentials revoked for {}",
+                        user.email
+                    );
+                }
+                UserCommand::Enable { email } => set_active(&app, &admin, &email, true).await?,
+                UserCommand::Disable { email } => set_active(&app, &admin, &email, false).await?,
+            }
+        }
+        Command::Domain(command) => {
+            let admin = administrator(&app).await?;
+            match command {
+                DomainCommand::List => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.domains(&admin).await?)?
+                ),
+                DomainCommand::Add { name } => {
+                    app.add_domain(&admin, &name).await?;
+                    println!("Domain added; use domain list to obtain its DKIM DNS key");
+                }
+            }
+        }
+        Command::Alias(command) => {
+            let admin = administrator(&app).await?;
+            match command {
+                AliasCommand::List => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.aliases(&admin).await?)?
+                ),
+                AliasCommand::Add { address, email } => {
+                    app.add_alias(&admin, &address, account(&app, &email).await?.id)
+                        .await?;
+                    println!("Alias created");
+                }
+                AliasCommand::Remove { address } => {
+                    app.remove_alias(&admin, &address).await?;
+                    println!("Alias removed");
+                }
+            }
+        }
+        Command::Queue(command) => {
+            let admin = administrator(&app).await?;
+            match command {
+                QueueCommand::List => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.queue(&admin).await?)?
+                ),
+                QueueCommand::Retry { id } => {
+                    app.retry_queue(&admin, id).await?;
+                    println!("Delivery scheduled for retry");
+                }
+            }
+        }
+        Command::Tls(command) => {
+            let manager = solidmailer::tls::TlsManager::open(&app.config).await?;
+            match command {
+                TlsCommand::Status => {
+                    println!("{}", serde_json::to_string_pretty(&manager.info()?)?)
+                }
+                TlsCommand::Import {
+                    certificate,
+                    private_key,
+                } => {
+                    manager
+                        .install(
+                            &std::fs::read_to_string(certificate)?,
+                            &std::fs::read_to_string(private_key)?,
+                            &app.settings().await?.hostname,
+                        )
+                        .await?;
+                    println!("Certificate imported");
+                }
+                TlsCommand::Renew => {
+                    ensure!(
+                        app.settings().await?.tls_mode == "automatic",
+                        "Automatic TLS is not enabled"
+                    );
+                    sqlx::query(
+                        "UPDATE settings SET tls_status='pending',tls_error=NULL WHERE singleton",
+                    )
+                    .execute(&app.pool)
+                    .await?;
+                    println!("Certificate renewal requested");
+                }
+            }
+        }
+        _ => anyhow::bail!("Unsupported command"),
+    }
+    Ok(())
+}
+
+async fn set_active(app: &App, admin: &User, email: &str, active: bool) -> Result<()> {
+    let user = account(app, email).await?;
+    app.update_user(
+        admin,
+        user.id,
+        UserUpdate {
+            display_name: user.display_name,
+            role: user.role,
+            active,
+            quota_bytes: user.quota_bytes,
+        },
+    )
+    .await?;
+    println!(
+        "{} {}",
+        user.email,
+        if active { "enabled" } else { "disabled" }
+    );
+    Ok(())
+}

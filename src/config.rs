@@ -1,0 +1,375 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub database_url: String,
+    pub data_dir: PathBuf,
+    pub http_bind: SocketAddr,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub https_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub acme_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub smtp_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub submission_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub smtps_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub imap_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub imaps_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub pop3_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
+    pub pop3s_bind: Option<SocketAddr>,
+    pub max_message_bytes: usize,
+    pub max_connections: usize,
+    pub database_connections: u32,
+    pub allow_insecure_auth_on_loopback: bool,
+    pub outbound_require_tls: bool,
+    pub outbound_relay: Option<Relay>,
+}
+
+fn optional_address<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<SocketAddr>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Address(SocketAddr),
+        Disabled(bool),
+    }
+    match Value::deserialize(deserializer)? {
+        Value::Address(address) => Ok(Some(address)),
+        Value::Disabled(false) => Ok(None),
+        Value::Disabled(true) => Err(serde::de::Error::custom(
+            "a listener requires a socket address or false",
+        )),
+    }
+}
+fn serialize_address<S: serde::Serializer>(
+    address: &Option<SocketAddr>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match address {
+        Some(address) => address.serialize(serializer),
+        None => serializer.serialize_bool(false),
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub implicit_tls: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            database_url: String::new(),
+            data_dir: "/var/lib/solidmailer".into(),
+            http_bind: "127.0.0.1:8080".parse().expect("constant address"),
+            https_bind: Some("0.0.0.0:443".parse().expect("constant address")),
+            acme_bind: Some("0.0.0.0:80".parse().expect("constant address")),
+            smtp_bind: Some("0.0.0.0:25".parse().expect("constant address")),
+            submission_bind: Some("0.0.0.0:587".parse().expect("constant address")),
+            smtps_bind: Some("0.0.0.0:465".parse().expect("constant address")),
+            imap_bind: Some("0.0.0.0:143".parse().expect("constant address")),
+            imaps_bind: Some("0.0.0.0:993".parse().expect("constant address")),
+            pop3_bind: Some("0.0.0.0:110".parse().expect("constant address")),
+            pop3s_bind: Some("0.0.0.0:995".parse().expect("constant address")),
+            max_message_bytes: 25 * 1024 * 1024,
+            max_connections: 256,
+            database_connections: 16,
+            allow_insecure_auth_on_loopback: false,
+            outbound_require_tls: false,
+            outbound_relay: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read configuration {}", path.display()))?;
+        let mut config: Self = toml::from_str(&text).context("Invalid configuration")?;
+        if let Ok(value) = std::env::var("SOLIDMAILER_DATABASE_URL") {
+            config.database_url = value;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.database_url.starts_with("postgres://")
+                || self.database_url.starts_with("postgresql://"),
+            "database_url must be a PostgreSQL connection URL"
+        );
+        let database =
+            url::Url::parse(&self.database_url).context("Invalid PostgreSQL connection URL")?;
+        ensure!(
+            database.fragment().is_none()
+                && !database.username().is_empty()
+                && !database.path().trim_matches('/').is_empty()
+                && !self.database_url.chars().any(char::is_control),
+            "PostgreSQL URL requires an explicit user and database without fragments or control characters"
+        );
+        let parameters: std::collections::HashMap<_, _> = database.query_pairs().collect();
+        let parsed_host = database.host().map(|host| match host {
+            url::Host::Ipv6(address) => address.to_string(),
+            other => other.to_string(),
+        });
+        let host = parameters
+            .get("host")
+            .map(|value| value.as_ref())
+            .or(parsed_host.as_deref())
+            .unwrap_or("localhost");
+        let local = host == "localhost"
+            || host.starts_with('/')
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if !local {
+            ensure!(
+                parameters
+                    .get("sslmode")
+                    .is_some_and(|mode| mode == "verify-full"),
+                "Remote PostgreSQL connections require sslmode=verify-full"
+            );
+        }
+        for name in ["sslrootcert", "sslcert", "sslkey"] {
+            if let Some(value) = parameters.get(name) {
+                ensure!(
+                    std::path::Path::new(value.as_ref()).is_absolute(),
+                    "PostgreSQL TLS file paths must be absolute"
+                );
+            }
+        }
+        ensure!(
+            self.data_dir.is_absolute(),
+            "data_dir must be an absolute path"
+        );
+        ensure!(
+            (1024..=100 * 1024 * 1024).contains(&self.max_message_bytes),
+            "max_message_bytes must be between 1 KiB and 100 MiB"
+        );
+        ensure!(
+            (1..=4096).contains(&self.max_connections),
+            "max_connections must be between 1 and 4096"
+        );
+        ensure!(
+            (1..=128).contains(&self.database_connections),
+            "database_connections must be between 1 and 128"
+        );
+        if self.allow_insecure_auth_on_loopback {
+            ensure!(
+                self.http_bind.ip().is_loopback(),
+                "insecure development authentication requires a loopback HTTP listener"
+            );
+        }
+        let mut addresses = vec![self.http_bind];
+        for address in [
+            self.https_bind,
+            self.acme_bind,
+            self.smtp_bind,
+            self.submission_bind,
+            self.smtps_bind,
+            self.imap_bind,
+            self.imaps_bind,
+            self.pop3_bind,
+            self.pop3s_bind,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(
+                !addresses.contains(&address),
+                "duplicate listener address: {address}"
+            );
+            addresses.push(address);
+        }
+        if let Some(relay) = &self.outbound_relay {
+            ensure!(
+                !relay.host.is_empty() && relay.port != 0,
+                "relay host and port are required"
+            );
+            ensure!(
+                relay.username.is_some() == relay.password.is_some(),
+                "relay username and password must be configured together"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn tls_certificate(&self) -> PathBuf {
+        self.data_dir.join("tls/current/certificate.pem")
+    }
+    pub fn tls_private_key(&self) -> PathBuf {
+        self.data_dir.join("tls/current/private-key.pem")
+    }
+}
+
+pub fn domain(input: &str) -> Result<String> {
+    let input = input.trim().trim_end_matches('.');
+    ensure!(
+        !input.is_empty() && input.len() <= 253 && !input.contains(['/', '\\', ':', '@']),
+        "invalid domain"
+    );
+    let value = idna::domain_to_ascii_strict(input)
+        .map_err(|_| anyhow::anyhow!("invalid internationalized domain"))?
+        .to_ascii_lowercase();
+    ensure!(value.contains('.'), "use a fully qualified domain name");
+    for label in value.split('.') {
+        ensure!(
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            "invalid domain label"
+        );
+    }
+    ensure!(
+        value.parse::<std::net::IpAddr>().is_err(),
+        "a domain name is required, not an IP address"
+    );
+    Ok(value)
+}
+
+pub fn email(input: &str) -> Result<String> {
+    ensure!(
+        input.len() <= 254 && !input.contains(['\r', '\n', '\0']),
+        "invalid email address"
+    );
+    let (local, host) = input
+        .trim()
+        .rsplit_once('@')
+        .context("email address must contain @")?;
+    ensure!(
+        !local.is_empty()
+            && local.len() <= 64
+            && !local.starts_with('.')
+            && !local.ends_with('.')
+            && !local.contains(".."),
+        "invalid email local part"
+    );
+    ensure!(
+        local
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&c)),
+        "invalid email local part"
+    );
+    Ok(format!("{}@{}", local.to_ascii_lowercase(), domain(host)?))
+}
+
+pub fn mailbox_path(input: &str) -> Result<String> {
+    ensure!(
+        !input.is_empty() && input.len() <= 512 && !input.contains(['\r', '\n', '\0']),
+        "invalid mailbox name"
+    );
+    let value = if input.eq_ignore_ascii_case("inbox") {
+        "INBOX"
+    } else {
+        input
+    };
+    ensure!(
+        !value.starts_with('/')
+            && !value.ends_with('/')
+            && value
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != ".."),
+        "invalid mailbox hierarchy"
+    );
+    Ok(value.to_string())
+}
+
+pub fn dav_path(input: &str) -> Result<String> {
+    ensure!(
+        input.len() <= 2048 && !input.contains(['\\', '\0', '\r', '\n']),
+        "invalid resource path"
+    );
+    if input.split('/').any(|p| p == "." || p == "..") {
+        bail!("resource traversal is forbidden");
+    }
+    Ok(input.trim_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn addresses_and_paths_reject_injection() {
+        for address in [
+            "a@example.com\r\nRCPT TO:<b@example.com>",
+            "a@@example.com",
+            "a@127.0.0.1",
+            ".a@example.com",
+            "a..b@example.com",
+        ] {
+            assert!(email(address).is_err(), "{address:?}");
+        }
+        assert_eq!(email("Alice@EXAMPLE.COM").unwrap(), "alice@example.com");
+        assert_eq!(domain("münchen.example").unwrap(), "xn--mnchen-3ya.example");
+        assert!(mailbox_path("../Inbox").is_err());
+        assert!(dav_path("files/../../secret").is_err());
+        assert!(dav_path("files\\secret").is_err());
+    }
+
+    #[test]
+    fn disabled_listeners_remain_disabled_after_configuration_round_trip() {
+        let config = Config {
+            database_url: "postgresql://test:example@127.0.0.1/test".into(),
+            smtp_bind: None,
+            https_bind: None,
+            ..Config::default()
+        };
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("smtp_bind = false"));
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert!(decoded.smtp_bind.is_none() && decoded.https_bind.is_none());
+        assert_eq!(decoded.imaps_bind, config.imaps_bind);
+        decoded.validate().unwrap();
+    }
+}

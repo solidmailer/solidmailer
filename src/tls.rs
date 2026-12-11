@@ -1,0 +1,376 @@
+use crate::{config::Config, core::App};
+use anyhow::{Context, Result, bail, ensure};
+use instant_acme::{
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
+    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::{BufReader, Cursor, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Mutex, RwLock};
+use uuid::Uuid;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+pub struct TlsManager {
+    config: Config,
+    server: RwLock<Arc<rustls::ServerConfig>>,
+    loaded_path: RwLock<PathBuf>,
+    writing: Mutex<()>,
+    pub challenges: RwLock<HashMap<String, String>>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct CertificateInfo {
+    pub names: Vec<String>,
+    pub not_after: i64,
+    pub not_before: i64,
+    pub issuer: String,
+}
+
+impl TlsManager {
+    pub async fn open(config: &Config) -> Result<Arc<Self>> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let directory = config.data_dir.join("tls");
+        fs::create_dir_all(directory.join("versions"))?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        if !directory.join("current").exists() {
+            let rcgen::CertifiedKey { cert, signing_key } =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+            install_pair(&directory, &cert.pem(), &signing_key.serialize_pem())?;
+        }
+        let actual = fs::canonicalize(directory.join("current"))?;
+        let certificate = fs::read(actual.join("certificate.pem"))?;
+        let key = fs::read(actual.join("private-key.pem"))?;
+        let server = make_config(&certificate, &key)?;
+        Ok(Arc::new(Self {
+            config: config.clone(),
+            server: RwLock::new(Arc::new(server)),
+            loaded_path: RwLock::new(actual),
+            writing: Mutex::new(()),
+            challenges: RwLock::new(HashMap::new()),
+        }))
+    }
+
+    pub async fn server_config(&self, http: bool) -> Arc<rustls::ServerConfig> {
+        if let Err(error) = self.refresh().await {
+            tracing::error!(error=%error,"Cannot load replacement certificate");
+        }
+        let mut config = (**self.server.read().await).clone();
+        if http {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+        Arc::new(config)
+    }
+
+    async fn refresh(&self) -> Result<()> {
+        let actual = fs::canonicalize(self.config.data_dir.join("tls/current"))?;
+        if *self.loaded_path.read().await == actual {
+            return Ok(());
+        }
+        let _lock = self.writing.lock().await;
+        let actual = fs::canonicalize(self.config.data_dir.join("tls/current"))?;
+        if *self.loaded_path.read().await != actual {
+            let server = make_config(
+                &fs::read(actual.join("certificate.pem"))?,
+                &fs::read(actual.join("private-key.pem"))?,
+            )?;
+            *self.server.write().await = Arc::new(server);
+            *self.loaded_path.write().await = actual;
+        }
+        Ok(())
+    }
+
+    pub fn info(&self) -> Result<CertificateInfo> {
+        let actual = fs::canonicalize(self.config.data_dir.join("tls/current"))?;
+        certificate_info(&fs::read(actual.join("certificate.pem"))?)
+    }
+
+    pub async fn install(&self, certificate: &str, key: &str, hostname: &str) -> Result<()> {
+        let _lock = self.writing.lock().await;
+        let server = make_config(certificate.as_bytes(), key.as_bytes())?;
+        let information = certificate_info(certificate.as_bytes())?;
+        let now = chrono::Utc::now().timestamp();
+        ensure!(
+            information.not_before <= now + 300 && information.not_after > now + 86400,
+            "certificate is not currently valid for at least one day"
+        );
+        ensure!(
+            information
+                .names
+                .iter()
+                .any(|name| name_matches(name, hostname)),
+            "certificate does not cover the configured server hostname"
+        );
+        install_pair(&self.config.data_dir.join("tls"), certificate, key)?;
+        *self.server.write().await = Arc::new(server);
+        *self.loaded_path.write().await =
+            fs::canonicalize(self.config.data_dir.join("tls/current"))?;
+        Ok(())
+    }
+
+    pub async fn obtain(&self, hostname: &str, email: &str) -> Result<()> {
+        ensure!(
+            self.config.acme_bind.is_some(),
+            "automatic TLS requires an HTTP-01 listener"
+        );
+        let path = self.config.data_dir.join("tls/acme-account.json");
+        let account = if path.exists() {
+            let credentials: AccountCredentials = serde_json::from_slice(&fs::read(&path)?)?;
+            Account::builder()?.from_credentials(credentials).await?
+        } else {
+            let contact = format!("mailto:{email}");
+            let (account, credentials) = Account::builder()?
+                .create(
+                    &NewAccount {
+                        contact: &[contact.as_str()],
+                        terms_of_service_agreed: true,
+                        only_return_existing: false,
+                    },
+                    LetsEncrypt::Production.url().to_owned(),
+                    None,
+                )
+                .await?;
+            write_private(&path, &serde_json::to_vec(&credentials)?)?;
+            account
+        };
+        let names = [Identifier::Dns(hostname.to_string())];
+        let mut order = account.new_order(&NewOrder::new(&names)).await?;
+        let mut tokens = Vec::new();
+        let result = async {
+            let mut authorizations = order.authorizations();
+            while let Some(authorization) = authorizations.next().await {
+                let mut authorization = authorization?;
+                match authorization.status {
+                    AuthorizationStatus::Valid => continue,
+                    AuthorizationStatus::Pending => {}
+                    _ => bail!("certificate authorization is not pending or valid"),
+                }
+                let mut challenge = authorization
+                    .challenge(ChallengeType::Http01)
+                    .context("certificate authority did not offer HTTP-01")?;
+                let token = challenge.token.clone();
+                let value = challenge.key_authorization().as_str().to_string();
+                self.challenges.write().await.insert(token.clone(), value);
+                tokens.push(token);
+                challenge.set_ready().await?;
+            }
+            drop(authorizations);
+            let state = order.poll_ready(&RetryPolicy::default()).await?;
+            ensure!(
+                state == OrderStatus::Ready,
+                "certificate validation did not complete successfully"
+            );
+            let private = order.finalize().await?;
+            let certificate = order.poll_certificate(&RetryPolicy::default()).await?;
+            self.install(&certificate, &private, hostname).await
+        }
+        .await;
+        let mut challenges = self.challenges.write().await;
+        for token in tokens {
+            challenges.remove(&token);
+        }
+        result
+    }
+}
+
+pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
+    let mut failures = 0u32;
+    let mut retry_at = tokio::time::Instant::now();
+    loop {
+        let work = async {
+            let settings = app.settings().await?;
+            if !settings.configured || settings.tls_mode != "automatic" {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            let due = settings.tls_status == "pending"
+                || tls
+                    .info()
+                    .map(|info| {
+                        info.not_after < chrono::Utc::now().timestamp() + 30 * 86400
+                            || !info
+                                .names
+                                .iter()
+                                .any(|name| name_matches(name, &settings.hostname))
+                    })
+                    .unwrap_or(true);
+            if !due {
+                return Ok(false);
+            }
+            if settings.tls_status != "pending" && tokio::time::Instant::now() < retry_at {
+                return Ok(false);
+            }
+            // Hold a PostgreSQL advisory lock so only one running process orders a certificate.
+            let mut transaction = app.pool.begin().await?;
+            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(833742913)")
+                .fetch_one(&mut *transaction)
+                .await?;
+            if !locked {
+                return Ok(false);
+            }
+            let issued = tokio::time::timeout(
+                Duration::from_secs(300),
+                tls.obtain(&settings.hostname, &settings.acme_email),
+            )
+            .await;
+            transaction.commit().await?;
+            issued.context("certificate order timed out")??;
+            sqlx::query("UPDATE settings SET tls_status='ready',tls_error=NULL WHERE singleton")
+                .execute(&app.pool)
+                .await?;
+            Ok(true)
+        }
+        .await;
+        match work {
+            Ok(true) => {
+                failures = 0;
+                retry_at = tokio::time::Instant::now();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                let description = error.to_string().chars().take(1000).collect::<String>();
+                tracing::warn!(error=%description,"automatic TLS is pending; check hostname DNS and public port 80");
+                let _ = sqlx::query(
+                    "UPDATE settings SET tls_status='error',tls_error=$1 WHERE singleton",
+                )
+                .bind(description)
+                .execute(&app.pool)
+                .await;
+                retry_at = tokio::time::Instant::now()
+                    + Duration::from_secs(
+                        (60u64.saturating_mul(2u64.pow(failures.min(6)))).min(3600),
+                    );
+            }
+        }
+        tokio::select! { _=tokio::time::sleep(Duration::from_secs(60))=>{}, _=app.configured.notified()=>{} }
+    }
+}
+
+fn name_matches(pattern: &str, hostname: &str) -> bool {
+    if pattern.eq_ignore_ascii_case(hostname) {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return hostname
+            .split_once('.')
+            .is_some_and(|(first, rest)| !first.is_empty() && rest.eq_ignore_ascii_case(suffix));
+    }
+    false
+}
+
+fn make_config(certificate: &[u8], key: &[u8]) -> Result<rustls::ServerConfig> {
+    let certs = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(certificate)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(!certs.is_empty(), "certificate chain is empty");
+    let key = rustls_pemfile::private_key(&mut BufReader::new(Cursor::new(key)))?
+        .context("private key is missing")?;
+    Ok(rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?)
+}
+
+fn certificate_info(pem: &[u8]) -> Result<CertificateInfo> {
+    let der = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(pem)))
+        .next()
+        .context("certificate is empty")??;
+    let (_, cert) =
+        X509Certificate::from_der(&der).map_err(|_| anyhow::anyhow!("invalid certificate"))?;
+    let names = cert
+        .subject_alternative_name()?
+        .map(|extension| {
+            extension
+                .value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    x509_parser::extensions::GeneralName::DNSName(value) => {
+                        Some((*value).to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(CertificateInfo {
+        names,
+        not_after: cert.validity().not_after.timestamp(),
+        not_before: cert.validity().not_before.timestamp(),
+        issuer: cert.issuer().to_string(),
+    })
+}
+
+fn install_pair(directory: &Path, certificate: &str, key: &str) -> Result<()> {
+    make_config(certificate.as_bytes(), key.as_bytes())?;
+    let name = Uuid::new_v4().to_string();
+    let version = directory.join("versions").join(&name);
+    fs::create_dir_all(&version)?;
+    fs::set_permissions(&version, fs::Permissions::from_mode(0o700))?;
+    write_private(&version.join("certificate.pem"), certificate.as_bytes())?;
+    write_private(&version.join("private-key.pem"), key.as_bytes())?;
+    let pointer = directory.join(format!(".current-{name}"));
+    symlink(PathBuf::from("versions").join(&name), &pointer)?;
+    fs::rename(pointer, directory.join("current"))?;
+    OpenOptions::new().read(true).open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn write_private(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().context("invalid private file path")?;
+    let temporary = parent.join(format!(".private-{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wildcard_covers_exactly_one_label() {
+        assert!(name_matches("*.example.com", "mail.example.com"));
+        assert!(!name_matches("*.example.com", "a.mail.example.com"));
+        assert!(!name_matches("*.example.com", "example.com"));
+        assert!(!name_matches("*.example.com", "mailexample.com"));
+    }
+    #[tokio::test]
+    async fn private_certificate_installation_checks_the_hostname() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: directory.path().to_path_buf(),
+            ..Config::default()
+        };
+        let tls = TlsManager::open(&config).await.unwrap();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["mail.example.com".into()]).unwrap();
+        assert!(
+            tls.install(
+                &cert.pem(),
+                &signing_key.serialize_pem(),
+                "wrong.example.com"
+            )
+            .await
+            .is_err()
+        );
+        tls.install(
+            &cert.pem(),
+            &signing_key.serialize_pem(),
+            "mail.example.com",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tls.info().unwrap().names, vec!["mail.example.com"]);
+    }
+}

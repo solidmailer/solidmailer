@@ -1,0 +1,81 @@
+[package]
+name = "solidmailer"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-or-later"
+description = "A Rust mail and collaboration server with an integrated administration CLI"
+repository = "https://github.com/solidmailer/solidmailer"
+homepage = "https://solidmailer.dev"
+
+[dependencies]
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+axum = { version = "0.8", features = ["macros", "multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "2"
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+hickory-resolver = "0.25"
+hmac = "0.12"
+http = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "http1", "tokio", "service"] }
+idna = "1"
+instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
+mail-auth = { version = "0.17.1", default-features = false, features = ["rust-crypto", "dns-hickory", "webpki-roots", "generate"] }
+mail-builder = "0.4"
+mail-parser = { version = "1.0.4", features = ["serde", "full_encoding"] }
+mail-send = { version = "0.7.0", default-features = false, features = ["aws_lc_rs", "tls12"] }
+md4 = "0.10"
+md-5 = "0.10"
+percent-encoding = "2"
+quick-xml = "0.42"
+rand = "0.8"
+rcgen = { version = "0.14", features = ["pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rpassword = "7"
+rrule = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+rustix = { version = "1", features = ["process"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+subtle = "2"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.9"
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+tower-http = { version = "0.6", features = ["trace", "request-id", "limit", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "1"
+x509-parser = "0.18"
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = 1
+
+[profile.test]
+debug = 1

@@ -1,0 +1,15 @@
+/target/
+/dist/
+/web/node_modules/
+/web/dist/
+/.env
+/.env.*
+*.pem
+*.key
+!assets/release-public-key.pem
+/test-results/
+/playwright-report/
+*.log
+*.dump
+*.db
+*.pid

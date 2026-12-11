@@ -1,0 +1,222 @@
+use crate::{
+    core::App,
+    http::{self, HttpState, Transport},
+    net::{BoxConnection, Wire},
+    protocols,
+    tls::{self, TlsManager},
+};
+use anyhow::{Context, Result};
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, State},
+    http::{Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::{sync::Arc, time::Duration};
+use tokio::{net::TcpListener, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+#[derive(Clone, Copy, Debug)]
+enum Protocol {
+    Http,
+    Https,
+    Acme,
+    Smtp,
+    Submission,
+    Smtps,
+    Imap,
+    Imaps,
+    Pop3,
+    Pop3s,
+}
+
+pub async fn run(app: Arc<App>) -> Result<()> {
+    let manager = TlsManager::open(&app.config).await?;
+    let state = HttpState {
+        app: app.clone(),
+        tls: manager.clone(),
+    };
+    let http = http::router(state.clone());
+    let acme = acme_router(state);
+    let config = &app.config;
+    let mut listeners = Vec::new();
+    for (protocol, address) in [
+        (Protocol::Http, Some(config.http_bind)),
+        (Protocol::Https, config.https_bind),
+        (Protocol::Acme, config.acme_bind),
+        (Protocol::Smtp, config.smtp_bind),
+        (Protocol::Submission, config.submission_bind),
+        (Protocol::Smtps, config.smtps_bind),
+        (Protocol::Imap, config.imap_bind),
+        (Protocol::Imaps, config.imaps_bind),
+        (Protocol::Pop3, config.pop3_bind),
+        (Protocol::Pop3s, config.pop3s_bind),
+    ] {
+        if let Some(address) = address {
+            let listener = TcpListener::bind(address).await.with_context(|| {
+                format!(
+                    "Cannot bind {protocol:?} listener {address}; another service may be using it"
+                )
+            })?;
+            listeners.push((protocol, listener));
+        }
+    }
+    let cancel = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+    for (protocol, listener) in listeners {
+        tracing::info!(?protocol,address=%listener.local_addr()?,"listener ready");
+        tasks.spawn(listen(
+            app.clone(),
+            manager.clone(),
+            if matches!(protocol, Protocol::Acme) {
+                acme.clone()
+            } else {
+                http.clone()
+            },
+            protocol,
+            listener,
+            cancel.clone(),
+        ));
+    }
+    let renewal = tokio::spawn(tls::maintain(app.clone(), manager));
+    let delivery = tokio::spawn(crate::delivery::worker(app.clone()));
+    let cleanup = tokio::spawn(housekeeping(app.clone()));
+    let outcome = tokio::select! {
+        signal=shutdown_signal()=>signal,
+        ended=tasks.join_next()=>match ended {Some(Ok(Err(error)))=>Err(error),Some(Err(error))=>Err(error.into()),_=>Err(anyhow::anyhow!("A listener stopped unexpectedly"))},
+    };
+    tracing::info!("stopping listeners and waiting for active connections");
+    cancel.cancel();
+    if tokio::time::timeout(Duration::from_secs(30), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    renewal.abort();
+    delivery.abort();
+    cleanup.abort();
+    let _ = tokio::join!(renewal, delivery, cleanup);
+    app.pool.close().await;
+    outcome
+}
+
+async fn shutdown_signal() -> Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {result=tokio::signal::ctrl_c()=>result?,_=terminate.recv()=>{}}
+    Ok(())
+}
+
+async fn listen(
+    app: Arc<App>,
+    tls: Arc<TlsManager>,
+    router: Router,
+    protocol: Protocol,
+    listener: TcpListener,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _=cancel.cancelled()=>break,
+            accepted=listener.accept()=>{
+                let (stream,peer)=accepted?;
+                let Ok(permit)=app.connections.clone().try_acquire_owned() else{drop(stream);continue};
+                stream.set_nodelay(true)?;
+                let app=app.clone();let tls=tls.clone();let router=router.clone();
+                connections.spawn(async move {
+                    let _permit=permit;
+                    let outcome=async {
+                        let mut wire=Wire::plain(stream,peer);
+                        if matches!(protocol,Protocol::Https|Protocol::Smtps|Protocol::Imaps|Protocol::Pop3s){wire=wire.upgrade(tls.server_config(matches!(protocol,Protocol::Https)).await).await?;}
+                        match protocol {
+                            Protocol::Http|Protocol::Https|Protocol::Acme=>serve_http(wire.reader.into_inner(),router,Transport{peer,secure:matches!(protocol,Protocol::Https)}).await,
+                            Protocol::Smtp|Protocol::Submission|Protocol::Smtps=>protocols::smtp::connection(app,tls,wire,!matches!(protocol,Protocol::Smtp)).await,
+                            Protocol::Imap|Protocol::Imaps=>protocols::imap::connection(app,tls,wire).await,
+                            Protocol::Pop3|Protocol::Pop3s=>protocols::pop3::connection(app,tls,wire).await,
+                        }
+                    }.await;
+                    if let Err(error)=outcome{tracing::debug!(?protocol,%peer,error=%error,"connection ended");}
+                });
+            }
+            result=connections.join_next(),if !connections.is_empty()=>{if let Some(Err(error))=result{tracing::error!(error=%error,"connection task failed");}}
+        }
+    }
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+pub async fn serve_http(stream: BoxConnection, router: Router, transport: Transport) -> Result<()> {
+    let service = service_fn(move |mut request: Request<Incoming>| {
+        request.extensions_mut().insert(transport);
+        let router = router.clone();
+        async move { router.oneshot(request.map(Body::new)).await }
+    });
+    http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(15))
+        .max_buf_size(64 * 1024)
+        .serve_connection(TokioIo::new(stream), service)
+        .await?;
+    Ok(())
+}
+
+pub fn acme_router(state: HttpState) -> Router {
+    Router::new()
+        .route("/.well-known/acme-challenge/{token}", get(challenge))
+        .fallback(get(redirect))
+        .with_state(state)
+}
+
+async fn challenge(State(state): State<HttpState>, Path(token): Path<String>) -> Response {
+    if token.len() > 256
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.tls.challenges.read().await.get(&token) {
+        Some(value) => ([(header::CONTENT_TYPE, "text/plain")], value.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn redirect(State(state): State<HttpState>) -> Response {
+    match state.app.settings().await {
+        Ok(settings) if settings.configured => (
+            StatusCode::PERMANENT_REDIRECT,
+            [(header::LOCATION, format!("https://{}/", settings.hostname))],
+        )
+            .into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Complete solidMailer setup using HTTPS and the server's setup token.",
+        )
+            .into_response(),
+    }
+}
+
+async fn housekeeping(app: Arc<App>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        interval.tick().await;
+        let result=async {
+            sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
+            Ok::<_,sqlx::Error>(())
+        }.await;
+        if let Err(error) = result {
+            tracing::warn!(error=%error,"scheduled cleanup failed");
+        }
+    }
+}
