@@ -15,9 +15,15 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) struct Key(Aes256Gcm);
+pub(crate) struct Key(Aes256Gcm, zeroize::Zeroizing<[u8; 32]>);
 impl Key {
     pub fn open(data: &Path) -> Result<Self> {
+        Self::load(data, true)
+    }
+    pub fn existing(data: &Path) -> Result<Self> {
+        Self::load(data, false)
+    }
+    fn load(data: &Path, allow_create: bool) -> Result<Self> {
         let directory = data.join("keys");
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
@@ -43,6 +49,10 @@ impl Key {
         let file = match open() {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    allow_create,
+                    "Application credential key is missing; restore keys/app-credentials-v1.key from the database backup"
+                );
                 let temporary = directory.join(format!(".credential-key-{}", Uuid::new_v4()));
                 let mut key = [0u8; 32];
                 rand::rngs::OsRng.fill_bytes(&mut key);
@@ -91,14 +101,32 @@ impl Key {
         );
         let cipher = Aes256Gcm::new_from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("Application credential key is invalid"))?;
+        use hmac::{Hmac, Mac};
+        let mut derivation = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&bytes)
+            .expect("HMAC accepts every key length");
+        derivation.update(b"solidmailer.activesync.cursor.key.v1");
+        let mac_key = zeroize::Zeroizing::new(derivation.finalize().into_bytes().into());
         bytes.fill(0);
-        Ok(Self(cipher))
+        Ok(Self(cipher, mac_key))
     }
     fn associated(owner: Uuid, credential: Uuid) -> Vec<u8> {
         let mut bytes = b"solidmailer.app-credential.ntlm.v1:".to_vec();
         bytes.extend_from_slice(owner.as_bytes());
         bytes.extend_from_slice(credential.as_bytes());
         bytes
+    }
+    pub fn sync_tag(&self, parts: &[&[u8]]) -> [u8; 12] {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(self.1.as_ref())
+            .expect("HMAC accepts every key length");
+        mac.update(b"solidmailer.activesync.cursor.v1");
+        for part in parts {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        mac.finalize().into_bytes()[..12]
+            .try_into()
+            .expect("truncated HMAC has twelve bytes")
     }
     pub fn seal(&self, owner: Uuid, credential: Uuid, secret: &[u8; 16]) -> Result<Vec<u8>> {
         let mut nonce = [0u8; 12];

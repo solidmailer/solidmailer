@@ -301,6 +301,9 @@ pub(super) async fn render(
                 "NotFlagged"
             },
         )?;
+        if value["keywords"]["$flagged"] == true || value["keywords"]["$completed"] == true {
+            super::flags::ews(tx, owner, source, out).await?;
+        }
         out.raw("</t:Flag>")?;
     }
     if requested(shape, "item:Attachments", false) {

@@ -4,3 +4,9 @@ pyspnego==0.13.0
 cryptography==51.0.1
 cffi==2.1.1
 pycparser==3.12
+pyactivesync==0.14.0
+requests==2.34.2
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.0
+certifi==2026.11.20

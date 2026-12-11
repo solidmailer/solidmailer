@@ -29,9 +29,10 @@ thread reads, state changes, event streams and account isolation. JMAP submissio
 also passes local/queued delivery, independent SMTP outcome, source-deletion,
 sender/recipient authorization and Sent-folder follow-up checks. The embedded web
 panel and webmail pass real Chromium desktop/mobile workflows and message-rendering
-security checks. Exchange NTLMv2, Autodiscover and initial EWS mailbox/synchronization
-operations pass independent HTTPS checks; see [Exchange status](EXCHANGE.md).
-ActiveSync, MAPI/HTTP, the classic Outlook check and the complete prepublication
-review remain pending.
+security checks. Exchange NTLMv2, Autodiscover, initial EWS mailbox/synchronization
+operations and ActiveSync mail/folder/attachment/push operations pass independent
+HTTPS checks; see [Exchange status](EXCHANGE.md). Exchange calendar/contact paths,
+additional ActiveSync semantics, MAPI/HTTP, the classic Outlook check and the
+complete prepublication review remain pending.
 A support matrix with exact tested clients and known limits will accompany the
 reviewed release.

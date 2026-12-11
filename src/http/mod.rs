@@ -208,7 +208,7 @@ pub fn router(state: HttpState) -> Router {
     let limit = state.app.config.max_message_bytes.div_ceil(3) * 4 + 1024 * 1024;
     Router::new()
         .merge(crate::web::routes())
-        .merge(crate::exchange::routes())
+        .merge(crate::exchange::routes(state.clone()))
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))
@@ -314,7 +314,12 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
 }
 
 async fn request_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
-    let maximum = if request.uri().path() == "/EWS/Exchange.asmx" {
+    let path = request.uri().path();
+    let maximum = if matches!(path, "/api/login" | "/api/setup") {
+        16 * 1024
+    } else if path.eq_ignore_ascii_case("/autodiscover/autodiscover.xml") {
+        64 * 1024
+    } else if path == "/EWS/Exchange.asmx" {
         state.app.config.max_message_bytes.div_ceil(3) * 4 + 1024 * 1024
     } else if request.uri().path().starts_with("/jmap/upload/") {
         state
@@ -344,7 +349,32 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
         )
             .into_response();
     };
-    next.run(request).await
+    // Collect with a bounded lifetime before acquiring the handler concurrency
+    // slot. A peer withholding body bytes must not occupy every handler and
+    // prevent unrelated health, management and authenticated requests.
+    let (parts, body) = request.into_parts();
+    let seconds = (30 + size.div_ceil(1024 * 1024) * 3).min(180);
+    let body = match tokio::time::timeout(
+        std::time::Duration::from_secs(seconds),
+        axum::body::to_bytes(body, maximum),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        result => {
+            let mut response = if result.is_err() {
+                StatusCode::REQUEST_TIMEOUT
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return response;
+        }
+    };
+    next.run(Request::from_parts(parts, Body::from(body))).await
 }
 
 async fn security(request: Request, next: Next) -> Response {

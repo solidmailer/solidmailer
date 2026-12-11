@@ -7,6 +7,7 @@ import re
 import ssl
 import struct
 import sys
+import time
 import xml.etree.ElementTree as ET
 import spnego
 from spnego.channel_bindings import GssChannelBindings
@@ -24,16 +25,26 @@ def document(email=None):
             f'<AcceptableResponseSchema>{RESULT}</AcceptableResponseSchema></Request></Autodiscover>').encode()
 
 
-def send(connection, token=None, body=None):
+def send(connection, token=None, body=None, delay=0):
     headers = {"Content-Type": "text/xml", "X-MapiHttpCapability": "1"}
     if token is not None:
         headers["Authorization"] = "NTLM " + base64.b64encode(token).decode()
-    connection.request("POST", "/autodiscover/autodiscover.xml", body or document(), headers)
+    payload = body or document()
+    if delay:
+        connection.putrequest("POST", "/autodiscover/autodiscover.xml")
+        for name, value in headers.items():
+            connection.putheader(name, value)
+        connection.putheader("Content-Length", str(len(payload)))
+        connection.endheaders()
+        time.sleep(delay)
+        connection.send(payload)
+    else:
+        connection.request("POST", "/autodiscover/autodiscover.xml", payload, headers)
     response = connection.getresponse()
     return response.status, dict((name.lower(), value) for name, value in response.getheaders()), response.read()
 
 
-def negotiate(password=None, bindings=True, hostname="mail.example.test", alter=None):
+def negotiate(password=None, bindings=True, hostname="mail.example.test", alter=None, delay=0):
     connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=30, context=tls)
     connection.connect()
     certificate = connection.sock.getpeercert(binary_form=True)
@@ -44,7 +55,7 @@ def negotiate(password=None, bindings=True, hostname="mail.example.test", alter=
                                 (endpoint if bindings is True else b"0" * 32)) if bindings is not None else None
     client = spnego.client(fixture["email"], password or fixture["password"], protocol="ntlm",
                            hostname=hostname, service="HTTP", channel_bindings=binding)
-    status, headers, _ = send(connection, client.step())
+    status, headers, _ = send(connection, client.step(), delay=delay)
     assert status == 401, status
     encoded = re.search(r"(?:^|,\s*)NTLM\s+([A-Za-z0-9+/=]+)", headers["www-authenticate"])
     assert encoded, "NTLM challenge missing"
@@ -58,7 +69,7 @@ def negotiate(password=None, bindings=True, hostname="mail.example.test", alter=
     return connection, authenticate, status, headers, body
 
 
-connection, token, status, headers, body = negotiate()
+connection, token, status, headers, body = negotiate(delay=0.1)
 assert status == 200, (status, body[:200])
 root = ET.fromstring(body)
 assert root.find(f".//{{{RESULT}}}AutoDiscoverSMTPAddress").text == fixture["email"]
@@ -67,8 +78,14 @@ assert send(connection)[0] == 200
 assert send(connection, body=document("alice@example.test"))[0] == 403
 connection.close()
 
+import http_slow_clients
+http_slow_clients.run(port, tls)
+
 import ews_clients
 ews_clients.run(port, fixture, tls)
+
+import eas_clients
+eas_clients.run(port, fixture, tls)
 
 for options in [{"bindings": False}, {"bindings": None}, {"hostname": "wrong.example.test"},
                 {"alter": "mic"}, {"password": fixture["primary_password"]}]:

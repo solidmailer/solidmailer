@@ -221,6 +221,18 @@ async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM exchange_devices WHERE owner_id=$1 AND credential_id=$2",
+    )
+    .bind(admin.id)
+    .bind(credential)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "revoking the application credential must remove its device state"
+    );
     fixture.close().await;
 }
 
@@ -1257,6 +1269,30 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         "the encrypted credential and its exact encryption key must survive together"
     );
     pool.close().await;
+    let restored_data = fixture._directory.path().join("restored-data");
+    let mut restored_config = fixture.app.config.clone();
+    restored_config.database_url = url.to_string();
+    restored_config.data_dir = restored_data.clone();
+    let failure = App::open(restored_config.clone()).await.err().unwrap();
+    assert!(failure.to_string().contains("credential key is missing"));
+    let key_path = restored_data.join("keys/app-credentials-v1.key");
+    assert!(
+        !key_path.exists(),
+        "never replace a lost encryption key with an unrelated new key"
+    );
+    let mut key_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_path)
+        .unwrap();
+    key_file.write_all(&[0x5a; 32]).unwrap();
+    drop(key_file);
+    let failure = App::open(restored_config.clone()).await.err().unwrap();
+    assert!(failure.to_string().contains("does not match the database"));
+    std::fs::write(&key_path, &credential_key).unwrap();
+    let restored_app = App::open(restored_config).await.unwrap();
+    restored_app.pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE {restored} WITH (FORCE)"
     )))

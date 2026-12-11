@@ -69,6 +69,53 @@ pub(super) async fn list(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Res
     }
     Ok(result)
 }
+
+/// Delete this mail folder subtree while retaining memberships in other labels.
+/// Callers hold the account fence, and default folders are always protected.
+pub(super) async fn remove_mail(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    selected: &Folder,
+) -> Result<()> {
+    ensure!(
+        selected.id.kind == Kind::Folder && selected.role.is_none(),
+        fail("ErrorDeleteDistinguishedFolder")
+    );
+    let prefix = format!("{}/", selected.path);
+    let mut selected = list(tx, owner)
+        .await?
+        .into_iter()
+        .filter(|folder| {
+            folder.id.kind == Kind::Folder
+                && (folder.source == selected.source || folder.path.starts_with(&prefix))
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        selected.iter().all(|folder| folder.role.is_none()),
+        fail("ErrorDeleteDistinguishedFolder")
+    );
+    selected.sort_by_key(|folder| std::cmp::Reverse(folder.path.len()));
+    for folder in selected {
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT message_id FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 LIMIT 100001")
+            .bind(owner).bind(folder.source).fetch_all(&mut **tx).await?;
+        ensure!(ids.len() <= 100000, fail("ErrorExceededFindCountLimit"));
+        core::unlink_tx(tx, owner, folder.source, &ids).await?;
+        sqlx::query("DELETE FROM mailboxes WHERE id=$1 AND owner_id=$2")
+            .bind(folder.source)
+            .bind(owner)
+            .execute(&mut **tx)
+            .await?;
+        core::change(
+            tx,
+            owner,
+            "Mailbox",
+            &folder.source.to_string(),
+            "destroyed",
+        )
+        .await?;
+    }
+    Ok(())
+}
 pub(super) async fn resolve(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,

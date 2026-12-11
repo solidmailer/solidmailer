@@ -293,6 +293,21 @@ pub fn sender_addresses(raw: &[u8]) -> Result<Vec<String>> {
 /// Remove envelope-only Bcc headers before signing and sending a message.
 /// Preserve every other header and all message body bytes.
 pub fn without_bcc(raw: &[u8]) -> Vec<u8> {
+    without_headers(raw, &[b"bcc"])
+}
+
+/// ActiveSync submits on behalf of the authenticated user's primary address.
+/// Replace all sender headers, including folded duplicates, without rebuilding
+/// or re-encoding MIME bodies and attachments.
+pub fn with_primary_sender(raw: &[u8], address: &str) -> Result<Vec<u8>> {
+    let address = crate::config::email(address)?;
+    let stripped = without_headers(raw, &[b"from", b"sender", b"return-path"]);
+    let mut output = format!("From: {address}\r\n").into_bytes();
+    output.extend_from_slice(&stripped);
+    Ok(output)
+}
+
+fn without_headers(raw: &[u8], fields: &[&[u8]]) -> Vec<u8> {
     let mut output = Vec::with_capacity(raw.len());
     let mut position = 0;
     let mut skip = false;
@@ -309,8 +324,12 @@ pub fn without_bcc(raw: &[u8]) -> Vec<u8> {
         }
         if !matches!(line.first(), Some(b' ' | b'\t')) {
             skip = line
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bcc:"));
+                .iter()
+                .position(|byte| *byte == b':')
+                .is_some_and(|colon| {
+                    let name = line[..colon].trim_ascii_end();
+                    fields.iter().any(|field| name.eq_ignore_ascii_case(field))
+                });
         }
         if !skip {
             output.extend_from_slice(line);

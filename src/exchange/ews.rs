@@ -408,14 +408,6 @@ async fn folder_write(
                 folder.role.is_none(),
                 fail("ErrorDeleteDistinguishedFolder")
             );
-            let all = folders::list(tx, owner).await?;
-            let mut selected = all
-                .into_iter()
-                .filter(|item| {
-                    item.source == source || item.path.starts_with(&format!("{}/", folder.path))
-                })
-                .collect::<Vec<_>>();
-            selected.sort_by_key(|folder| std::cmp::Reverse(folder.path.len()));
             let trash = if op.attr("DeleteType") == Some("MoveToDeletedItems") {
                 Some(
                     folders::list(tx, owner)
@@ -441,28 +433,7 @@ async fn folder_write(
                 .await?;
                 return Ok(());
             }
-            for folder in selected {
-                let ids: Vec<Uuid> = sqlx::query_scalar(
-                    "SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1 LIMIT 100001",
-                )
-                .bind(folder.source)
-                .fetch_all(&mut **tx)
-                .await?;
-                core::unlink_tx(tx, owner, folder.source, &ids).await?;
-                sqlx::query("DELETE FROM mailboxes WHERE id=$1 AND owner_id=$2")
-                    .bind(folder.source)
-                    .bind(owner)
-                    .execute(&mut **tx)
-                    .await?;
-                core::change(
-                    tx,
-                    owner,
-                    "Mailbox",
-                    &folder.source.to_string(),
-                    "destroyed",
-                )
-                .await?;
-            }
+            folders::remove_mail(tx, owner, &folder).await?;
             return Ok(());
         }
         let path = if name == "MoveFolder" {
@@ -606,6 +577,13 @@ async fn item_write(
                     }
                 }
                 "item:Flag" => {
+                    super::flags::from_ews(
+                        tx,
+                        owner,
+                        source,
+                        message.and_then(|message| message.child(T, "Flag")),
+                    )
+                    .await?;
                     let flagged = if let Some(message) = message {
                         let flag =
                             soap::required(soap::required(message, T, "Flag")?, T, "FlagStatus")?

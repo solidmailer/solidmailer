@@ -19,6 +19,9 @@ body search index retains the first 8 MiB of normalized text.
 | Exchange objects and properties | 250,000 mapped objects and 64 MiB of properties per account; 64 KiB per object |
 | Change histories | Compact at 110,000 events to retain 100,000 per JMAP/DAV entity and per-account Exchange journal |
 | EWS | 64 objects per batch, 100 search results per page, 512 synchronization events per page; bounded XML and response allocation |
+| ActiveSync | 32 devices per account, 16 collections per Sync, 512 mutations or changes per collection, 64 folders per Ping |
+| ActiveSync retry cache | 7 days, 10,000 records and 16 MiB per account; conflicting payloads for one request ID are refused |
+| ActiveSync wire data | 32 levels and 20,000 WBXML nodes; 32 MiB Sync response, device-bound 30-day synchronization keys |
 | Submission | 100 recipients per message |
 | Temporary uploads | 256 grants per account and four configured message sizes; grants expire after 24 hours |
 | Queue | 10,000 pending and 100,000 retained items per sender; 100,000 pending globally |
@@ -28,7 +31,10 @@ Transfer and CPU admission use the smaller of physical RAM and the cgroup memory
 ceiling. Expensive workers retain their permits until they finish even when the
 requesting client disconnects. Health and small metadata responses do not consume
 bulk download reservations. HTTP writes time out after 60 seconds without write
-progress; SMTP DATA has a five-minute total deadline.
+progress; SMTP DATA has a five-minute total deadline. HTTP request bodies are
+collected before handler admission with a 30–180 second deadline, under a shared
+byte budget; stalled bodies cannot occupy all handler slots. Login/setup bodies
+are limited to 16 KiB, and Autodiscover to 64 KiB, including chunked requests.
 
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or

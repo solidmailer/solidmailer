@@ -13,6 +13,10 @@ NTLM is connection-bound, uses single-use challenges, and requires a MIC, the
 expected HTTP service principal and TLS certificate channel binding. Legacy
 NTLMv1 is refused. Credential revocation is checked on subsequent requests.
 Basic credentials are accepted only over TLS at these endpoints.
+Delayed request bodies are covered by a real TLS handshake regression: an early
+NTLM challenge must retain its HTTP connection through the next handshake step.
+Startup refuses an encrypted credential database without its matching private
+key. Restore both the database and `keys/app-credentials-v1.key` from one backup.
 
 The EWS development adapter exercises folders, MIME reads, drafts, attachments,
 read flags, move/copy/delete, DKIM-signed delivery, hierarchy synchronization and
@@ -33,8 +37,22 @@ cargo test --locked --test core exchange_discovery_and_ntlm_work_with_an_indepen
 `SoftDelete` is refused until a recoverable-items store is implemented. Ordinary
 deletion can move an item to Trash; explicit `HardDelete` removes it permanently.
 
-EWS calendar/contact operations, ActiveSync and MAPI/HTTP mailbox/address-book
-operations are unfinished. The original v0.0.1 scope still includes these paths.
+The ActiveSync development adapter uses native, bounded WBXML and advertises
+version 14.1. Independent pyactivesync checks cover provisioning, folder discovery
+and mail-folder creation/rename/deletion, mail synchronization and device-bound
+keys, item estimates, MIME/attachment fetches, read/flag state, message moves,
+signed sending and durable retry detection. Sending replaces the From address
+with the authenticated user's primary address. Moves and folder deletion retain
+other native JMAP labels. Push waits release handler slots, have per-device and
+global limits, and check credentials while waiting. This is still an incomplete
+adapter: calendar/contact synchronization, rolling filters and additional command
+semantics remain release work. Unsupported commands and properties return errors.
+Follow-up types, dates and reminders are retained in shared Exchange metadata;
+date-only updates receive a new change key and synchronization event even when
+the native flagged/completed keyword stays unchanged.
+
+EWS calendar/contact operations and MAPI/HTTP mailbox/address-book operations
+are unfinished. The original v0.0.1 scope still includes these paths.
 Classic Outlook for Microsoft 365 on Windows must complete the real-client test
 before publication. The development test domain is isolated from the eventual
 fresh-VPS production installation; development does not require changing the

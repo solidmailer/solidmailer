@@ -53,7 +53,7 @@ pub(super) struct Cursor {
     last: Uuid,
 }
 impl Cursor {
-    fn new(owner: Uuid, collection: Uuid, scope: Scope, since: i64) -> Self {
+    pub fn new(owner: Uuid, collection: Uuid, scope: Scope, since: i64) -> Self {
         Self {
             owner,
             collection,
@@ -63,6 +63,44 @@ impl Cursor {
             last_kind: 0,
             last: Uuid::nil(),
         }
+    }
+    pub fn compact(&self) -> [u8; 27] {
+        let mut bytes = [0u8; 27];
+        bytes[0] = self.scope as u8;
+        bytes[1] = u8::from(self.initial);
+        bytes[2] = self.last_kind;
+        bytes[3..11].copy_from_slice(&self.since.to_be_bytes());
+        bytes[11..].copy_from_slice(self.last.as_bytes());
+        bytes
+    }
+    pub fn from_compact(owner: Uuid, collection: Uuid, scope: Scope, bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() == 27 && bytes[0] == scope as u8 && bytes[1] <= 1 && bytes[2] <= 4,
+            fail("ErrorInvalidSyncStateData")
+        );
+        let since = i64::from_be_bytes(bytes[3..11].try_into().unwrap());
+        ensure!(since >= 0, fail("ErrorInvalidSyncStateData"));
+        Ok(Self {
+            owner,
+            collection,
+            scope,
+            initial: bytes[1] == 1,
+            last_kind: bytes[2],
+            since,
+            last: Uuid::from_slice(&bytes[11..])?,
+        })
+    }
+    pub fn incremental(mut self) -> Self {
+        self.initial = false;
+        self.last = Uuid::nil();
+        self.last_kind = 0;
+        self
+    }
+    pub fn sequence(&self) -> i64 {
+        self.since
+    }
+    pub fn is_initial(&self) -> bool {
+        self.initial
     }
     pub fn encode(&self) -> String {
         let mut bytes = b"SMS1".to_vec();
@@ -222,4 +260,44 @@ pub(super) async fn page(
         more,
         changes,
     })
+}
+pub(super) async fn begin(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    collection: Uuid,
+    scope: Scope,
+) -> Result<Cursor> {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT current_seq FROM exchange_event_states WHERE owner_id=$1),0)",
+    )
+    .bind(owner)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Cursor::new(owner, collection, scope, seq))
+}
+
+/// A bounded SQL estimate, including the initial snapshot and subsequent events.
+/// Multiple updates may count separately, as they do across Sync response pages.
+pub(super) async fn estimate_mail(
+    tx: &mut Transaction<'_, Postgres>,
+    cursor: &Cursor,
+) -> Result<i64> {
+    ensure!(
+        cursor.scope == Scope::Mail,
+        fail("ErrorInvalidSyncStateData")
+    );
+    let (current, floor): (i64, i64) = sqlx::query_as("SELECT COALESCE((SELECT current_seq FROM exchange_event_states WHERE owner_id=$1),0),COALESCE((SELECT floor_seq FROM exchange_event_states WHERE owner_id=$1),0)").bind(cursor.owner).fetch_one(&mut **tx).await?;
+    ensure!(
+        cursor.since >= floor && cursor.since <= current,
+        fail("ErrorInvalidSyncStateData")
+    );
+    let initial: i64 = if cursor.initial {
+        sqlx::query_scalar("SELECT count(*) FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.owner_id=$1 AND mm.mailbox_id=$2 AND m.id>$3")
+            .bind(cursor.owner).bind(cursor.collection).bind(cursor.last).fetch_one(&mut **tx).await?
+    } else {
+        0
+    };
+    let changes: i64 = sqlx::query_scalar("SELECT count(*) FROM exchange_events WHERE owner_id=$1 AND collection_id=$2 AND seq>$3 AND seq<=$4 AND kind='message'")
+        .bind(cursor.owner).bind(cursor.collection).bind(cursor.since).bind(current).fetch_one(&mut **tx).await?;
+    Ok(initial + changes)
 }

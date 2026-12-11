@@ -62,6 +62,8 @@ pub struct App {
     pub jmap_json_bytes: Arc<Semaphore>,
     pub memory_capacity: usize,
     pub connections: Arc<Semaphore>,
+    pub(crate) long_polls: Arc<Semaphore>,
+    pub(crate) exchange_ping_devices: Mutex<HashSet<(Uuid, String)>>,
     pub snapshot_budget: Arc<Semaphore>,
     pub maildrop_locks: Mutex<HashSet<Uuid>>,
     pub(crate) auth_rate: crate::limits::Authentication,
@@ -79,13 +81,29 @@ impl App {
             CoreError::Invalid("max_message_bytes exceeds the server memory budget".into())
         );
         let (transfers, memory) = crate::limits::capacities(config.max_message_bytes);
+        let long_polls = (config.max_connections / 4).clamp(1, 128);
         std::fs::create_dir_all(&config.data_dir).context("Cannot create data directory")?;
         let pool = db::connect(&config).await?;
         crate::mail_index::initialize(&pool).await?;
-        let credential_key = crate::credentials::Key::open(&config.data_dir)?;
+        let verifier: Option<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT owner_id,id,ntlm_verifier FROM app_passwords WHERE ntlm_verifier IS NOT NULL ORDER BY id LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await?;
+        let credential_key = if let Some((owner, credential, encrypted)) = verifier {
+            let key = crate::credentials::Key::existing(&config.data_dir)?;
+            let mut secret = key.open_secret(owner, credential, &encrypted)
+                .context("Application credential key does not match the database; restore the matching key and database backup")?;
+            secret.fill(0);
+            key
+        } else {
+            crate::credentials::Key::open(&config.data_dir)?
+        };
         let (changes, _) = broadcast::channel(1024);
         let app = Arc::new(Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
+            long_polls: Arc::new(Semaphore::new(long_polls)),
+            exchange_ping_devices: Mutex::new(HashSet::new()),
             snapshot_budget: Arc::new(Semaphore::new(300_000)),
             config,
             pool,

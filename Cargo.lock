@@ -3376,6 +3376,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
