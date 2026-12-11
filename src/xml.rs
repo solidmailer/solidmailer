@@ -138,8 +138,15 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
     let mut stack: Vec<Node> = Vec::new();
     let mut root = None;
     let mut nodes = 0;
+    let mut allocation = 0usize;
+    let mut declaration_seen = false;
+    let mut content_seen = false;
     loop {
-        match reader.read_event()? {
+        let event = reader.read_event()?;
+        if !matches!(&event, Event::Decl(_) | Event::Eof) {
+            content_seen = true;
+        }
+        match event {
             Event::Start(event) => {
                 nodes += 1;
                 ensure!(
@@ -147,23 +154,36 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
                     "XML complexity limit exceeded"
                 );
                 let ns = namespace(reader.resolver().resolve_element(event.name()).0)?;
+                charge(
+                    &mut allocation,
+                    ns.len() + event.local_name().as_ref().len() + 256,
+                )?;
                 ensure!(
                     valid_name(event.local_name().as_ref()),
                     "invalid XML element name"
                 );
                 let mut attributes = Vec::new();
                 let mut names = HashSet::new();
+                let mut attribute_count = 0;
                 for attribute in event.attributes() {
                     let attribute = attribute?;
+                    attribute_count += 1;
+                    ensure!(attribute_count <= 128, "too many XML attributes");
                     if attribute.key.as_ref() == "xmlns"
                         || attribute.key.as_ref().starts_with("xmlns:")
                     {
+                        let uri = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+                        ensure!(uri.len() <= 4096, "XML namespace URI exceeds size limit");
+                        if let Some(prefix) = attribute.key.as_ref().strip_prefix("xmlns:") {
+                            ensure!(valid_name(prefix), "invalid XML namespace prefix");
+                        }
+                        charge(&mut allocation, uri.len() + 128)?;
                         continue;
                     }
-                    ensure!(attributes.len() < 128, "too many XML attributes");
                     let (ns, name) = reader.resolver().resolve_attribute(attribute.key);
                     let ns = namespace(ns)?;
                     let name = name.as_ref().to_string();
+                    charge(&mut allocation, ns.len() * 2 + name.len() * 2 + 256)?;
                     ensure!(valid_name(&name), "invalid XML attribute name");
                     ensure!(
                         names.insert((ns.clone(), name.clone())),
@@ -172,6 +192,7 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
                     let value = attribute
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
                         .into_owned();
+                    charge(&mut allocation, value.len())?;
                     ensure!(value.chars().all(legal), "illegal XML attribute character");
                     attributes.push(Attribute {
                         namespace: ns,
@@ -195,8 +216,16 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
                     root = Some(node);
                 }
             }
-            Event::Text(text) => append_text(&mut stack, &text.xml10_content())?,
-            Event::CData(text) => append_text(&mut stack, &text.xml10_content())?,
+            Event::Text(text) => {
+                let text = text.xml10_content();
+                charge(&mut allocation, text.len() + 64)?;
+                append_text(&mut stack, &text)?;
+            }
+            Event::CData(text) => {
+                let text = text.xml10_content();
+                charge(&mut allocation, text.len() + 64)?;
+                append_text(&mut stack, &text)?;
+            }
             Event::GeneralRef(reference) => {
                 let character = if let Some(character) = reference.resolve_char_ref()? {
                     character
@@ -211,26 +240,48 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
                     }
                 };
                 ensure!(legal(character), "illegal XML character reference");
+                charge(&mut allocation, character.len_utf8() + 64)?;
                 append_text(&mut stack, &character.to_string())?;
             }
             Event::DocType(_) => bail!("XML document types and external entities are forbidden"),
             Event::Decl(declaration) => {
                 ensure!(
-                    root.is_none() && stack.is_empty(),
+                    !declaration_seen && !content_seen && root.is_none() && stack.is_empty(),
                     "XML declaration must precede the document"
                 );
+                declaration_seen = true;
                 ensure!(
                     declaration.version()?.as_ref() == "1.0",
                     "only XML 1.0 is supported"
                 );
+                if let Some(encoding) = declaration.encoding() {
+                    ensure!(encoding?.eq_ignore_ascii_case("UTF-8"), "XML must be UTF-8");
+                }
             }
-            Event::Comment(_) | Event::PI(_) => {}
+            Event::PI(instruction) => {
+                ensure!(
+                    !instruction.target().eq_ignore_ascii_case("xml"),
+                    "reserved XML processing instruction"
+                );
+            }
+            Event::Comment(_) => {}
             Event::Eof => break,
             Event::Empty(_) => bail!("unexpected empty element event"),
         }
     }
     ensure!(stack.is_empty(), "unterminated XML element");
     root.context("XML document has no root element")
+}
+
+fn charge(allocated: &mut usize, bytes: usize) -> Result<()> {
+    *allocated = allocated
+        .checked_add(bytes)
+        .context("XML allocation overflow")?;
+    ensure!(
+        *allocated <= 32 * 1024 * 1024,
+        "XML allocation budget exceeded"
+    );
+    Ok(())
 }
 
 fn append_text(stack: &mut [Node], text: &str) -> Result<()> {
@@ -286,10 +337,17 @@ mod tests {
             "<x/><y/>",
             "<x>&#1;</x>",
             "<x><y></x>",
+            "<?xml version='1.0'?><?xml version='1.0'?><x/>",
         ] {
             assert!(parse(source.as_bytes()).is_err(), "{source}");
         }
         let bomb = format!("{}{}", "<x>".repeat(65), "</x>".repeat(65));
         assert!(parse(bomb.as_bytes()).is_err());
+        let namespace_bomb = format!(
+            "<p:r xmlns:p=\"{}\">{}</p:r>",
+            "x".repeat(4096),
+            "<p:c/>".repeat(10000)
+        );
+        assert!(parse(namespace_bomb.as_bytes()).is_err());
     }
 }

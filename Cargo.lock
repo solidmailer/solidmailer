@@ -3211,6 +3211,7 @@ dependencies = [
 name = "solidmailer"
 version = "0.0.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "argon2",
  "axum",

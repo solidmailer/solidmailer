@@ -19,7 +19,7 @@ const REPOSITORY: &str = "solidmailer/solidmailer";
 const INSTALL_ROOT: &str = "/opt/solidmailer";
 const PUBLIC_KEY: &[u8; 32] = include_bytes!("../assets/release-public-key.bin");
 const MAX_ARCHIVE: u64 = 160 * 1024 * 1024;
-const DATABASE_SCHEMA: u32 = 1;
+const DATABASE_SCHEMA: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -571,12 +571,18 @@ fn extract(archive: &Path, destination: &Path) -> Result<()> {
         ensure!(
             matches!(
                 name,
-                "solidmailer" | "LICENSE" | "README.md" | "release-public-key.pem"
+                "solidmailer"
+                    | "LICENSE"
+                    | "THIRD-PARTY-NOTICES.txt"
+                    | "README.md"
+                    | "release-public-key.pem"
             ) && found.insert(name.to_string()),
             "Unexpected or duplicate archive entry"
         );
         let limit = if name == "solidmailer" {
             256 * 1024 * 1024
+        } else if name == "THIRD-PARTY-NOTICES.txt" {
+            16 * 1024 * 1024
         } else {
             1024 * 1024
         };
@@ -591,7 +597,9 @@ fn extract(archive: &Path, destination: &Path) -> Result<()> {
         file.sync_all()?;
     }
     ensure!(
-        found.contains("solidmailer") && found.contains("LICENSE"),
+        found.contains("solidmailer")
+            && found.contains("LICENSE")
+            && found.contains("THIRD-PARTY-NOTICES.txt"),
         "Release archive is missing required files"
     );
     Ok(())
@@ -751,7 +759,7 @@ mod tests {
             format: 1,
             repository: REPOSITORY.into(),
             version: "0.0.2".into(),
-            database_schema: 1,
+            database_schema: 2,
             assets: vec![Asset {
                 target: "x86_64-unknown-linux-musl".into(),
                 name: "solidmailer-v0.0.2-x86_64-unknown-linux-musl.tar.gz".into(),

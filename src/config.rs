@@ -300,6 +300,12 @@ pub fn domain(input: &str) -> Result<String> {
 }
 
 pub fn email(input: &str) -> Result<String> {
+    Ok(transport_email(input)?.to_ascii_lowercase())
+}
+
+/// Hosted account names are case-insensitive, but an external SMTP recipient's
+/// local part belongs to its destination server and must retain its spelling.
+pub fn transport_email(input: &str) -> Result<String> {
     ensure!(
         input.len() <= 254 && !input.contains(['\r', '\n', '\0']),
         "invalid email address"
@@ -322,28 +328,34 @@ pub fn email(input: &str) -> Result<String> {
             .all(|c| c.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&c)),
         "invalid email local part"
     );
-    Ok(format!("{}@{}", local.to_ascii_lowercase(), domain(host)?))
+    Ok(format!("{}@{}", local, domain(host)?))
 }
 
 pub fn mailbox_path(input: &str) -> Result<String> {
+    use unicode_normalization::UnicodeNormalization;
     ensure!(
-        !input.is_empty() && input.len() <= 512 && !input.contains(['\r', '\n', '\0']),
+        !input.is_empty() && input.len() <= 512 && !input.chars().any(char::is_control),
         "invalid mailbox name"
     );
-    let value = if input.eq_ignore_ascii_case("inbox") {
-        "INBOX"
-    } else {
-        input
-    };
+    let mut value = input.nfc().collect::<String>();
+    if value
+        .split('/')
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("inbox"))
+    {
+        value.replace_range(..5, "INBOX");
+    }
     ensure!(
         !value.starts_with('/')
             && !value.ends_with('/')
+            && value.len() <= 512
+            && value.split('/').count() <= 32
             && value
                 .split('/')
-                .all(|part| !part.is_empty() && part != "." && part != ".."),
+                .all(|part| !part.is_empty() && part.len() <= 255 && part != "." && part != ".."),
         "invalid mailbox hierarchy"
     );
-    Ok(value.to_string())
+    Ok(value)
 }
 
 pub fn dav_path(input: &str) -> Result<String> {

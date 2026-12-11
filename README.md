@@ -36,12 +36,18 @@ cargo test --test core -- --ignored --test-threads=2
 ```
 
 These tests create and drop uniquely named databases. Use a dedicated test server.
-Independent Python standard-library clients exercise the native mail protocols;
+Independent Python standard-library clients exercise native mail, DAV and JMAP;
 the backup test restores PostgreSQL data and checks the stored message bytes.
+DKIM verification uses the pinned Python dependencies in `tests/requirements.txt`.
 
 Release packaging uses `scripts/package-release.py`. Official Linux binaries must
 be static for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Publication
 will include archives, `manifest.json`, its detached signature, checksums and the
 installation script. Signing keys remain outside the repository.
+
+Dependency and runtime attributions are included in `THIRD-PARTY-NOTICES.txt` and
+every release archive. Regenerate Rust notices using cargo-about 0.9.3 with
+`about.toml`, then run `scripts/generate-notices.py` with its JSON report and the
+pinned toolchain. The frontend dependency notices will be included when added.
 
 Licensed under [AGPL-3.0-or-later](LICENSE).

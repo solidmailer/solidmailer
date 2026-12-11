@@ -69,15 +69,14 @@ impl Search {
     ) -> Result<bool> {
         let contains =
             |value: &str, needle: &str| value.to_lowercase().contains(&needle.to_lowercase());
-        let date = |sent: bool| -> NaiveDate {
+        let date = |sent: bool| -> Option<NaiveDate> {
             if sent {
                 raw.and_then(|raw| MessageParser::default().parse(raw))
                     .and_then(|message| message.date().map(|date| date.to_rfc3339()))
                     .and_then(|date| DateTime::parse_from_rfc3339(&date).ok())
                     .map(|date| date.date_naive())
-                    .unwrap_or_else(|| record.received_at.date_naive())
             } else {
-                record.received_at.date_naive()
+                Some(record.internal_date().date_naive())
             }
         };
         Ok(match self {
@@ -201,9 +200,9 @@ impl Search {
                     || (matches!(self, Self::Text(_))
                         && contains(&String::from_utf8_lossy(super::fetch::headers(raw)), needle))
             }
-            Self::Before(target, sent) => date(*sent) < *target,
-            Self::On(target, sent) => date(*sent) == *target,
-            Self::Since(target, sent) => date(*sent) >= *target,
+            Self::Before(target, sent) => date(*sent).is_some_and(|date| date < *target),
+            Self::On(target, sent) => date(*sent).is_some_and(|date| date == *target),
+            Self::Since(target, sent) => date(*sent).is_some_and(|date| date >= *target),
             Self::Larger(value) => record.size > *value,
             Self::Smaller(value) => record.size < *value,
             Self::Set(value, uid) => in_set(

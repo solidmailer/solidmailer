@@ -207,6 +207,7 @@ pub fn router(state: HttpState) -> Router {
     let limit = state.app.config.max_message_bytes + 1024 * 1024;
     Router::new()
         .merge(crate::dav::http::routes())
+        .merge(crate::jmap::routes())
         .route("/healthz", get(health))
         .route("/api/status", get(status))
         .route(
@@ -262,7 +263,9 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
     let response = next.run(request).await;
     let hint = response.body().size_hint();
     let amount = hint.upper().unwrap_or(128 * 1024).min(u32::MAX as u64) as u32;
-    if amount == 0 {
+    // At most max_connections small responses can be held by socket writers.
+    // Keep login, metadata and health responses available during large downloads.
+    if amount <= 64 * 1024 {
         return response;
     }
     let Ok(permit) = state

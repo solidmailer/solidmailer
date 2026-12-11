@@ -10,6 +10,7 @@ homepage = "https://solidmailer.dev"
 
 [dependencies]
 anyhow = "1"
+aho-corasick = "1.1"
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["macros", "multipart"] }
 base64 = "0.22"

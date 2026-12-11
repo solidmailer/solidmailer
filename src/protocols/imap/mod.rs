@@ -28,7 +28,17 @@ pub struct Record {
     flags: Vec<String>,
     size: i64,
     received_at: DateTime<Utc>,
+    received_offset: i32,
+    present: bool,
     recent: bool,
+}
+impl Record {
+    fn internal_date(&self) -> DateTime<chrono::FixedOffset> {
+        self.received_at.with_timezone(
+            &chrono::FixedOffset::east_opt(self.received_offset)
+                .unwrap_or(chrono::FixedOffset::east_opt(0).expect("zero offset is valid")),
+        )
+    }
 }
 
 struct Selected {
@@ -302,7 +312,7 @@ async fn execute(
             let mailbox = app
                 .mailbox_named(owner, &decode_name(args.first())?)
                 .await?;
-            app.rename_mailbox(owner, mailbox.id, &decode_name(args.get(1))?)
+            app.rename_imap_mailbox(owner, mailbox.id, &decode_name(args.get(1))?)
                 .await?;
         }
         "DELETE" => {
@@ -426,15 +436,15 @@ async fn execute(
                 offset += 1;
             }
             if offset < args.len() - 1 {
-                received = Some(
-                    DateTime::parse_from_str(text(args.get(offset))?, "%d-%b-%Y %H:%M:%S %z")?
-                        .with_timezone(&Utc),
-                );
+                received = Some(DateTime::parse_from_str(
+                    text(args.get(offset))?,
+                    "%d-%b-%Y %H:%M:%S %z",
+                )?);
                 offset += 1;
             }
             ensure!(offset == args.len() - 1, "invalid APPEND arguments");
             let (_, uid) = app
-                .append(owner, mailbox.id, raw.clone(), flags, received)
+                .append_with_date(owner, mailbox.id, raw.clone(), flags, received)
                 .await?;
             return Ok(format!("[APPENDUID {} {uid}] ", mailbox.uid_validity));
         }
@@ -459,6 +469,12 @@ async fn execute(
             } else {
                 (name.to_string(), args, false)
             };
+            if matches!(
+                command.as_str(),
+                "FETCH" | "STORE" | "SEARCH" | "COPY" | "MOVE" | "EXPUNGE"
+            ) {
+                refresh_flags(app, wire, owner, selected).await?;
+            }
             match command.as_str() {
                 "FETCH" => fetch_messages(app, wire, owner, selected, args, uid).await?,
                 "STORE" => store(app, wire, owner, selected, args, uid).await?,
@@ -469,8 +485,22 @@ async fn execute(
                     let uid_max = selected.entries.last().map(|r| r.uid as u32).unwrap_or(0);
                     let _transfer = app.transfer_slots.acquire().await?;
                     for (index, record) in selected.entries.iter().enumerate() {
+                        if !record.present {
+                            continue;
+                        }
                         let raw = if expression.needs_body() {
-                            Some(app.raw_message(owner, record.id).await?)
+                            match app.raw_message(owner, record.id).await {
+                                Ok(raw) => Some(raw),
+                                Err(error)
+                                    if matches!(
+                                        error.downcast_ref::<CoreError>(),
+                                        Some(CoreError::NotFound)
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            }
                         } else {
                             None
                         };
@@ -581,7 +611,7 @@ async fn snapshot(app: &App, owner: Uuid, mailbox: Uuid, read_only: bool) -> Res
     let _transfer = app.transfer_slots.acquire().await?;
     let mut tx = app.pool.begin().await?;
     core::lock_owner(&mut tx, owner).await?;
-    let entries:Vec<Record>=sqlx::query_as("SELECT m.id,mm.uid,mm.flags,m.size,m.received_at,mm.recent FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001")
+    let entries:Vec<Record>=sqlx::query_as("SELECT m.id,mm.uid,mm.flags,m.size,m.received_at,m.received_offset,mm.recent,true present FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001")
         .bind(mailbox).bind(owner).fetch_all(&mut *tx).await?;
     ensure!(
         entries.len() <= MAX_SNAPSHOT,
@@ -649,6 +679,34 @@ async fn refresh(app: &App, wire: &mut Wire, owner: Uuid, selected: &mut Selecte
     Ok(())
 }
 
+/// Refresh flags without renumbering sequences. RFC 3501 forbids unsolicited
+/// EXPUNGE while FETCH/STORE/SEARCH is running, so retain vanished placeholders
+/// until NOOP/IDLE or another operation can announce the expunge safely.
+async fn refresh_flags(
+    app: &App,
+    wire: &mut Wire,
+    owner: Uuid,
+    selected: &mut Selected,
+) -> Result<()> {
+    selected.mailbox = app.mailbox(owner, selected.mailbox.id).await?;
+    let rows:Vec<(i64,Vec<String>)>=sqlx::query_as("SELECT mm.uid,mm.flags FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001").bind(selected.mailbox.id).bind(owner).fetch_all(&app.pool).await?;
+    ensure!(
+        rows.len() <= MAX_SNAPSHOT,
+        CoreError::Invalid("mailbox selection limit exceeded".into())
+    );
+    let current = rows.into_iter().collect::<HashMap<_, _>>();
+    for (index, record) in selected.entries.iter_mut().enumerate() {
+        record.present = current.contains_key(&record.uid);
+        if let Some(flags) = current.get(&record.uid) {
+            if flags != &record.flags {
+                record.flags = flags.clone();
+                write_flags(wire, index + 1, record, true).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn selected_ids(selected: &Selected, set: &str, uid: bool) -> Result<Vec<Uuid>> {
     let maximum = if uid {
         selected.entries.last().map(|r| r.uid as u32).unwrap_or(0)
@@ -661,14 +719,15 @@ fn selected_ids(selected: &Selected, set: &str, uid: bool) -> Result<Vec<Uuid>> 
         .iter()
         .enumerate()
         .filter(|(index, entry)| {
-            syntax::in_set(
-                if uid {
-                    entry.uid as u32
-                } else {
-                    *index as u32 + 1
-                },
-                &ranges,
-            )
+            entry.present
+                && syntax::in_set(
+                    if uid {
+                        entry.uid as u32
+                    } else {
+                        *index as u32 + 1
+                    },
+                    &ranges,
+                )
         })
         .map(|(_, entry)| entry.id)
         .collect())
@@ -748,7 +807,16 @@ async fn fetch_messages(
         });
         let record = &selected.entries[index];
         let raw = if needs_raw {
-            Some(app.raw_message(owner, record.id).await?)
+            match app.raw_message(owner, record.id).await {
+                Ok(raw) => Some(raw),
+                Err(error)
+                    if matches!(error.downcast_ref::<CoreError>(), Some(CoreError::NotFound)) =>
+                {
+                    selected.entries[index].present = false;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -765,7 +833,7 @@ async fn fetch_messages(
                     "INTERNALDATE {}",
                     quoted(
                         &record
-                            .received_at
+                            .internal_date()
                             .format("%d-%b-%Y %H:%M:%S %z")
                             .to_string()
                     )

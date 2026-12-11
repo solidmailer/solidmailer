@@ -17,9 +17,9 @@ pub async fn check(tx: &mut Transaction<'_, Postgres>, owner: Uuid, delta: i64) 
     Ok(())
 }
 pub async fn holds(tx: &mut Transaction<'_, Postgres>, owner: Uuid, blob: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id=$1 AND blob_id=$2) OR EXISTS(SELECT 1 FROM queue WHERE owner_id=$1 AND blob_id=$2 AND status='pending') OR EXISTS(SELECT 1 FROM uploads WHERE owner_id=$1 AND blob_id=$2 AND expires_at>now())").bind(owner).bind(blob).fetch_one(&mut **tx).await?)
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id=$1 AND blob_id=$2) OR EXISTS(SELECT 1 FROM queue WHERE owner_id=$1 AND blob_id=$2 AND status='pending')").bind(owner).bind(blob).fetch_one(&mut **tx).await?)
 }
-/// A pending/uploaded blob transitions into a message, releasing its extra
+/// A pending queued blob transitions into a message, releasing its extra
 /// storage charge. Further message copies still consume their full size.
 pub async fn message_delta(
     tx: &mut Transaction<'_, Postgres>,
@@ -95,6 +95,10 @@ impl App {
                 .await?,
         )
     }
+    pub async fn upload_storage_usage(&self, owner: Uuid) -> Result<(i64, i64)> {
+        let bytes:i64=sqlx::query_scalar("SELECT COALESCE(sum(octet_length(b.raw)),0)::bigint FROM uploads a JOIN blobs b ON b.id=a.blob_id WHERE a.owner_id=$1 AND a.expires_at>now()").bind(owner).fetch_one(&self.pool).await?;
+        Ok((bytes, (self.config.max_message_bytes as i64) * 4))
+    }
     pub async fn upload_blob(
         &self,
         owner: Uuid,
@@ -125,25 +129,27 @@ impl App {
             .execute(&mut *tx)
             .await?;
         let blob = core::store_blob(&mut tx, &raw).await?;
-        let old: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM uploads WHERE owner_id=$1 AND blob_id=$2)",
-        )
-        .bind(owner)
-        .bind(blob)
-        .fetch_one(&mut *tx)
-        .await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM uploads WHERE owner_id=$1")
-            .bind(owner)
-            .fetch_one(&mut *tx)
-            .await?;
-        ensure!(old || count < 256, CoreError::Quota);
-        let delta = if holds(&mut tx, owner, blob).await? {
-            0
-        } else {
-            raw.len() as i64
-        };
-        check(&mut tx, owner, delta).await?;
-        sqlx::query("INSERT INTO uploads(owner_id,blob_id,content_type,name) VALUES($1,$2,$3,$4) ON CONFLICT(owner_id,blob_id) DO UPDATE SET content_type=EXCLUDED.content_type,name=EXCLUDED.name,expires_at=now()+interval '1 day'").bind(owner).bind(blob).bind(content_type).bind(name).execute(&mut *tx).await?;
+        let quota = (self.config.max_message_bytes as i64) * 4;
+        let uploads:Vec<(Uuid,i64)>=sqlx::query_as("SELECT a.blob_id,octet_length(b.raw)::bigint FROM uploads a JOIN blobs b ON b.id=a.blob_id WHERE a.owner_id=$1 AND a.blob_id<>$2 ORDER BY a.created_at,a.blob_id").bind(owner).bind(blob).fetch_all(&mut *tx).await?;
+        let mut bytes = uploads.iter().map(|row| row.1).sum::<i64>();
+        let mut count = uploads.len();
+        for (old, size) in uploads {
+            if bytes + raw.len() as i64 <= quota && count < 256 {
+                break;
+            }
+            sqlx::query("DELETE FROM uploads WHERE owner_id=$1 AND blob_id=$2")
+                .bind(owner)
+                .bind(old)
+                .execute(&mut *tx)
+                .await?;
+            bytes -= size;
+            count -= 1;
+        }
+        ensure!(
+            bytes + raw.len() as i64 <= quota && count < 256,
+            CoreError::Quota
+        );
+        sqlx::query("INSERT INTO uploads(owner_id,blob_id,content_type,name) VALUES($1,$2,$3,$4) ON CONFLICT(owner_id,blob_id) DO UPDATE SET content_type=EXCLUDED.content_type,name=EXCLUDED.name,created_at=now(),expires_at=now()+interval '1 day'").bind(owner).bind(blob).bind(content_type).bind(name).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(blob)
     }

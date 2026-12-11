@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use mail_parser::{AddressList, MessageParser, PartFlags};
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 
 pub struct Metadata {
     pub subject: String,
@@ -10,6 +12,13 @@ pub struct Metadata {
     pub preview: String,
     pub message_id: String,
     pub references: Vec<String>,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub has_attachment: bool,
+    pub search_text: String,
+    pub search_fields: Value,
+    pub sort_subject: Vec<u8>,
+    pub sort_from: Vec<u8>,
+    pub sort_to: Vec<u8>,
 }
 
 /// Mail protocols use CRLF, including the final line. Reject binary NUL and bare
@@ -62,20 +71,26 @@ fn addresses(value: Option<AddressList<'_>>) -> Value {
         value
             .map(|list| {
                 list.mailboxes().map(|mailbox| {
-        json!({"name":mailbox.name(), "email":mailbox.address().unwrap_or_default()})
+        json!({"name":mailbox.name().map(|name|name.replace('\0', "")), "email":mailbox.address().unwrap_or_default().replace('\0', "")})
     }).collect()
             })
             .unwrap_or_default(),
     )
 }
 
-pub fn metadata(raw: &[u8]) -> Result<Metadata> {
+pub fn parsed(raw: &[u8]) -> Result<mail_parser::Message<'_>> {
     ensure!(!raw.contains(&0), "NUL is not allowed in a mail message");
-    let header_end = raw
+    let crlf_end = raw
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")
         .map(|index| index + 4)
         .unwrap_or(raw.len());
+    let lf_end = raw
+        .windows(2)
+        .position(|bytes| bytes == b"\n\n")
+        .map(|index| index + 2)
+        .unwrap_or(raw.len());
+    let header_end = crlf_end.min(lf_end);
     ensure!(
         header_end <= 256 * 1024,
         "message header block exceeds 256 KiB"
@@ -91,46 +106,157 @@ pub fn metadata(raw: &[u8]) -> Result<Metadata> {
             "message exceeds MIME nesting or part limit"
         );
     }
+    Ok(parsed)
+}
+pub fn metadata(raw: &[u8]) -> Result<Metadata> {
+    let parsed = parsed(raw)?;
     let references: Vec<String> = parsed
         .references()
         .into_iter()
         .flat_map(|list| list.iter())
-        .map(str::to_string)
+        .map(|value| value.replace('\0', ""))
         .collect();
     let from = parsed
         .from()
         .and_then(|list| list.first())
         .and_then(|entry| entry.address())
         .unwrap_or_default()
-        .to_string();
+        .replace('\0', "");
     let to = addresses(parsed.to());
+    let subject = parsed.subject().unwrap_or_default().replace('\0', "");
+    let comparator = crate::dav::collation::Collation::Unicode;
+    let address_sort = |addresses: Option<AddressList<'_>>| {
+        addresses
+            .and_then(|list| list.first())
+            .map(|address| {
+                comparator
+                    .prepare(
+                        address
+                            .name()
+                            .filter(|name| !name.is_empty())
+                            .or(address.address())
+                            .unwrap_or_default(),
+                    )
+                    .into_bytes()
+            })
+            .unwrap_or_default()
+    };
+    let mut body = String::new();
+    for text in parsed.text_bodies() {
+        index_append(&mut body, &text);
+    }
+    for html in parsed.html_bodies() {
+        index_append(&mut body, &mail_parser::html_to_text(&html));
+    }
+    let body = body.replace('\0', "").nfc().collect::<String>();
+    let mut search_fields = json!({
+        "subject": search_normalize(&subject),
+        "from": search_normalize(&addresses(parsed.from()).to_string()),
+        "to": search_normalize(&to.to_string()),
+        "cc": search_normalize(&addresses(parsed.cc()).to_string()),
+        "bcc": search_normalize(&addresses(parsed.bcc()).to_string()),
+        "body": search_normalize(&body),
+        "snippetBody": body,
+        "sortSubject": mail_parser::thread_name(&subject).replace('\0', ""),
+        "sortFrom": sort_address(parsed.from()),
+        "sortTo": sort_address(parsed.to()),
+        "headers": {}
+    });
+    let mut search_headers = serde_json::Map::<String, Value>::new();
+    for header in parsed.headers().iter() {
+        let name = header.raw_name().to_ascii_lowercase();
+        let value = header.parse_as(mail_parser::HeaderForm::Text);
+        let value = search_normalize(value.value().as_text().unwrap_or_default());
+        search_headers
+            .entry(name)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(value.into());
+    }
+    search_fields["headers"] = search_headers.into();
+    let mut search_text = search_fields["body"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    for name in ["subject", "from", "to", "cc", "bcc"] {
+        search_text.push('\n');
+        search_text.push_str(search_fields[name].as_str().unwrap_or_default());
+    }
     Ok(Metadata {
-        subject: parsed.subject().unwrap_or_default().to_string(),
+        sort_subject: comparator
+            .prepare(mail_parser::thread_name(&subject))
+            .into_bytes(),
+        sort_from: address_sort(parsed.from()),
+        sort_to: address_sort(parsed.to()),
+        sent_at: parsed
+            .date()
+            .and_then(|date| DateTime::from_timestamp(date.to_timestamp(), 0)),
+        has_attachment: parsed.attachments().next().is_some(),
+        search_text,
+        search_fields,
+        subject,
         from,
         recipients: to.clone(),
         headers: json!({
             "from":addresses(parsed.from()), "to":to,
             "cc":addresses(parsed.cc()), "bcc":addresses(parsed.bcc()),
             "replyTo":addresses(parsed.reply_to()),
-            "messageId":parsed.message_id().map(|id| vec![id]),
-            "inReplyTo":parsed.in_reply_to().map(|list| list.iter().collect::<Vec<_>>()),
+            "messageId":parsed.message_id().map(|id| vec![id.replace('\0', "")]),
+            "inReplyTo":parsed.in_reply_to().map(|list| list.iter().map(|id|id.replace('\0', "")).collect::<Vec<_>>()),
             "references":references,
             "sentAt":parsed.date().map(|date|date.to_rfc3339())
         }),
         preview: parsed
             .body_preview(256)
             .map(|preview| preview.into_owned())
-            .unwrap_or_default(),
-        message_id: parsed.message_id().unwrap_or_default().to_string(),
+            .unwrap_or_default()
+            .replace('\0', ""),
+        message_id: parsed.message_id().unwrap_or_default().replace('\0', ""),
         references: if references.is_empty() {
             parsed
                 .in_reply_to()
-                .map(|list| list.iter().map(str::to_string).collect())
+                .map(|list| list.iter().map(|id| id.replace('\0', "")).collect())
                 .unwrap_or_default()
         } else {
             references
         },
     })
+}
+
+/// Bound the optional body search index; the original message is always retained
+/// in full. Header search and MIME downloads are independent of this index.
+fn index_append(index: &mut String, text: &str) {
+    let remaining = (8 * 1024 * 1024usize).saturating_sub(index.len() + 1);
+    if remaining == 0 {
+        return;
+    }
+    let mut end = text.len().min(remaining);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    index.push('\n');
+    index.push_str(&text[..end]);
+}
+pub fn search_normalize(value: &str) -> String {
+    value
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .filter(|character| *character != '\0')
+        .collect()
+}
+fn sort_address(addresses: Option<AddressList<'_>>) -> String {
+    addresses
+        .and_then(|list| list.first())
+        .map(|address| {
+            address
+                .name()
+                .filter(|name| !name.is_empty())
+                .or(address.address())
+                .unwrap_or_default()
+                .replace('\0', "")
+        })
+        .unwrap_or_default()
 }
 
 pub fn sender_addresses(raw: &[u8]) -> Result<Vec<String>> {

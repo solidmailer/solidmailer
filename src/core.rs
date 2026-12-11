@@ -70,6 +70,7 @@ impl App {
         config.validate()?;
         std::fs::create_dir_all(&config.data_dir).context("Cannot create data directory")?;
         let pool = db::connect(&config).await?;
+        crate::mail_index::initialize(&pool).await?;
         let (changes, _) = broadcast::channel(1024);
         let app = Arc::new(Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
@@ -209,10 +210,18 @@ impl App {
         for alias in [format!("postmaster@{domain}"), format!("abuse@{domain}")] {
             if alias != email {
                 sqlx::query("INSERT INTO aliases (address,owner_id) VALUES ($1,$2)")
-                    .bind(alias)
+                    .bind(&alias)
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
+                change(
+                    &mut tx,
+                    id,
+                    "Identity",
+                    &crate::model::identity_id(id, &alias),
+                    "created",
+                )
+                .await?;
             }
         }
         sqlx::query("UPDATE settings SET configured=true,hostname=$1,primary_domain=$2,acme_email=$3,tls_mode=$4,tls_status=$5,bootstrap_hash=NULL,updated_at=now() WHERE singleton")
@@ -467,12 +476,30 @@ impl App {
         let result=sqlx::query("INSERT INTO domains(name,dkim_selector,dkim_private_key,dkim_public_key) VALUES ($1,'sm1',$2,$3) ON CONFLICT DO NOTHING")
             .bind(&name).bind(private).bind(public).execute(&mut *tx).await?;
         ensure!(result.rows_affected() == 1, CoreError::Conflict);
+        ensure!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aliases WHERE owner_id=$1")
+                .bind(actor.id)
+                .fetch_one(&mut *tx)
+                .await?
+                <= 253,
+            CoreError::Quota
+        );
+        let mut seq = 0;
         for local in ["postmaster", "abuse"] {
+            let address = format!("{local}@{name}");
             sqlx::query("INSERT INTO aliases(address,owner_id) VALUES($1,$2)")
-                .bind(format!("{local}@{name}"))
+                .bind(&address)
                 .bind(actor.id)
                 .execute(&mut *tx)
                 .await?;
+            seq = change(
+                &mut tx,
+                actor.id,
+                "Identity",
+                &crate::model::identity_id(actor.id, &address),
+                "created",
+            )
+            .await?;
         }
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'domain.created',$2)")
             .bind(actor.id)
@@ -480,6 +507,7 @@ impl App {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.notify(actor.id, seq, "Identity");
         Ok(())
     }
 
@@ -513,8 +541,8 @@ impl App {
     }
 
     pub async fn mailboxes(&self, owner: Uuid) -> Result<Vec<Mailbox>> {
-        Ok(sqlx::query_as("SELECT m.*,count(mm.uid)::bigint total,count(mm.uid) FILTER(WHERE NOT ('\\Seen'=ANY(mm.flags)))::bigint unread FROM mailboxes m LEFT JOIN mailbox_messages mm ON mm.mailbox_id=m.id WHERE m.owner_id=$1 GROUP BY m.id ORDER BY CASE WHEN m.role='inbox' THEN 0 ELSE 1 END,m.name")
-            .bind(owner).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT m.*,count(mm.uid)::bigint total,count(mm.uid) FILTER(WHERE NOT ($2=ANY(mm.flags)))::bigint unread FROM mailboxes m LEFT JOIN mailbox_messages mm ON mm.mailbox_id=m.id WHERE m.owner_id=$1 GROUP BY m.id ORDER BY CASE WHEN m.role='inbox' THEN 0 ELSE 1 END,m.name")
+            .bind(owner).bind("\\Seen").fetch_all(&self.pool).await?)
     }
 
     pub async fn mailbox(&self, owner: Uuid, id: Uuid) -> Result<Mailbox> {
@@ -535,70 +563,46 @@ impl App {
     }
 
     pub async fn create_mailbox(&self, owner: Uuid, name: &str) -> Result<Uuid> {
-        let name = config::mailbox_path(name).map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mailboxes WHERE owner_id=$1")
-            .bind(owner)
-            .fetch_one(&mut *tx)
-            .await?;
-        ensure!(
-            count < 1000,
-            CoreError::Invalid("mailbox limit reached".into())
-        );
-        let id = Uuid::new_v4();
-        let result = sqlx::query(
-            "INSERT INTO mailboxes(id,owner_id,name) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(owner)
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
-        ensure!(result.rows_affected() == 1, CoreError::Conflict);
-        let seq = change(&mut tx, owner, "Mailbox", &id.to_string(), "created").await?;
+        let (id, seq) = crate::mailbox_store::create(&mut tx, owner, name).await?;
         tx.commit().await?;
         self.notify(owner, seq, "Mailbox");
         Ok(id)
     }
 
     pub async fn rename_mailbox(&self, owner: Uuid, id: Uuid, name: &str) -> Result<()> {
-        let name = config::mailbox_path(name).map_err(invalid)?;
-        let mailbox = self.mailbox(owner, id).await?;
-        ensure!(
-            mailbox.role.as_deref() != Some("inbox"),
-            CoreError::Forbidden
-        );
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        ensure!(
-            !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE owner_id=$1 AND name=$2 AND id<>$3)"
-            )
-            .bind(owner)
-            .bind(&name)
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?,
-            CoreError::Conflict
-        );
-        sqlx::query("UPDATE mailboxes SET name=$1 WHERE id=$2 AND owner_id=$3")
-            .bind(&name)
-            .bind(id)
-            .bind(owner)
-            .execute(&mut *tx)
-            .await?;
-        let seq = change(&mut tx, owner, "Mailbox", &id.to_string(), "updated").await?;
+        let seq = crate::mailbox_store::rename(&mut tx, owner, id, name).await?;
         tx.commit().await?;
-        self.notify(owner, seq, "Mailbox");
+        if seq > 0 {
+            self.notify(owner, seq, "Mailbox");
+        }
         Ok(())
     }
 
     pub async fn delete_mailbox(&self, owner: Uuid, id: Uuid) -> Result<()> {
-        let mailbox = self.mailbox(owner, id).await?;
-        ensure!(mailbox.role.is_none(), CoreError::Forbidden);
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
+        let mailbox: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT name,role FROM mailboxes WHERE id=$1 AND owner_id=$2")
+                .bind(id)
+                .bind(owner)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let (name, role) = mailbox.ok_or(CoreError::NotFound)?;
+        ensure!(role.as_deref() != Some("inbox"), CoreError::Forbidden);
+        ensure!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE owner_id=$1 AND starts_with(name,$2))"
+            )
+            .bind(owner)
+            .bind(format!("{name}/"))
+            .fetch_one(&mut *tx)
+            .await?,
+            CoreError::Invalid("mailbox has children".into())
+        );
         let messages: Vec<Uuid> = sqlx::query_scalar(
             "SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1 LIMIT 100001",
         )
@@ -614,6 +618,28 @@ impl App {
         let seq = change(&mut tx, owner, "Mailbox", &id.to_string(), "destroyed").await?;
         tx.commit().await?;
         self.notify(owner, seq, "Mailbox");
+        Ok(())
+    }
+
+    pub async fn rename_imap_mailbox(&self, owner: Uuid, id: Uuid, name: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_owner(&mut tx, owner).await?;
+        let role: Option<Option<String>> =
+            sqlx::query_scalar("SELECT role FROM mailboxes WHERE id=$1 AND owner_id=$2")
+                .bind(id)
+                .bind(owner)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let role = role.ok_or(CoreError::NotFound)?;
+        let seq = if role.as_deref() == Some("inbox") {
+            crate::mailbox_store::rename_inbox(&mut tx, owner, id, name).await?
+        } else {
+            crate::mailbox_store::rename(&mut tx, owner, id, name).await?
+        };
+        tx.commit().await?;
+        if seq > 0 {
+            self.notify(owner, seq, "Mailbox");
+        }
         Ok(())
     }
 
@@ -652,6 +678,26 @@ impl App {
         flags: Vec<String>,
         received: Option<DateTime<Utc>>,
     ) -> Result<(Uuid, i64)> {
+        self.append_with_date(
+            owner,
+            mailbox,
+            raw,
+            flags,
+            received.map(|value| value.fixed_offset()),
+        )
+        .await
+    }
+    pub async fn append_with_date(
+        &self,
+        owner: Uuid,
+        mailbox: Uuid,
+        raw: Vec<u8>,
+        flags: Vec<String>,
+        received: Option<DateTime<chrono::FixedOffset>>,
+    ) -> Result<(Uuid, i64)> {
+        let received_offset = received
+            .map(|value| value.offset().local_minus_utc())
+            .unwrap_or(0);
         let raw = mail::canonicalize(raw).map_err(invalid)?;
         ensure!(
             raw.len() <= self.config.max_message_bytes,
@@ -670,9 +716,15 @@ impl App {
             &parsed,
             raw.len() as i64,
             &flags,
-            received,
+            received.map(|value| value.with_timezone(&Utc)),
         )
         .await?;
+        sqlx::query("UPDATE messages SET received_offset=$1 WHERE id=$2 AND owner_id=$3")
+            .bind(received_offset)
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         self.notify(owner, seq, "Email");
         Ok((id, uid))
@@ -700,7 +752,7 @@ impl App {
         let normalized_from = if envelope_from.is_empty() && sender.is_none() {
             String::new()
         } else {
-            config::email(envelope_from).map_err(invalid)?
+            config::transport_email(envelope_from).map_err(invalid)?
         };
         let envelope_from = normalized_from.as_str();
         ensure!(
@@ -744,6 +796,7 @@ impl App {
             for address in std::iter::once(envelope_from.to_string())
                 .chain(mail::sender_addresses(&raw).map_err(invalid)?)
             {
+                let address = config::email(&address).map_err(invalid)?;
                 let permitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(address).fetch_one(&mut *tx).await?;
                 ensure!(permitted, CoreError::Forbidden);
             }
@@ -751,8 +804,9 @@ impl App {
         let mut local = HashSet::new();
         let mut remote = HashSet::new();
         for recipient in recipients {
-            let address = config::email(recipient).map_err(invalid)?;
-            let owner:Option<Uuid>=sqlx::query_scalar("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR EXISTS(SELECT 1 FROM aliases a WHERE a.address=$1 AND a.owner_id=u.id)) LIMIT 1").bind(&address).fetch_optional(&mut *tx).await?;
+            let address = config::transport_email(recipient).map_err(invalid)?;
+            let hosted_address = config::email(&address).map_err(invalid)?;
+            let owner:Option<Uuid>=sqlx::query_scalar("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR EXISTS(SELECT 1 FROM aliases a WHERE a.address=$1 AND a.owner_id=u.id)) LIMIT 1").bind(&hosted_address).fetch_optional(&mut *tx).await?;
             if let Some(owner) = owner {
                 local.insert(owner);
             } else {
@@ -854,6 +908,7 @@ impl App {
     }
 
     pub async fn sign_message(&self, address: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+        let address = config::email(address).map_err(invalid)?;
         let domain = address
             .rsplit_once('@')
             .context("sender address is invalid")?
@@ -1018,7 +1073,7 @@ impl App {
                         .await?;
                 crate::storage::check(&mut tx, owner, size).await?;
                 let copy = Uuid::new_v4();
-                sqlx::query("INSERT INTO messages(id,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at) SELECT $1,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at FROM messages WHERE id=$2 AND owner_id=$3")
+                sqlx::query("INSERT INTO messages(id,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at,received_offset) SELECT $1,owner_id,blob_id,thread_id,subject,from_address,to_addresses,headers,preview,size,message_id,received_at,received_offset FROM messages WHERE id=$2 AND owner_id=$3")
                     .bind(copy).bind(id).bind(owner).execute(&mut *tx).await?;
                 let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM messages WHERE id=$1")
                     .bind(copy)
@@ -1255,6 +1310,7 @@ pub(crate) async fn append_tx(
     flags: &[String],
     received: Option<DateTime<Utc>>,
 ) -> Result<(Uuid, i64, i64)> {
+    crate::mail_index::store(tx, blob, parsed).await?;
     let delta = crate::storage::message_delta(tx, owner, blob, size).await?;
     crate::storage::check(tx, owner, delta).await?;
     let uid: Option<i64> = sqlx::query_scalar(
@@ -1349,6 +1405,14 @@ async fn create_user_tx(
     ] {
         sqlx::query("INSERT INTO dav_nodes(id,owner_id,path,collection,content_type,etag) VALUES($1,$2,$3,true,$4,$5)").bind(Uuid::new_v4()).bind(id).bind(path).bind(content_type).bind(auth::token()).execute(&mut **tx).await?;
     }
+    change(
+        tx,
+        id,
+        "Identity",
+        &crate::model::identity_id(id, email),
+        "created",
+    )
+    .await?;
     Ok(())
 }
 

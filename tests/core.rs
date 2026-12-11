@@ -228,6 +228,34 @@ async fn delivery_rejects_relay_and_spoofing_without_partial_writes() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn external_recipient_case_is_preserved_and_hosted_sender_authorization_is_case_insensitive()
+{
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let jobs = fixture
+        .app
+        .deliver(
+            "Admin@EXAMPLE.TEST",
+            &["CaseSensitive@REMOTE.example".into()],
+            message("ADMIN@EXAMPLE.TEST"),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let (recipient, envelope): (String, String) =
+        sqlx::query_as("SELECT recipient,envelope_from FROM queue WHERE id=$1")
+            .bind(jobs[0])
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(recipient, "CaseSensitive@remote.example");
+    assert_eq!(envelope, "Admin@example.test");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn quota_failure_rolls_back_every_recipient_and_blob() {
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
@@ -961,8 +989,9 @@ async fn uploaded_and_queued_blobs_keep_owner_acls_and_cannot_bypass_quota() {
         .upload_blob(admin.id, raw.clone(), "message/rfc822", "test.eml")
         .await
         .unwrap();
+    assert_eq!(fixture.app.storage_usage(admin.id).await.unwrap().0, 0);
     assert_eq!(
-        fixture.app.storage_usage(admin.id).await.unwrap().0,
+        fixture.app.upload_storage_usage(admin.id).await.unwrap().0,
         raw.len() as i64
     );
     assert!(fixture.app.download_blob(alice.id, blob).await.is_err());
@@ -984,10 +1013,7 @@ async fn uploaded_and_queued_blobs_keep_owner_acls_and_cannot_bypass_quota() {
         raw.len() as i64
     );
     fixture.app.destroy_message(admin.id, id).await.unwrap();
-    assert_eq!(
-        fixture.app.storage_usage(admin.id).await.unwrap().0,
-        raw.len() as i64
-    );
+    assert_eq!(fixture.app.storage_usage(admin.id).await.unwrap().0, 0);
     fixture.app.collect_blobs().await.unwrap();
     assert_eq!(
         fixture.app.download_blob(admin.id, blob).await.unwrap(),
@@ -1704,6 +1730,172 @@ async fn dav_http_works_with_an_independent_https_xml_client() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn jmap_works_with_an_independent_https_json_client() {
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    use tokio::io::AsyncWriteExt;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let alice = fixture
+        .app
+        .create_user(
+            &admin,
+            "alice@example.test",
+            "Alice",
+            "correct alice password".into(),
+            "user",
+            1000000,
+        )
+        .await
+        .unwrap();
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let other = fixture.app.mailbox_named(alice.id, "INBOX").await.unwrap();
+    let raw = b"From: test@example.test\r\nTo: admin@example.test\r\nSubject: First subject\r\nSubject: Second subject\r\nMessage-ID: <jmap-wire@example.test>\r\nX-Test: first\r\nX-Test: second\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=sm-wire\r\n\r\n--sm-wire\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello JMAP.\r\n\r\n--sm-wire\r\nContent-Type: application/octet-stream; name=tiny.bin\r\nContent-Disposition: attachment; filename=tiny.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n--sm-wire--\r\n".to_vec();
+    let (message, _) = fixture
+        .app
+        .append(admin.id, inbox.id, raw, vec![], None)
+        .await
+        .unwrap();
+    let reply_raw = b"From: test@example.test\r\nTo: admin@example.test\r\nSubject: Re: Second subject\r\nMessage-ID: <jmap-reply@example.test>\r\nIn-Reply-To: <jmap-wire@example.test>\r\n\r\nA reply.\r\n".to_vec();
+    let (reply, _) = fixture
+        .app
+        .append(admin.id, inbox.id, reply_raw, vec![], None)
+        .await
+        .unwrap();
+    fixture
+        .app
+        .flags(admin.id, inbox.id, message, vec!["\\Seen".into()])
+        .await
+        .unwrap();
+    let foreign_raw =
+        b"From: alice@example.test\r\nSubject: Private mail\r\n\r\nAlice only.\r\n".to_vec();
+    let (foreign, _) = fixture
+        .app
+        .append(alice.id, other.id, foreign_raw, vec![], None)
+        .await
+        .unwrap();
+    let foreign_blob = fixture
+        .app
+        .message(alice.id, foreign)
+        .await
+        .unwrap()
+        .blob_id;
+    let (_, password) = fixture
+        .app
+        .create_app_password(admin.id, "JMAP integration client")
+        .await
+        .unwrap();
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: fixture.app.clone(),
+        tls: tls.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move{let wire=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await.unwrap();let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport{peer,secure:true}).await;});}
+                _=connections.join_next(),if !connections.is_empty()=>{}
+            }
+        }
+    });
+    let mut child = tokio::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/jmap_clients.py"
+        ))
+        .arg(port.to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"owner":admin.id,"message":message,"reply":reply,"foreign_owner":alice.id,"foreign_box":other.id,"foreign_message":foreign,"foreign_blob":foreign_blob,"foreign_identity":solidmailer::model::identity_id(alice.id,&alice.email),"password":password});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        child.wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn temporary_upload_quota_evicts_oldest_grants_and_import_still_enforces_mail_quota() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let mut config = fixture.app.config.clone();
+    config.max_message_bytes = 1024;
+    let app = App::open(config).await.unwrap();
+    let inbox = app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let mut raw =
+            format!("From: admin@example.test\r\nSubject: upload {index}\r\n\r\n").into_bytes();
+        raw.resize(1022, b'x');
+        raw.extend_from_slice(b"\r\n");
+        ids.push(
+            app.upload_blob(admin.id, raw, "message/rfc822", "")
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        app.upload_storage_usage(admin.id).await.unwrap(),
+        (4096, 4096)
+    );
+    assert_eq!(app.storage_usage(admin.id).await.unwrap().0, 0);
+    assert!(app.download_blob(admin.id, ids[0]).await.is_err());
+    for blob in &ids[1..] {
+        assert_eq!(
+            app.download_blob(admin.id, *blob).await.unwrap().len(),
+            1024
+        );
+    }
+    sqlx::query("UPDATE users SET quota_bytes=100 WHERE id=$1")
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let failure = app
+        .import_blob(admin.id, ids[4], inbox.id, vec![])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        failure.downcast_ref::<solidmailer::core::CoreError>(),
+        Some(solidmailer::core::CoreError::Quota)
+    ));
+    assert!(
+        app.messages(admin.id, None, 100, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(app.upload_storage_usage(admin.id).await.unwrap().0, 4096);
+    app.pool.close().await;
     fixture.close().await;
 }
 

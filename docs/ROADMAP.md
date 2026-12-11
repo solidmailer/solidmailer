@@ -22,7 +22,10 @@ an advertised capability alone does not establish client compatibility.
 
 Implementation status is work in progress. SMTP, submission, IMAP and POP3 have
 passed initial independent client tests; the core and backup have passed database
-integration tests. DAV storage and basic HTTP methods are being implemented.
-JMAP, web interfaces and Exchange interoperability have not passed their release
-gates. A support matrix with exact tested clients and known limits will accompany
-the reviewed release.
+integration tests. Independent DAV tests cover properties, files, calendar/card
+queries, synchronization, conditional writes and locking. Independent JMAP tests
+cover session discovery, MIME and blobs, mailbox/message queries and mutations,
+thread reads, state changes, event streams and account isolation. JMAP submission,
+the web interfaces and Exchange interoperability still need their release checks.
+A support matrix with exact tested clients and known limits will accompany the
+reviewed release.

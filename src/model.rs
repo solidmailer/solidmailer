@@ -2,6 +2,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub fn identity_id(owner: Uuid, address: &str) -> String {
+    format!(
+        "i_{}",
+        crate::auth::digest(&format!("solidmailer.identity.v1:{owner}:{address}"))
+    )
+}
+
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct User {
     pub id: Uuid,

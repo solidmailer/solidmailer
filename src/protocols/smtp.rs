@@ -368,7 +368,7 @@ fn address_argument<'a>(
     let address = if address.is_empty() && allow_empty {
         String::new()
     } else {
-        config::email(address)?
+        config::transport_email(address)?
     };
     Ok((address, parameters.trim()))
 }

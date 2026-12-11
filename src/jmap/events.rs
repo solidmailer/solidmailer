@@ -1,0 +1,135 @@
+use super::{
+    problem,
+    types::{current, state},
+};
+use crate::{
+    core::App,
+    http::{self, Actor, HttpState, Transport},
+};
+use axum::{
+    extract::{Extension, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, Sse},
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{convert::Infallible, time::Duration};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+const ENTITIES: [&str; 5] = ["Email", "Mailbox", "Thread", "Identity", "EmailSubmission"];
+#[derive(Deserialize)]
+pub(super) struct Parameters {
+    types: Option<String>,
+    closeafter: Option<String>,
+    ping: Option<u64>,
+}
+pub(super) async fn events(
+    State(http): State<HttpState>,
+    actor: Actor,
+    Extension(transport): Extension<Transport>,
+    Query(parameters): Query<Parameters>,
+    headers: HeaderMap,
+) -> Response {
+    let types = parameters.types.unwrap_or("*".into());
+    let types = if types == "*" {
+        ENTITIES.to_vec()
+    } else {
+        let mut selected = Vec::new();
+        for name in types.split(',') {
+            let Some(name) = ENTITIES.iter().find(|value| **value == name).copied() else {
+                return problem(StatusCode::BAD_REQUEST, "invalidArguments");
+            };
+            if !selected.contains(&name) {
+                selected.push(name);
+            }
+        }
+        selected
+    };
+    let close = parameters.closeafter.unwrap_or("no".into());
+    if !matches!(close.as_str(), "no" | "state") {
+        return problem(StatusCode::BAD_REQUEST, "invalidArguments");
+    }
+    let ping = parameters.ping.unwrap_or(30).clamp(30, 300);
+    let rx = http.app.changes.subscribe();
+    struct Stream {
+        http: HttpState,
+        owner: Uuid,
+        rx: broadcast::Receiver<crate::core::ChangeNotice>,
+        headers: HeaderMap,
+        transport: Transport,
+        types: Vec<&'static str>,
+        close: bool,
+        closed: bool,
+        initial: bool,
+        ping: u64,
+        authorize_at: tokio::time::Instant,
+    }
+    let initial = Stream {
+        http,
+        owner: actor.user.id,
+        rx,
+        headers,
+        transport,
+        types,
+        close: close == "state",
+        closed: false,
+        initial: true,
+        ping,
+        authorize_at: tokio::time::Instant::now() + Duration::from_secs(ping),
+    };
+    let stream = futures::stream::unfold(initial, |mut stream| async move {
+        if stream.closed {
+            return None;
+        }
+        loop {
+            if stream.initial {
+                stream.initial = false;
+                let (changed, seq) =
+                    match snapshot(&stream.http.app, stream.owner, &stream.types).await {
+                        Ok(value) => value,
+                        Err(_) => return None,
+                    };
+                stream.closed = stream.close;
+                return Some((Ok::<_,Infallible>(Event::default().event("state").id(format!("{}_{}",stream.owner,seq)).data(json!({"@type":"StateChange","changed":{stream.owner.to_string():changed}}).to_string())),stream));
+            }
+            tokio::select! {
+                notice=stream.rx.recv()=>{
+                    match notice {
+                        Ok(notice) if notice.owner!=stream.owner=>continue,
+                        Err(broadcast::error::RecvError::Closed)=>return None,
+                        _=>{stream.initial=true;continue;}
+                    }
+                }
+                _=tokio::time::sleep_until(stream.authorize_at)=>{
+                    match http::authenticate(&stream.http,&stream.headers,stream.transport.peer.ip()).await {Ok(actor) if actor.user.id==stream.owner=>{},_=>return None}
+                    stream.authorize_at=tokio::time::Instant::now()+Duration::from_secs(stream.ping);
+                    return Some((Ok::<_,Infallible>(Event::default().event("ping").data(json!({"interval":stream.ping}).to_string())),stream));
+                }
+            }
+        }
+    });
+    Sse::new(stream).into_response()
+}
+async fn snapshot(app: &App, owner: Uuid, types: &[&str]) -> anyhow::Result<(Value, i64)> {
+    let mut tx = app.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let sequence: i64 = sqlx::query_scalar("SELECT change_seq FROM users WHERE id=$1 AND active")
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut result = serde_json::Map::new();
+    for entity in types {
+        result.insert(
+            entity.to_string(),
+            state(owner, entity, current(&mut tx, owner, entity).await?).into(),
+        );
+    }
+    tx.commit().await?;
+    Ok((Value::Object(result), sequence))
+}

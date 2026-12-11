@@ -29,7 +29,7 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
             .fetch_one(&pool)
             .await?;
     ensure!(
-        generation == 1,
+        generation == 2,
         "This binary cannot read the database compatibility generation {generation}"
     );
     Ok(pool)

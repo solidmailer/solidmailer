@@ -53,6 +53,7 @@ assert result[0] == "OK" and any(isinstance(item, tuple) and item[1] == raw for 
 assert client.search(None, "UNSEEN")[1] == [b"1"]
 assert client.fetch("1", "BODY[TEXT]<2.7>")[0] == "OK"
 assert client.search(None, "SEEN")[1] == [b"1"]
+assert b"UNSEEN 0" in client.status("INBOX", "(UNSEEN)")[1][0]
 assert client.copy("1", "INBOX")[0] == "OK"
 client.noop()
 assert client.search(None, "ALL")[1] == [b"1 2"]
@@ -118,5 +119,65 @@ pop.dele(1)
 pop.quit()
 client = imap()
 assert client.select()[1] == [b"1"]
+client.logout()
+
+# Preserve APPEND's civil date and numeric offset, including across UTC midnight.
+client = imap()
+assert client.create("Dates/Leaf")[0] == "OK"  # Intermediate hierarchy is created too.
+assert client.append("Dates/Leaf", None, '"10-Dec-2026 23:30:00 -0700"', raw)[0] == "OK"
+assert client.select("Dates/Leaf")[1] == [b"1"]
+assert client.search(None, "ON", "10-Dec-2026")[1] == [b"1"]
+assert client.search(None, "ON", "11-Dec-2026")[1] == [b""]
+assert client.search(None, "SENTON", "10-Dec-2026")[1] == [b""]  # Message has no Date header.
+assert b'10-Dec-2026 23:30:00 -0700' in client.fetch("1", "INTERNALDATE")[1][0]
+client.unselect()
+assert client.rename("Dates", "Renamed-Dates")[0] == "OK"
+assert client.select("Renamed-Dates/Leaf")[1] == [b"1"]
+assert client.fetch("1", "BODY.PEEK[]")[1][0][1] == raw
+client.unselect()
+assert client.delete("Renamed-Dates")[0] == "NO"  # Parent cannot orphan a live child.
+assert client.delete("Renamed-Dates/Leaf")[0] == "OK"
+assert client.delete("Renamed-Dates")[0] == "OK"
+client.logout()
+
+# Changes from a second session must not silently renumber FETCH/SEARCH results.
+one, two = imap(), imap()
+assert one.create("Concurrent")[0] == "OK"
+first = raw.replace(b"A durable message.", b"First message.")
+second = raw.replace(b"A durable message.", b"Second message.")
+assert one.append("Concurrent", None, None, first)[0] == "OK"
+assert one.append("Concurrent", None, None, second)[0] == "OK"
+assert one.select("Concurrent")[1] == [b"2"]
+assert two.select("Concurrent")[1] == [b"2"]
+assert two.store("1", "+FLAGS", "(\\Seen)")[0] == "OK"
+assert one.search(None, "SEEN")[1] == [b"1"]  # No NOOP required to see current flags.
+assert two.store("1", "+FLAGS", "(\\Deleted)")[0] == "OK"
+assert two.expunge()[0] == "OK"
+fetched = one.fetch("2", "BODY.PEEK[]")
+assert any(isinstance(item, tuple) and item[0].startswith(b"2 (") and item[1] == second for item in fetched[1]), fetched
+assert not one.untagged_responses.get("EXPUNGE")
+assert one.search(None, "ALL")[1] == [b"2"]
+assert one.uid("SEARCH", None, "ALL")[1] == [b"2"]
+one.noop()
+assert one.untagged_responses["EXPUNGE"] == [b"1"]
+assert one.search(None, "ALL")[1] == [b"1"]
+assert one.uid("SEARCH", None, "ALL")[1] == [b"2"]
+one.unselect()
+two.unselect()
+assert one.delete("Concurrent")[0] == "OK"
+one.logout()
+two.logout()
+
+# RFC 3501 gives INBOX a special rename: move mail, retain INBOX and its children.
+client = imap()
+assert client.create("INBOX/Child")[0] == "OK"
+assert client.append("INBOX/Child", None, None, raw)[0] == "OK"
+assert client.rename("INBOX", "Saved-Inbox")[0] == "OK"
+assert client.select("INBOX")[1] == [b"0"]
+assert client.select("INBOX/Child")[1] == [b"1"]
+assert client.select("Saved-Inbox")[1] == [b"1"]
+client.unselect()
+assert client.delete("Saved-Inbox")[0] == "OK"
+assert client.delete("INBOX/Child")[0] == "OK"
 client.logout()
 print("SMTP, submission, IMAP and POP3 independent client checks passed")

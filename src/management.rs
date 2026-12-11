@@ -126,7 +126,22 @@ impl App {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
+        let addresses:Vec<String>=sqlx::query_scalar("SELECT email FROM users WHERE id=$1 UNION SELECT address FROM aliases WHERE owner_id=$1").bind(id).fetch_all(&mut *tx).await?;
+        let mut seq = 0;
+        for address in addresses {
+            seq = crate::core::change(
+                &mut tx,
+                id,
+                "Identity",
+                &crate::model::identity_id(id, &address),
+                "updated",
+            )
+            .await?;
+        }
         tx.commit().await?;
+        if seq > 0 {
+            self.notify(id, seq, "Identity");
+        }
         Ok(())
     }
 
@@ -170,17 +185,34 @@ impl App {
             CoreError::NotFound
         );
         ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1 UNION ALL SELECT 1 FROM aliases WHERE address=$1)").bind(&address).fetch_one(&mut *tx).await?,CoreError::Conflict);
+        ensure!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aliases WHERE owner_id=$1")
+                .bind(owner)
+                .fetch_one(&mut *tx)
+                .await?
+                < 255,
+            CoreError::Quota
+        );
         sqlx::query("INSERT INTO aliases(address,owner_id) VALUES($1,$2)")
             .bind(&address)
             .bind(owner)
             .execute(&mut *tx)
             .await?;
+        let seq = crate::core::change(
+            &mut tx,
+            owner,
+            "Identity",
+            &crate::model::identity_id(owner, &address),
+            "created",
+        )
+        .await?;
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'alias.created',$2)")
             .bind(actor.id)
             .bind(address)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.notify(owner, seq, "Identity");
         Ok(())
     }
 
@@ -195,16 +227,40 @@ impl App {
         let address = config::email(address).map_err(crate::core::invalid)?;
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
-        sqlx::query("DELETE FROM aliases WHERE address=$1")
-            .bind(&address)
-            .execute(&mut *tx)
-            .await?;
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("DELETE FROM aliases WHERE address=$1 RETURNING owner_id")
+                .bind(&address)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let notice = if let Some(owner) = owner {
+            sqlx::query("DELETE FROM identity_settings WHERE owner_id=$1 AND address=$2")
+                .bind(owner)
+                .bind(&address)
+                .execute(&mut *tx)
+                .await?;
+            Some((
+                owner,
+                crate::core::change(
+                    &mut tx,
+                    owner,
+                    "Identity",
+                    &crate::model::identity_id(owner, &address),
+                    "destroyed",
+                )
+                .await?,
+            ))
+        } else {
+            None
+        };
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'alias.deleted',$2)")
             .bind(actor.id)
             .bind(address)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if let Some((owner, seq)) = notice {
+            self.notify(owner, seq, "Identity");
+        }
         Ok(())
     }
 

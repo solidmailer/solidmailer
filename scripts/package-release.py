@@ -63,7 +63,7 @@ def main():
         static_elf(binary, TARGETS[target])
         filename = f"solidmailer-v{args.version}-{target}.tar.gz"
         archive = args.output / filename
-        files = [("solidmailer", binary, 0o755), ("LICENSE", REPO / "LICENSE", 0o644), ("release-public-key.pem", REPO / "assets/release-public-key.pem", 0o644)]
+        files = [("solidmailer", binary, 0o755), ("LICENSE", REPO / "LICENSE", 0o644), ("THIRD-PARTY-NOTICES.txt", REPO / "THIRD-PARTY-NOTICES.txt", 0o644), ("release-public-key.pem", REPO / "assets/release-public-key.pem", 0o644)]
         if (REPO / "README.md").is_file():
             files.append(("README.md", REPO / "README.md", 0o644))
         with archive.open("xb") as output:
@@ -84,7 +84,7 @@ def main():
         assets.append({"target": target, "name": filename, "size": archive.stat().st_size, "sha256": digest(archive), "binary_sha256": digest(binary)})
     manifest = args.output / "manifest.json"
     with manifest.open("xb") as output:
-        output.write((json.dumps({"format": 1, "repository": "solidmailer/solidmailer", "version": args.version, "database_schema": 1, "assets": sorted(assets, key=lambda a: a["target"])}, indent=2, sort_keys=True) + "\n").encode())
+        output.write((json.dumps({"format": 1, "repository": "solidmailer/solidmailer", "version": args.version, "database_schema": 2, "assets": sorted(assets, key=lambda a: a["target"])}, indent=2, sort_keys=True) + "\n").encode())
         output.flush()
         os.fsync(output.fileno())
     if args.signing_key:

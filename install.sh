@@ -141,7 +141,7 @@ python3 -I - "$sm_tmp" "$sm_target" "$sm_version" <<'PY'
 import json,re,pathlib,sys
 root=pathlib.Path(sys.argv[1]); data=(root/"manifest.json").read_bytes(); assert len(data)<=65536
 m=json.loads(data); assert set(m)=={"format","repository","version","database_schema","assets"}
-assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"]==1
+assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"]==2
 v=m["version"]; assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",v)
 assert sys.argv[3] in ("latest",v),"Requested version and signed manifest disagree"
 assert 1<=len(m["assets"])<=4
@@ -188,8 +188,8 @@ import tarfile,pathlib,sys,hashlib,os
 source=pathlib.Path(sys.argv[1]); dest=pathlib.Path(sys.argv[2]); seen=set()
 with tarfile.open(source/"release.tar.gz",mode="r|gz") as archive:
     for entry in archive:
-        assert entry.name in ("solidmailer","LICENSE","README.md","release-public-key.pem") and entry.name not in seen and entry.isfile(),"Unsafe archive member"
-        seen.add(entry.name); limit=256*1024**2 if entry.name=="solidmailer" else 1024**2
+        assert entry.name in ("solidmailer","LICENSE","THIRD-PARTY-NOTICES.txt","README.md","release-public-key.pem") and entry.name not in seen and entry.isfile(),"Unsafe archive member"
+        seen.add(entry.name); limit=256*1024**2 if entry.name=="solidmailer" else 16*1024**2 if entry.name=="THIRD-PARTY-NOTICES.txt" else 1024**2
         assert 0<=entry.size<=limit,"Oversized archive member"
         stream=archive.extractfile(entry); assert stream is not None
         with (dest/entry.name).open("xb") as output:
@@ -197,7 +197,7 @@ with tarfile.open(source/"release.tar.gz",mode="r|gz") as archive:
             while chunk:=stream.read(65536):
                 total+=len(chunk); assert total<=limit; output.write(chunk)
             assert total==entry.size; output.flush(); os.fsync(output.fileno())
-assert {"solidmailer","LICENSE"}<=seen,"Incomplete release archive"
+assert {"solidmailer","LICENSE","THIRD-PARTY-NOTICES.txt"}<=seen,"Incomplete release archive"
 digest=hashlib.sha256()
 with (dest/"solidmailer").open("rb") as stream:
     for chunk in iter(lambda:stream.read(65536),b""): digest.update(chunk)
