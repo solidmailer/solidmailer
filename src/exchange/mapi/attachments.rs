@@ -27,6 +27,7 @@ pub(super) struct Source {
 pub(super) struct Loaded {
     raw: Vec<u8>,
     root: messages::Message,
+    metadata: Option<(Uuid, Option<serde_json::Value>)>,
     _cpu: OwnedSemaphorePermit,
     _transfer: OwnedSemaphorePermit,
 }
@@ -36,6 +37,9 @@ impl Loaded {
         app: &App,
         owner: Uuid,
     ) -> Result<(Uuid, Option<serde_json::Value>)> {
+        if let Some(metadata) = &self.metadata {
+            return Ok(metadata.clone());
+        }
         Ok(sqlx::query_as("SELECT public_id,properties->'mapiAttachments' FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted").bind(owner).bind(self.root.id).fetch_optional(&app.pool).await?.unwrap_or((self.root.id, None)))
     }
     pub async fn run<T: Send + 'static>(
@@ -63,19 +67,71 @@ pub(super) async fn validate(app: &App, user: &User, source: Source) -> Result<(
     Ok(())
 }
 pub(super) async fn load(app: &App, user: &User, source: Source) -> Result<Loaded> {
-    load_inner(app, user, source, false).await
+    load_inner(
+        app,
+        user,
+        source.folder,
+        source.mid,
+        Some(source.blob),
+        false,
+    )
+    .await
 }
 pub(super) async fn load_full(app: &App, user: &User, source: Source) -> Result<Loaded> {
-    load_inner(app, user, source, true).await
+    load_inner(
+        app,
+        user,
+        source.folder,
+        source.mid,
+        Some(source.blob),
+        true,
+    )
+    .await
 }
-async fn load_inner(app: &App, user: &User, source: Source, full: bool) -> Result<Loaded> {
+pub(super) async fn load_current(
+    app: &App,
+    user: &User,
+    folder: u64,
+    mid: u64,
+) -> Result<(Source, Loaded)> {
+    let loaded = load_inner(app, user, folder, mid, None, true).await?;
+    Ok((
+        Source {
+            folder,
+            mid,
+            blob: loaded.root.blob_id,
+            message: 0,
+        },
+        loaded,
+    ))
+}
+async fn load_inner(
+    app: &App,
+    user: &User,
+    folder: u64,
+    mid: u64,
+    expected: Option<Uuid>,
+    full: bool,
+) -> Result<Loaded> {
     let mut connection = app.pool.acquire().await?;
     if full {
         connection.close_on_drop();
     }
     let mut tx = connection.begin().await?;
-    let mut item = messages::open(&mut tx, user.id, source.folder, source.mid).await?;
-    ensure!(item.blob_id == source.blob, Failure(0x80040109));
+    let snapshot = expected.is_none();
+    if snapshot {
+        // A lazy message-list item has no pre-existing version-bound handle.
+        // Capture MIME, flags and protected child metadata in one MVCC view;
+        // concurrent saves must not look like disappearance or mix versions.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut item = messages::open(&mut tx, user.id, folder, mid).await?;
+    ensure!(
+        expected.is_none_or(|blob| item.blob_id == blob),
+        Failure(0x80040109)
+    );
     let transfer = app
         .transfer_slots
         .clone()
@@ -85,12 +141,27 @@ async fn load_inner(app: &App, user: &User, source: Source, full: bool) -> Resul
     if full {
         item.expand(&mut tx, user.id).await?;
     }
+    let metadata = if snapshot {
+        Some(sqlx::query_as("SELECT public_id,properties->'mapiAttachments' FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
+            .bind(user.id).bind(item.id).fetch_optional(&mut *tx).await?.unwrap_or((item.id,None)))
+    } else {
+        None
+    };
+    let raw = if snapshot {
+        Some(messages::raw_on(&mut tx, user.id, item.id, mid, item.blob_id).await?)
+    } else {
+        None
+    };
     tx.commit().await?;
     drop(connection);
-    let raw = messages::raw(app, user.id, item.id, source.mid, source.blob).await?;
+    let raw = match raw {
+        Some(raw) => raw,
+        None => messages::raw(app, user.id, item.id, mid, item.blob_id).await?,
+    };
     Ok(Loaded {
         raw,
         root: item,
+        metadata,
         _cpu: cpu,
         _transfer: transfer,
     })

@@ -47,6 +47,290 @@ pub(super) struct Download {
     source: Option<Source>,
     folder: Option<u64>,
 }
+#[derive(Clone)]
+pub(super) enum Cursor {
+    Snapshot {
+        download: Arc<Download>,
+        position: u64,
+    },
+    Messages {
+        sequence: Arc<Sequence>,
+        next: u64,
+        current: Option<(Arc<Download>, u64)>,
+    },
+}
+pub(super) struct Portion {
+    pub status: u16,
+    pub progress: u16,
+    pub total: u16,
+    pub bytes: Vec<u8>,
+}
+impl Cursor {
+    pub fn snapshot(download: Arc<Download>) -> Self {
+        Self::Snapshot {
+            download,
+            position: 0,
+        }
+    }
+    pub fn messages(sequence: Arc<Sequence>) -> Self {
+        Self::Messages {
+            sequence,
+            next: 0,
+            current: None,
+        }
+    }
+    pub async fn buffer(&mut self, app: &App, user: &User, count: usize) -> Result<Portion> {
+        match self {
+            Self::Snapshot { download, position } => {
+                let bytes = download.read(app, user, *position, count).await?;
+                *position += bytes.len() as u64;
+                let done = *position == download.data.length;
+                Ok(Portion {
+                    status: if done {
+                        3
+                    } else if bytes.is_empty() {
+                        2
+                    } else {
+                        1
+                    },
+                    progress: if done {
+                        u16::MAX
+                    } else {
+                        ((u128::from(*position) * u128::from(u16::MAX))
+                            / u128::from(download.data.length.max(1)))
+                            as u16
+                    },
+                    total: u16::MAX,
+                    bytes,
+                })
+            }
+            Self::Messages {
+                sequence,
+                next,
+                current,
+            } => {
+                sequence.validate(app, user).await?;
+                let total = sequence.targets.length / 8;
+                if *next == total {
+                    return Ok(Portion {
+                        status: 3,
+                        progress: total as u16,
+                        total: total as u16,
+                        bytes: Vec::new(),
+                    });
+                }
+                // A zero-size probe must not materialize an entire message.
+                if current.is_none() && count == 0 {
+                    return Ok(Portion {
+                        status: 2,
+                        progress: *next as u16,
+                        total: total as u16,
+                        bytes: Vec::new(),
+                    });
+                }
+                if current.is_none() {
+                    *current = Some((sequence.generate(app, user, *next).await?, 0));
+                }
+                let (download, position) = current.as_mut().expect("generated transfer file");
+                // The whole immutable item was authorized and captured before
+                // its first byte. Finish that snapshot even if its MIME is
+                // replaced or expunged midway; never splice a new version into
+                // the middle of a variable value. Account authorization is
+                // still checked by every Execute and folder validation above.
+                let bytes = download
+                    .data
+                    .read_fx(app, download.index.clone(), *position, count)
+                    .await?;
+                *position += bytes.len() as u64;
+                if *position == download.data.length {
+                    *current = None;
+                    *next += 1;
+                }
+                Ok(Portion {
+                    status: if *next == total {
+                        3
+                    } else if bytes.is_empty() {
+                        2
+                    } else {
+                        1
+                    },
+                    progress: *next as u16,
+                    total: total as u16,
+                    bytes,
+                })
+            }
+        }
+    }
+}
+pub(super) struct Sequence {
+    targets: Arc<streams::Buffer>,
+    folder: u64,
+    options: u8,
+    flags: u8,
+    codepage: u32,
+}
+impl Sequence {
+    pub async fn create(
+        app: &App,
+        user: &User,
+        folder: u64,
+        ids: &[u64],
+        flags: u8,
+        options: u8,
+        codepage: u32,
+    ) -> Result<Arc<Self>> {
+        ensure!(!ids.is_empty() && ids.len() <= 8192, Failure(0x80070057));
+        ensure!(flags & !0x37 == 0, Failure(0x80070057));
+        Encoder::new(std::io::sink(), std::io::sink(), options, codepage)?;
+        let counters = ids
+            .iter()
+            .map(|mid| identifiers::counter(*mid).map_err(|_| CoreError::NotFound.into()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut tx = app.pool.begin().await?;
+        crate::core::lock_owner(&mut tx, user.id).await?;
+        ensure!(
+            super::store::exists(&mut tx, user.id, folder).await?,
+            CoreError::NotFound
+        );
+        let mailbox = messages::mailbox(&mut tx, user.id, folder).await?;
+        let valid:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM unnest($3::bigint[]) requested(mid) LEFT JOIN mailbox_messages mm ON mm.owner_id=$1 AND mm.mailbox_id=$2 AND mm.mapi_id=requested.mid WHERE mm.mapi_id IS NULL)")
+            .bind(user.id).bind(mailbox).bind(counters).fetch_one(&mut *tx).await?;
+        ensure!(valid, CoreError::NotFound);
+        tx.commit().await?;
+        app.mapi_sessions.collect()?;
+        let admission = app.mapi_sessions.streams.admit(user.id)?;
+        let cpu = app.cpu_permit()?;
+        let directory = app.config.data_dir.clone();
+        let ids = ids.to_vec();
+        let targets = tokio::task::spawn_blocking(move || -> Result<_> {
+            let _cpu = cpu;
+            let mut out = BufWriter::with_capacity(8192, admission.file(&directory)?);
+            for id in ids {
+                out.write_all(&id.to_le_bytes())
+                    .map_err(streams::stream_error)?;
+            }
+            out.flush().map_err(streams::stream_error)?;
+            Ok(Arc::new(
+                out.into_inner()
+                    .map_err(|e| streams::stream_error(e.into_error()))?
+                    .finish(),
+            ))
+        })
+        .await??;
+        Ok(Arc::new(Self {
+            targets,
+            folder,
+            flags,
+            options,
+            codepage,
+        }))
+    }
+    async fn validate(&self, app: &App, user: &User) -> Result<()> {
+        let mut tx = app.pool.begin().await?;
+        ensure!(
+            super::store::exists(&mut tx, user.id, self.folder).await?,
+            CoreError::NotFound
+        );
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn generate(&self, app: &App, user: &User, index: u64) -> Result<Arc<Download>> {
+        let value = self.targets.read(app, index * 8, 8).await?;
+        ensure!(value.len() == 8, "truncated FastTransfer message list");
+        let mid = u64::from_le_bytes(value.try_into().unwrap());
+        match self.message(app, user, mid).await {
+            Ok(download) => Ok(download),
+            Err(error) if self.options & 4 != 0 && recoverable(&error) => {
+                self.validate(app, user).await?;
+                let code = if let Some(error) = error.downcast_ref::<Failure>() {
+                    error.0
+                } else if matches!(
+                    crate::core::classify_error(&error),
+                    Some(CoreError::Forbidden | CoreError::Unauthorized)
+                ) {
+                    0x80070005
+                } else {
+                    0x8004010f
+                };
+                let admission = app.mapi_sessions.streams.admit(user.id)?;
+                let index_admission = app.mapi_sessions.streams.admit(user.id)?;
+                let directory = app.config.data_dir.clone();
+                let cpu = app.cpu_permit()?;
+                tokio::task::spawn_blocking(move || {
+                    let _cpu = cpu;
+                    let mut out = Encoder::new(
+                        BufWriter::new(admission.file(&directory)?),
+                        BufWriter::new(index_admission.file(&directory)?),
+                        9,
+                        1252,
+                    )?;
+                    out.property(0x400f0003, &Value::Int(code))?;
+                    finish(out, None, None)
+                })
+                .await?
+            }
+            Err(error) => Err(error),
+        }
+    }
+    async fn message(&self, app: &App, user: &User, mid: u64) -> Result<Arc<Download>> {
+        let admission = app.mapi_sessions.streams.admit(user.id)?;
+        let index_admission = app.mapi_sessions.streams.admit(user.id)?;
+        let (source, loaded) = attachments::load_current(app, user, self.folder, mid).await?;
+        let (record_root, metadata) = loaded.metadata(app, user.id).await?;
+        let owner = user.id;
+        let directory = app.config.data_dir.clone();
+        let options = self.options;
+        let codepage = self.codepage;
+        let flags = self.flags;
+        loaded
+            .run(move |raw, root| {
+                let parsed = crate::mail::parsed(raw)?;
+                let message = attachments::message(&parsed, source)?;
+                let mut out = Encoder::new(
+                    BufWriter::with_capacity(65536, admission.file(&directory)?),
+                    BufWriter::with_capacity(8192, index_admission.file(&directory)?),
+                    options,
+                    codepage,
+                )?;
+                out.marker(0x400c0003)?;
+                out.property(0x674a0014, &Value::Long(mid))?;
+                let mut props = root.properties(owner)?;
+                let original = props.value(0x0fff0102, true).and_then(|(_, value)| {
+                    if let Value::Binary(value) = value {
+                        Some(value.clone())
+                    } else {
+                        None
+                    }
+                });
+                props.remove(0x0fff);
+                if flags & 0x20 != 0 {
+                    if let Some(original) = original {
+                        props.put(0x3a12, Value::Binary(original));
+                    }
+                }
+                let mut render = Render {
+                    out: &mut out,
+                    owner,
+                    root,
+                    record_root,
+                    metadata: metadata.as_ref(),
+                    change_metadata: flags & 0x20 != 0,
+                };
+                render.message_properties(source, root, message, &Selection::all(), 0, props)?;
+                out.marker(0x400d0003)?;
+                finish(out, Some(source), None)
+            })
+            .await
+    }
+}
+fn recoverable(error: &anyhow::Error) -> bool {
+    matches!(
+        crate::core::classify_error(error),
+        Some(CoreError::NotFound | CoreError::Forbidden)
+    ) || error
+        .downcast_ref::<Failure>()
+        .is_some_and(|error| matches!(error.0, 0x80040109 | 0x80040102 | 0x8007000e))
+}
 impl Download {
     pub async fn read(&self, app: &App, user: &User, offset: u64, count: usize) -> Result<Vec<u8>> {
         if let Some(source) = self.source {
@@ -164,6 +448,7 @@ pub(super) async fn open(
                         root,
                         record_root,
                         metadata: metadata.as_ref(),
+                        change_metadata: true,
                     };
                     if let Some(number) = attachment {
                         render.attachment(
@@ -222,6 +507,7 @@ pub(super) async fn open(
                             root,
                             record_root,
                             metadata: metadata.as_ref(),
+                            change_metadata: true,
                         };
                         render.embedded(source, nested, 0)?;
                         finish(out, Some(source), None)
@@ -318,6 +604,7 @@ struct Render<'a, W, I> {
     root: &'a messages::Message,
     record_root: Uuid,
     metadata: Option<&'a Json>,
+    change_metadata: bool,
 }
 impl<W: Write, I: Write> Render<'_, W, I> {
     fn message(
@@ -328,8 +615,32 @@ impl<W: Write, I: Write> Render<'_, W, I> {
         selection: &Selection,
         depth: usize,
     ) -> Result<()> {
+        self.message_properties(
+            source,
+            item,
+            message,
+            selection,
+            depth,
+            item.properties(self.owner)?,
+        )
+    }
+    fn message_properties(
+        &mut self,
+        source: Source,
+        item: &messages::Message,
+        message: MessageRef<'_>,
+        selection: &Selection,
+        depth: usize,
+        mut props: Properties,
+    ) -> Result<()> {
         ensure!(depth <= 32, CoreError::Quota);
-        let mut props = item.properties(self.owner)?;
+        // Unlike root property filters, SendEntryId affects all messages in
+        // the operation, including messages nested inside attachments.
+        if !self.change_metadata {
+            for id in [0x65e0, 0x65e2, 0x3008, 0x65e3, 0x3a12] {
+                props.remove(id);
+            }
+        }
         if source.message != 0 {
             // Embedded messages are subobjects, with no standalone folder
             // entry or transmittable store identity. In particular a purely

@@ -12,8 +12,8 @@ MARKERS = {0x40000003, 0x40010003, 0x40020003, 0x40030003, 0x40040003,
            0x400e0003, 0x40100003}
 
 
-def decode(data, cuts=()):
-    offset, result, atoms = 0, [], []
+def decode(data, cuts=(), message_list=False):
+    offset, result, atoms, expect_mid = 0, [], [], False
 
     def atom(size):
         nonlocal offset
@@ -26,12 +26,18 @@ def decode(data, cuts=()):
 
     while offset < len(data):
         tag = atom(4)
+        mandatory_mid = expect_mid
+        if expect_mid:
+            assert tag == 0x674a0014, "messageList MID was missing or out of position"
+            expect_mid = False
         if tag in MARKERS:
+            if message_list and tag in (0x400c0003, 0x40100003):
+                expect_mid = True
             result.append((tag, None))
             continue
         kind = tag & 0xffff
         assert tag >> 16 < 0x8000, "named property was missing its descriptor"
-        assert not 0x6600 <= tag >> 16 <= 0x67ff, "internal property leaked into transfer"
+        assert not 0x6600 <= tag >> 16 <= 0x67ff or mandatory_mid, "internal property leaked into transfer"
         if kind in (3, 0xa):
             value = atom(4)
         elif kind in (0x14, 0x40):
@@ -52,6 +58,7 @@ def decode(data, cuts=()):
                 assert value.endswith(b"\0")
                 value = value[:-1].decode("cp1252")
         result.append((tag, value))
+    assert not expect_mid
     atoms.sort()
     cursor = 0
     for cut in sorted(cuts):
@@ -132,7 +139,7 @@ def run(port, fixture, tls, Client, path, connect, logon):
         assert response == bytes([tag, 1]) + b"\0" * 4, response.hex()
         return handles[1]
 
-    def download(handle, small=False):
+    def download(handle, small=False, steps=65535, message_list=False):
         data, cuts, previous = bytearray(), [], 0
         sizes = itertools.cycle([1, 2, 3, 5, 7, 13, 4093, 8179, 0xbabe] if small else [0xbabe])
         for _ in range(500):
@@ -141,7 +148,7 @@ def run(port, fixture, tls, Client, path, connect, logon):
             _, reply, _ = client.rops(call + b"\x7b\0\1", [handle, store])
             assert reply[:6] == b"\x4e\0" + b"\0" * 4, reply[:15].hex()
             status, progress, total, reserved, length = struct.unpack_from("<HHHBH", reply, 6)
-            assert reserved == 0 and status in (1, 2, 3) and previous <= progress <= total
+            assert reserved == 0 and status in (1, 2, 3) and previous <= progress <= total == steps
             previous = progress
             assert reply[15 + length:] == b"\x7b\1" + b"\0" * 8, "GetBuffer swallowed the later ROP"
             assert length <= (32768 if size == 0xbabe else size)
@@ -153,8 +160,8 @@ def run(port, fixture, tls, Client, path, connect, logon):
                 break
         else:
             raise AssertionError("FastTransfer did not finish")
-        assert client.rops(b"\x4e\0\0\0\0", [handle])[1] == b"\x4e\0" + b"\0" * 4 + struct.pack("<HHHBH", 3, 65535, 65535, 0, 0)
-        return decode(bytes(data), cuts)
+        assert client.rops(b"\x4e\0\0\0\0", [handle])[1] == b"\x4e\0" + b"\0" * 4 + struct.pack("<HHHBH", 3, steps, steps, 0, 0)
+        return decode(bytes(data), cuts, message_list=message_list)
 
     handle = configure()
     _, short, _ = client.rops(b"\x4e\0\0\0\x80\x7b\0\1", [handle, store], maximum=44)
@@ -168,6 +175,26 @@ def run(port, fixture, tls, Client, path, connect, logon):
     assert [tag for tag, _ in values].count(0x40000003) == 3
     assert [tag for tag, _ in values].count(0x40010003) == 1
     assert (0x3003001f, "reader@example.test") in values
+    client.rops(b"\1\0\0", [handle])
+
+    # Operation flags apply to embedded messages too. Recipient directory IDs
+    # and attachment timestamps retain their own ordinary property semantics.
+    list_request = b"\x4b\0\0\1" + struct.pack("<HQBB", 1, mid, 0x10, 9)
+    _, response, handles = client.rops(list_request, [inbox, 0xffffffff])
+    assert response == b"\x4b\1" + b"\0" * 4
+    handle = handles[1]
+    values = download(handle, steps=1, message_list=True)
+    starts = {0x400c0003: "message", 0x40000003: "attachment", 0x40010003: "embedded", 0x40030003: "recipient"}
+    ends = {0x400d0003: "message", 0x400e0003: "attachment", 0x40020003: "embedded", 0x40040003: "recipient"}
+    stack = []
+    for tag, _ in values:
+        if tag in starts:
+            stack.append(starts[tag])
+        elif tag in ends:
+            assert stack.pop() == ends[tag]
+        elif stack[-1] in ("message", "embedded"):
+            assert tag not in (0x65e00102, 0x65e20102, 0x65e30102, 0x30080040, 0x3a120102, 0x0fff0102)
+    assert not stack and (0x37010102, payload) in values and (0x37010102, deep_payload) in values
     client.rops(b"\1\0\0", [handle])
 
     # Root filters never propagate to descendants. A request for just recipients

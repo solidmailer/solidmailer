@@ -37,8 +37,7 @@ pub(super) struct Context {
 pub(super) enum Object {
     FastTransfer {
         logon: u8,
-        download: Arc<super::fast_transfer::Download>,
-        position: u64,
+        cursor: super::fast_transfer::Cursor,
         error: Option<u32>,
         version: Option<[u16; 3]>,
     },

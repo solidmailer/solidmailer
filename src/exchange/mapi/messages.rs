@@ -9,7 +9,7 @@ use crate::core::CoreError;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::Value as Json;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -89,8 +89,19 @@ pub(super) async fn raw(
     // Drop must close, not drain a canceled large DataRow after its caller's
     // transfer admission is released.
     connection.close_on_drop();
+    raw_on(&mut connection, owner, id, mid, blob).await
+}
+/// A large DataRow requires a connection that hard-closes on cancellation.
+/// The caller may use this inside the read-only capture transaction.
+pub(super) async fn raw_on(
+    connection: &mut PgConnection,
+    owner: Uuid,
+    id: Uuid,
+    mid: u64,
+    blob: Uuid,
+) -> Result<Vec<u8>> {
     let value=sqlx::query_scalar("SELECT b.raw FROM messages m JOIN blobs b ON b.id=m.blob_id WHERE m.owner_id=$1 AND m.id=$2 AND m.blob_id=$4 AND EXISTS(SELECT 1 FROM mailbox_messages mm WHERE mm.owner_id=$1 AND mm.message_id=m.id AND mm.mapi_id=$3)")
-        .bind(owner).bind(id).bind(identifiers::counter(mid)?).bind(blob).fetch_optional(&mut *connection).await?.ok_or(CoreError::NotFound)?;
+        .bind(owner).bind(id).bind(identifiers::counter(mid)?).bind(blob).fetch_optional(connection).await?.ok_or(CoreError::NotFound)?;
     Ok(value)
 }
 pub(super) async fn batch(

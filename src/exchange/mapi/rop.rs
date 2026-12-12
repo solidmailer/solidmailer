@@ -38,6 +38,12 @@ fn failure_code(error: &anyhow::Error) -> u32 {
     }
 }
 enum Operation {
+    CopyMessages {
+        output: u8,
+        ids: Vec<u64>,
+        flags: u8,
+        options: u8,
+    },
     FastTransfer {
         output: u8,
         level: u8,
@@ -220,6 +226,7 @@ impl Request {
             return response;
         }
         if let Operation::Open { output, .. }
+        | Operation::CopyMessages { output, .. }
         | Operation::FastTransfer { output, .. }
         | Operation::RegisterNotification { output, .. }
         | Operation::Hierarchy { output, .. }
@@ -240,7 +247,9 @@ impl Request {
     }
     fn reserved_response(&self) -> usize {
         match &self.op {
-            Operation::FastTransfer { .. } | Operation::TellVersion { .. } => 6,
+            Operation::FastTransfer { .. }
+            | Operation::CopyMessages { .. }
+            | Operation::TellVersion { .. } => 6,
             Operation::TransferBuffer { count } => 15 + usize::from(*count > 0),
             Operation::Release => 0,
             Operation::RegisterNotification { .. } => 6,
@@ -313,6 +322,18 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
         let logon = rops.byte()?;
         let mut index = rops.byte()?;
         let op = match tag {
+            0x4b => {
+                let output = rops.byte()?;
+                let count = rops.u16()? as usize;
+                ensure!(count <= 8192, Fault(9));
+                let ids = (0..count).map(|_| rops.u64()).collect::<Result<Vec<_>>>()?;
+                Operation::CopyMessages {
+                    output,
+                    ids,
+                    flags: rops.byte()?,
+                    options: rops.byte()?,
+                }
+            }
             0x4d | 0x69 => {
                 let output = rops.byte()?;
                 let level = rops.byte()?;
@@ -1078,6 +1099,34 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::CopyMessages {
+            output,
+            ids,
+            flags,
+            options,
+        } => {
+            let Object::Folder { id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x80040108).into());
+            };
+            let folder = *id;
+            context.can_allocate()?;
+            let sequence = fast_transfer::Sequence::create(
+                app,
+                user,
+                folder,
+                ids,
+                *flags,
+                *options,
+                context.codepage,
+            )
+            .await?;
+            handles[*output as usize] = context.allocate(Object::FastTransfer {
+                logon: request.logon,
+                cursor: fast_transfer::Cursor::messages(sequence),
+                error: None,
+                version: None,
+            })?;
+        }
         Operation::FastTransfer {
             output,
             level,
@@ -1120,8 +1169,7 @@ async fn single(
             .await?;
             handles[*output as usize] = context.allocate(Object::FastTransfer {
                 logon: request.logon,
-                download,
-                position: 0,
+                cursor: fast_transfer::Cursor::snapshot(download),
                 error: None,
                 version: None,
             })?;
@@ -1142,21 +1190,16 @@ async fn single(
             }
         }
         Operation::TransferBuffer { count } => {
-            let (download, position, error) = match object(context, handles, request)? {
-                Object::FastTransfer {
-                    download,
-                    position,
-                    error,
-                    ..
-                } => (download.clone(), *position, *error),
+            let (mut cursor, error) = match object(context, handles, request)? {
+                Object::FastTransfer { cursor, error, .. } => (cursor.clone(), *error),
                 _ => return Err(Failure(0x80040108).into()),
             };
             if let Some(code) = error {
                 return Err(Failure(code).into());
             }
             let maximum = usize::from(*count).min(out.remaining().saturating_sub(9));
-            let bytes = match download.read(app, user, position, maximum).await {
-                Ok(bytes) => bytes,
+            let portion = match cursor.buffer(app, user, maximum).await {
+                Ok(portion) => portion,
                 Err(error) => {
                     if let Some(Object::FastTransfer { error: stored, .. }) =
                         context.handles.get_mut(&handles[request.index as usize])
@@ -1166,29 +1209,16 @@ async fn single(
                     return Err(error);
                 }
             };
-            let next = position + bytes.len() as u64;
-            let done = next == download.data.length;
-            out.u16(if done {
-                3
-            } else if bytes.is_empty() {
-                2
-            } else {
-                1
-            })?;
-            out.u16(if done {
-                u16::MAX
-            } else {
-                ((u128::from(next) * u128::from(u16::MAX))
-                    / u128::from(download.data.length.max(1))) as u16
-            })?;
-            out.u16(u16::MAX)?;
+            out.u16(portion.status)?;
+            out.u16(portion.progress)?;
+            out.u16(portion.total)?;
             out.byte(0)?;
-            out.u16(bytes.len() as u16)?;
-            out.raw(&bytes)?;
-            if let Some(Object::FastTransfer { position, .. }) =
+            out.u16(portion.bytes.len() as u16)?;
+            out.raw(&portion.bytes)?;
+            if let Some(Object::FastTransfer { cursor: stored, .. }) =
                 context.handles.get_mut(&handles[request.index as usize])
             {
-                *position = next;
+                *stored = cursor;
             }
         }
         Operation::RegisterNotification {

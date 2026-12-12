@@ -33,7 +33,7 @@ body search index retains the first 8 MiB of normalized text.
 | MAPI editing | 16 message editors per account and 64 globally; 128 KiB scalar edits; retained editing metadata shares 2 MiB per account and 8 MiB globally |
 | MAPI writable attachments | 128 per message; 512 KiB of attachment layout metadata; child saves share message editing and stream budgets |
 | MAPI stream files | 32 files and 256 MiB per account; 256 files and 512 MiB globally; binary streams are bounded by the configured message size |
-| MAPI FastTransfer downloads | 32 KiB data per ROP; each download uses two admitted stream files for data and lexical boundaries, with no retained in-memory atom index; nesting is limited to 32 levels |
+| MAPI FastTransfer downloads | 32 KiB data per ROP; an item uses two admitted stream files for data and lexical boundaries, with no retained in-memory atom index; a message list adds one admitted target-ID file and retains at most one item pair; nesting is limited to 32 levels |
 | Submission | 100 recipients per message |
 | Temporary uploads | 256 grants per account and four configured message sizes; grants expire after 24 hours |
 | Queue | 10,000 pending and 100,000 retained items per sender; 100,000 pending globally |

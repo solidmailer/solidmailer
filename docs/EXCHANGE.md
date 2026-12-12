@@ -74,8 +74,15 @@ attachment bytes use admitted temporary files; a second admitted file preserves
 lexical boundaries across response chunks. Property filters apply to the root,
 while recipient and attachment children keep their own complete projections.
 Editable attachments include private property and byte changes without saving
-them; existing transfers retain their captured values. Unsaved message-level
-edits, recursive folder downloads, CopyMessages and incremental synchronization
+them; existing transfers retain their captured values. CopyMessages downloads
+requested messages in order, capturing one item at a time and releasing its
+transfer files before the next item. Its MIME and protected transfer metadata
+come from the same database snapshot. Its entry-ID flag controls change metadata
+and the original EntryID. A captured item finishes consistently across later
+edits or deletion; subsequent items are resolved when reached. RecoverMode emits
+an explicit warning for a missing or inaccessible item and continues with the
+next item; without recovery the failure terminates that context. Unsaved
+message-level edits, recursive folder downloads and incremental synchronization
 remain release work and return explicit errors where unsupported.
 Per-message and folder-level read/unread operations share native flags and the
 EWS/EAS membership journal. They preserve the content change key, change number

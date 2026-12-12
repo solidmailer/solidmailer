@@ -2318,6 +2318,12 @@ async fn native_fast_transfer_preserves_atoms_full_values_and_subobject_filters(
     exchange_clients_mode(1, "fast-transfer").await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies lazy native message-list transfer under file admission"]
+async fn native_fast_transfer_sequences_are_lazy_ordered_and_recover_individual_failures() {
+    exchange_clients_mode(1, "fx-sequence").await;
+}
+
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
