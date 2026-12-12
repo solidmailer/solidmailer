@@ -48,7 +48,7 @@ pub fn routes() -> Router<HttpState> {
         .route("/jmap/events", get(events::events))
 }
 pub(super) fn session_state(app: &App, user: &User, hostname: &str) -> String {
-    auth::digest(&json!({"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"json":app.max_json_request(),"transfers":app.transfer_capacity,"role":user.role}).to_string())
+    auth::digest(&json!({"sync":user.sync_id,"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"json":app.max_json_request(),"transfers":app.transfer_capacity,"role":user.role}).to_string())
 }
 async fn session(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     let settings = state.app.settings().await?;

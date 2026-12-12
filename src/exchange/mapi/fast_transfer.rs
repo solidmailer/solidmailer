@@ -277,7 +277,7 @@ impl Sequence {
         let index_admission = app.mapi_sessions.streams.admit(user.id)?;
         let (source, loaded) = attachments::load_current(app, user, self.folder, mid).await?;
         let (record_root, metadata) = loaded.metadata(app, user.id).await?;
-        let owner = user.id;
+        let identity = user.into();
         let directory = app.config.data_dir.clone();
         let options = self.options;
         let codepage = self.codepage;
@@ -294,7 +294,7 @@ impl Sequence {
                 )?;
                 out.marker(0x400c0003)?;
                 out.property(0x674a0014, &Value::Long(mid))?;
-                let mut props = root.properties(owner)?;
+                let mut props = root.properties(identity)?;
                 let original = props.value(0x0fff0102, true).and_then(|(_, value)| {
                     if let Value::Binary(value) = value {
                         Some(value.clone())
@@ -310,7 +310,7 @@ impl Sequence {
                 }
                 let mut render = Render {
                     out: &mut out,
-                    owner,
+                    identity,
                     root,
                     record_root,
                     metadata: metadata.as_ref(),
@@ -384,7 +384,7 @@ pub(super) async fn open(
     let admission = app.mapi_sessions.streams.admit(user.id)?;
     let index_admission = app.mapi_sessions.streams.admit(user.id)?;
     let directory = app.config.data_dir.clone();
-    let owner = user.id;
+    let identity = user.into();
     match object {
         Object::Message {
             folder, id, blob, ..
@@ -431,7 +431,7 @@ pub(super) async fn open(
                 ),
             };
             let loaded = attachments::load_full(app, user, source).await?;
-            let (record_root, metadata) = loaded.metadata(app, owner).await?;
+            let (record_root, metadata) = loaded.metadata(app, user.id).await?;
             loaded
                 .run(move |raw, root| {
                     let parsed = crate::mail::parsed(raw)?;
@@ -444,7 +444,7 @@ pub(super) async fn open(
                     )?;
                     let mut render = Render {
                         out: &mut out,
-                        owner,
+                        identity,
                         root,
                         record_root,
                         metadata: metadata.as_ref(),
@@ -483,7 +483,7 @@ pub(super) async fn open(
                     attachment.number,
                 )?;
                 let loaded = attachments::load_full(app, user, source).await?;
-                let (record_root, metadata) = loaded.metadata(app, owner).await?;
+                let (record_root, metadata) = loaded.metadata(app, user.id).await?;
                 let hold = attachment.clone();
                 loaded
                     .run(move |raw, root| {
@@ -503,7 +503,7 @@ pub(super) async fn open(
                         properties(&mut out, &props, &selection, None)?;
                         let mut render = Render {
                             out: &mut out,
-                            owner,
+                            identity,
                             root,
                             record_root,
                             metadata: metadata.as_ref(),
@@ -600,7 +600,7 @@ fn properties<W: Write, I: Write>(
 }
 struct Render<'a, W, I> {
     out: &'a mut Encoder<W, I>,
-    owner: Uuid,
+    identity: identifiers::Identity,
     root: &'a messages::Message,
     record_root: Uuid,
     metadata: Option<&'a Json>,
@@ -621,7 +621,7 @@ impl<W: Write, I: Write> Render<'_, W, I> {
             message,
             selection,
             depth,
-            item.properties(self.owner)?,
+            item.properties(self.identity)?,
         )
     }
     fn message_properties(

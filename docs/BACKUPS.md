@@ -29,6 +29,40 @@ stored application credentials unusable. Set the restored configuration's databa
 URL and data directory for the destination, and restore private file ownership
 to the dedicated `solidmailer` service account with restrictive permissions.
 
+Before starting the restored server, complete recovery with its destination
+configuration:
+
+```sh
+sudo solidmailer --config /etc/solidmailer/config.toml recover
+```
+
+This command refuses to run while solidMailer or another database CLI operation
+is using that database. It verifies the restored application credential key,
+rotates native Exchange replica and address-book namespaces, advances IMAP
+UIDVALIDITY, and invalidates JMAP, DAV, EWS and ActiveSync synchronization state.
+Browser sessions and ActiveSync device state are cleared; accounts, application
+passwords, mailbox data and message IDs are retained. Clients need a fresh sync.
+Ordinary restarts, updates and binary rollbacks preserve these identities;
+`recover` is specifically for a database restored from an older point in time.
+
+Use a correct UTC clock on the destination. The command chooses a nonzero
+32-bit UIDVALIDITY above the restored values and at least the current Unix time.
+Every restored mailbox gets a distinct value; the report's `uid_validity` field
+records the resulting high-water mark, and new mailboxes allocate above it.
+If the source clock moved backward, or a previous recovery issued higher values,
+pass `--uid-validity-floor HIGHEST_PRIOR_VALUE` with that source high-water mark.
+The new value must be greater than every previously issued value for a restored
+mailbox; the command refuses an exhausted 32-bit range. Save its JSON report with
+your private recovery records. IMAP's requirements are described in
+[RFC 9051, section 2.3.1.1](https://www.rfc-editor.org/rfc/rfc9051.html#section-2.3.1.1).
+
+Recovery holds queued deliveries and pending delivery-failure notices because
+recipients may already have received them after the backup was taken. Review
+these in the admin panel or `solidmailer queue list`. Explicitly release each
+desired item using the panel or `solidmailer queue retry QUEUE_ID`. Releasing a
+failed delivery's hold retries its failure notice. New mail sent after recovery
+uses the normal queue.
+
 For configured servers, restore the archived certificate pair through
 `solidmailer --config /etc/solidmailer/config.toml tls import CERTIFICATE_FILE PRIVATE_KEY_FILE`.
 This command installs the pair in the versioned TLS directory. Re-enable automatic

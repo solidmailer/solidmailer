@@ -1,0 +1,115 @@
+//! Offline completion of a PostgreSQL/file restore. Never infer recovery from
+//! ordinary restarts or updates: those must preserve existing client identities.
+use crate::{config::Config, db};
+use anyhow::{Result, ensure};
+use serde::Serialize;
+use sqlx::Connection;
+use std::time::Duration;
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub accounts: u64,
+    pub mailboxes: u64,
+    pub uid_validity: u32,
+    pub held_deliveries: u64,
+    pub revoked_sessions: u64,
+}
+
+/// Call only after restoring into an offline destination. A shared lease on
+/// every application connection excludes recovery while a server/CLI is live.
+/// The caller may supply the last source-server UIDVALIDITY high-water mark,
+/// particularly when recovering after a clock rollback.
+pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Report> {
+    config.validate()?;
+    let mut connection = db::unfenced(config).await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(db::RECOVERY_LOCK)
+        .fetch_one(&mut connection)
+        .await?;
+    ensure!(
+        acquired,
+        "Stop solidMailer and other database CLI operations before completing a restore"
+    );
+    let mut migrations = sqlx::migrate!("./migrations");
+    migrations.set_ignore_missing(true);
+    migrations.run(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+    sqlx::raw_sql("SET LOCAL statement_timeout='5min'; SET LOCAL lock_timeout='10s'")
+        .execute(&mut *tx)
+        .await?;
+    let generation: i32 =
+        sqlx::query_scalar("SELECT database_schema FROM settings WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+    ensure!(
+        generation == 2,
+        "Unsupported database compatibility generation {generation}"
+    );
+    let credential: Option<(uuid::Uuid, uuid::Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT owner_id,id,ntlm_verifier FROM app_passwords WHERE ntlm_verifier IS NOT NULL ORDER BY id LIMIT 1",
+    ).fetch_optional(&mut *tx).await?;
+    if let Some((owner, id, encrypted)) = credential {
+        let key = crate::credentials::Key::existing(&config.data_dir)?;
+        let mut secret = key.open_secret(owner, id, &encrypted)?;
+        secret.fill(0);
+    }
+    let previous: i64 = sqlx::query_scalar("SELECT greatest(COALESCE((SELECT max(uid_validity) FROM mailboxes),0),(SELECT last_value FROM mailboxes_uid_validity_seq))")
+        .fetch_one(&mut *tx).await?;
+    let second = chrono::Utc::now().timestamp();
+    let validity = previous.max(i64::from(validity_floor.unwrap_or(0))) + 1;
+    let validity = validity.max(second);
+    let mailbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM mailboxes")
+        .fetch_one(&mut *tx)
+        .await?;
+    let last_validity = validity + mailbox_count.max(1) - 1;
+    ensure!(
+        last_validity > 0 && last_validity <= i64::from(u32::MAX),
+        "IMAP UIDVALIDITY space is exhausted"
+    );
+    let uid_validity = u32::try_from(last_validity)?;
+    let accounts = sqlx::query("UPDATE users SET sync_identity=gen_random_uuid()")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("UPDATE settings SET nspi_guid=gen_random_uuid(),updated_at=now() WHERE singleton")
+        .execute(&mut *tx)
+        .await?;
+    // Distinct values also prevent a folder renamed into another deleted
+    // folder's name from aliasing that name's previously cached UID tuple.
+    let mailboxes = sqlx::query("WITH recovered AS (SELECT id,row_number() OVER(ORDER BY owner_id,id)-1 ordinal FROM mailboxes) UPDATE mailboxes m SET uid_validity=$1+r.ordinal FROM recovered r WHERE m.id=r.id")
+        .bind(validity)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("SELECT setval('mailboxes_uid_validity_seq',$1,true)")
+        .bind(last_validity)
+        .execute(&mut *tx)
+        .await?;
+    let revoked_sessions = sqlx::query("DELETE FROM sessions")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::raw_sql("DELETE FROM sync_states; DELETE FROM exchange_devices;")
+        .execute(&mut *tx)
+        .await?;
+    let held_deliveries = sqlx::query("UPDATE queue SET recovery_hold=true,lease_until=NULL,lease_token=NULL WHERE status='pending' OR notification_pending")
+        .execute(&mut *tx).await?.rows_affected();
+    sqlx::query("INSERT INTO audit_log(action,target) VALUES('backup.recovery',$1)")
+        .bind(serde_json::json!({"accounts":accounts,"mailboxes":mailboxes,"uidValidity":uid_validity,"heldDeliveries":held_deliveries}).to_string())
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    // Let this wall-clock second pass before releasing the exclusive lease, so
+    // an immediate sequential recovery cannot reuse its timestamp validity.
+    let remaining = (second + 1) * 1000 - chrono::Utc::now().timestamp_millis();
+    if remaining > 0 {
+        tokio::time::sleep(Duration::from_millis(remaining.min(1000) as u64)).await;
+    }
+    connection.close().await?;
+    Ok(Report {
+        accounts,
+        mailboxes,
+        uid_validity,
+        held_deliveries,
+        revoked_sessions,
+    })
+}

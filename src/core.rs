@@ -52,6 +52,9 @@ pub struct ChangeNotice {
 pub struct App {
     pub config: Config,
     pub pool: PgPool,
+    // Pool reaping must never make an idle, live server appear offline to the
+    // recovery CLI. A raw session has no pool lifetime/idle eviction policy.
+    _database_lease: Mutex<sqlx::PgConnection>,
     pub changes: broadcast::Sender<ChangeNotice>,
     pub configured: Notify,
     pub auth_slots: Semaphore,
@@ -84,6 +87,10 @@ impl App {
         let (transfers, memory) = crate::limits::capacities(config.max_message_bytes);
         let long_polls = (config.max_connections / 4).clamp(1, 128);
         std::fs::create_dir_all(&config.data_dir).context("Cannot create data directory")?;
+        let mut database_lease = db::maintenance(&config).await?;
+        sqlx::query("SET idle_session_timeout=0")
+            .execute(&mut database_lease)
+            .await?;
         let pool = db::connect(&config).await?;
         crate::mail_index::initialize(&pool).await?;
         let verifier: Option<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
@@ -109,6 +116,7 @@ impl App {
             snapshot_budget: Arc::new(Semaphore::new(300_000)),
             config,
             pool,
+            _database_lease: Mutex::new(database_lease),
             changes,
             configured: Notify::new(),
             auth_slots: Semaphore::new(4),

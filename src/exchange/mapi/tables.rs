@@ -522,7 +522,7 @@ pub(super) async fn refresh_live(
 }
 
 fn folder_properties(
-    owner: Uuid,
+    identity: identifiers::Identity,
     folder: &Folder,
     depth: u32,
     children: usize,
@@ -537,37 +537,38 @@ fn folder_properties(
     props.put(0x67a4, Value::Long(change));
     props.put(
         0x65e2,
-        Value::Binary(identifiers::long_term(owner, change)?[..22].to_vec()),
+        Value::Binary(identifiers::long_term(identity.replica, change)?[..22].to_vec()),
     );
     props.put(
         0x65e3,
         Value::Binary(
-            super::sync_state::Predecessors::native(owner, folder.change_number)?.encode()?,
+            super::sync_state::Predecessors::native(identity.replica, folder.change_number)?
+                .encode()?,
         ),
     );
     props.put(0x3008, Value::Time(messages::filetime(folder.modified_at)));
     props.put(
         0x65e0,
-        Value::Binary(identifiers::long_term(owner, folder.id)?[..22].to_vec()),
+        Value::Binary(identifiers::long_term(identity.replica, folder.id)?[..22].to_vec()),
     );
     if let Some(parent) = folder.parent {
         props.put(0x6749, Value::Long(parent));
         props.put(
             0x65e1,
-            Value::Binary(identifiers::long_term(owner, parent)?[..22].to_vec()),
+            Value::Binary(identifiers::long_term(identity.replica, parent)?[..22].to_vec()),
         );
         props.put(
             0x0e09,
-            Value::Binary(identifiers::folder_entry(owner, parent)?),
+            Value::Binary(identifiers::folder_entry(identity, parent)?),
         );
     }
     props.put(
         0x0fff,
-        Value::Binary(identifiers::folder_entry(owner, folder.id)?),
+        Value::Binary(identifiers::folder_entry(identity, folder.id)?),
     );
     props.put(
         0x0ff9,
-        Value::Binary(identifiers::long_term(owner, folder.id)?),
+        Value::Binary(identifiers::long_term(identity.replica, folder.id)?),
     );
     props.put(0x0ff6, Value::Binary(folder.id.to_le_bytes().to_vec()));
     props.put(0x674d, Value::Long(folder.id));
@@ -781,7 +782,7 @@ pub(super) async fn query(
         }
         let (total, unread) = counts.get(&folder.source).copied().unwrap_or_default();
         let props = folder_properties(
-            user.id,
+            user.into(),
             folder,
             depth,
             children.get(&folder.id).copied().unwrap_or_default(),
@@ -886,7 +887,7 @@ async fn query_contents(
                 exhausted = true;
                 break;
             }
-            let encoded = message.properties(user.id)?.row(
+            let encoded = message.properties(user.into())?.row(
                 columns,
                 unicode,
                 codepage,

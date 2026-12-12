@@ -280,7 +280,7 @@ async fn synchronize(
     let since = if initial {
         0
     } else {
-        let prefix = format!("urn:solidmailer:sync:{}:{}:", user.id, collection.id);
+        let prefix = format!("urn:solidmailer:sync:{}:{}:", user.sync_id, collection.id);
         let seq: i64 = token
             .strip_prefix(&prefix)
             .ok_or_else(|| precondition(DAV, "valid-sync-token"))?

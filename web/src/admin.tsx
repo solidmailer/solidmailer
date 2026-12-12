@@ -25,6 +25,7 @@ interface QueueItem {
   from: string;
   recipient: string;
   status: string;
+  held: boolean;
   attempts: number;
   error: string | null;
   next_attempt: string;
@@ -364,7 +365,11 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                     <span
                       className={`pill ${item.status === 'delivered' ? 'positive' : item.status === 'failed' ? 'negative' : ''}`}
                     >
-                      {item.status}
+                      {item.held
+                        ? item.status === 'failed'
+                          ? 'failure notice held'
+                          : 'held'
+                        : item.status}
                     </span>
                   </td>
                   <td>{item.attempts}</td>
@@ -375,7 +380,7 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                     {item.error && <small className="queue-error">{item.error}</small>}
                   </td>
                   <td>
-                    {item.status === 'pending' && (
+                    {(item.status === 'pending' || item.held) && (
                       <button
                         className="text-button"
                         onClick={async () => {
@@ -393,7 +398,11 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                           }
                         }}
                       >
-                        Retry now
+                        {item.held
+                          ? item.status === 'failed'
+                            ? 'Release failure notice'
+                            : 'Release hold and retry'
+                          : 'Retry now'}
                       </button>
                     )}
                   </td>

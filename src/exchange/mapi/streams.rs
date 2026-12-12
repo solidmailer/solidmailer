@@ -972,7 +972,7 @@ pub(super) async fn open(
     app.mapi_sessions.collect()?;
     let mut tx = app.pool.begin().await?;
     let mut item = messages::open(&mut tx, user.id, folder, mid).await?;
-    let mut props = item.properties(user.id)?;
+    let mut props = item.properties(user.into())?;
     let needs_raw = matches!(tag >> 16, 0x1000 | 0x1013 | 0x007d);
     if matches!(tag >> 16, 0x1000 | 0x007d) {
         ensure!(matches!(tag as u16, 0x1e | 0x1f), Failure(0x80040102));
@@ -995,7 +995,7 @@ pub(super) async fn open(
             .is_some_and(|(_, value)| matches!(value, Value::TooLarge(_)))
     {
         item.expand(&mut tx, user.id).await?;
-        props = item.properties(user.id)?;
+        props = item.properties(user.into())?;
     }
     tx.commit().await?;
     let raw = if needs_raw {
@@ -1093,14 +1093,14 @@ pub(super) async fn embedded(
     app.mapi_sessions.collect()?;
     let admission = app.mapi_sessions.streams.admit(user.id)?;
     let directory = app.config.data_dir.clone();
-    let owner = user.id;
+    let identity = user.into();
     super::attachments::load(app, user, source)
         .await?
         .run(move |raw, root| {
             let parsed = crate::mail::parsed(raw)?;
             let message = super::attachments::message(&parsed, source)?;
             let item = root.embedded(message, super::identifiers::counter(mid)?);
-            let props = item.embedded_properties(owner, writable)?;
+            let props = item.embedded_properties(identity, writable)?;
             ensure!(props.value(tag, true).is_some(), CoreError::NotFound);
             let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);
             render(&mut out, &props, Some(message.raw()), tag, codepage)?;

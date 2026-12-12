@@ -23,11 +23,11 @@ use uuid::Uuid;
 pub(super) fn option(id: u16) -> bool {
     matches!(id, 0x0e01 | 0x0e0a | 0x6740)
 }
-pub(super) fn valid(owner: Uuid, id: u16, kind: u16, value: &Value) -> bool {
+pub(super) fn valid(identity: identifiers::Identity, id: u16, kind: u16, value: &Value) -> bool {
     match (id, kind, value) {
         (0x0e01, 0xb, Value::Bool(_)) => true,
         (0x0e0a, 0x102, Value::Binary(bytes)) => {
-            identifiers::folder_from_entry(owner, bytes).is_ok()
+            identifiers::folder_from_entry(identity, bytes).is_ok()
         }
         (0x6740, 0xfb, Value::ServerId(bytes)) => server_folder(bytes).is_ok(),
         _ => false,
@@ -42,16 +42,43 @@ fn server_folder(bytes: &[u8]) -> Result<u64> {
     input.finish()?;
     Ok(folder)
 }
-fn values(owner: Uuid, stored: Option<&Json>) -> BTreeMap<u16, Value> {
+fn values(identity: identifiers::Identity, stored: Option<&Json>) -> BTreeMap<u16, Value> {
     let map: BTreeMap<u16, Value> = stored
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     map.into_iter()
-        .filter(|(id, value)| option(*id) && valid(owner, *id, value.kind(), value))
+        .map(|(id, mut value)| {
+            // These are previously validated, server-persisted options, never
+            // new client input. Preserve a draft's custom Sent destination when
+            // recovery rotates the replica namespace of the same mailbox.
+            if id == 0x0e0a {
+                if let Value::Binary(bytes) = &mut value {
+                    if let Some(old) = bytes.get(22..38).and_then(|v| Uuid::from_slice_le(v).ok()) {
+                        if let Ok(folder) = identifiers::folder_from_entry(
+                            identifiers::Identity {
+                                replica: old,
+                                ..identity
+                            },
+                            bytes,
+                        ) {
+                            if let Ok(rebased) = identifiers::folder_entry(identity, folder) {
+                                *bytes = rebased;
+                            }
+                        }
+                    }
+                }
+            }
+            (id, value)
+        })
+        .filter(|(id, value)| option(*id) && valid(identity, *id, value.kind(), value))
         .collect()
 }
-pub(super) fn project(owner: Uuid, props: &mut Properties, state: Option<&Json>) {
-    for (id, value) in values(owner, state.and_then(|s| s.get("options"))) {
+pub(super) fn project(
+    identity: identifiers::Identity,
+    props: &mut Properties,
+    state: Option<&Json>,
+) {
+    for (id, value) in values(identity, state.and_then(|s| s.get("options"))) {
         props.put(id, value);
     }
     if let Some(sent) = state
@@ -78,15 +105,16 @@ pub(super) fn project(owner: Uuid, props: &mut Properties, state: Option<&Json>)
 }
 pub(super) async fn persist(
     tx: &mut Transaction<'_, Postgres>,
-    owner: Uuid,
+    identity: identifiers::Identity,
     id: Uuid,
     changes: &BTreeMap<u16, Value>,
 ) -> Result<()> {
+    let owner = identity.mailbox;
     if !changes.keys().any(|id| option(*id)) {
         return Ok(());
     }
     let stored:Option<Json>=sqlx::query_scalar("SELECT properties->'mapiTransport' FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted").bind(owner).bind(id).fetch_optional(&mut **tx).await?.flatten();
-    let mut options = values(owner, stored.as_ref());
+    let mut options = values(identity, stored.as_ref());
     options.extend(
         changes
             .iter()
@@ -181,11 +209,11 @@ pub(super) async fn submit(
         meta["mapiSubmission"]["submitted"] != true,
         Failure(0x80040102)
     );
-    let options = values(user.id, meta.get("mapiTransport"));
+    let options = values(user.into(), meta.get("mapiTransport"));
     let delete = matches!(options.get(&0x0e01), Some(Value::Bool(true)));
     let mut destination = None;
     if let Some(Value::Binary(bytes)) = options.get(&0x0e0a) {
-        destination = Some(identifiers::folder_from_entry(user.id, bytes)?);
+        destination = Some(identifiers::folder_from_entry(user.into(), bytes)?);
     }
     if let Some(Value::ServerId(bytes)) = options.get(&0x6740) {
         let folder = server_folder(bytes)?;
@@ -299,13 +327,48 @@ pub(super) async fn submit(
 mod tests {
     use super::*;
     #[test]
+    fn recovery_preserves_a_persisted_sent_destination_but_rejects_stale_client_input() {
+        let before = identifiers::Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
+        let after = identifiers::Identity {
+            replica: Uuid::new_v4(),
+            ..before
+        };
+        let folder = identifiers::short(73).unwrap();
+        let old = identifiers::folder_entry(before, folder).unwrap();
+        assert!(!valid(after, 0x0e0a, 0x102, &Value::Binary(old.clone())));
+        let state = json!({"options":BTreeMap::from([(0x0e0au16,Value::Binary(old))])});
+        let mut props = Properties::default();
+        project(after, &mut props, Some(&state));
+        let Some((_, Value::Binary(entry))) = props.value(0x0e0a0102, true) else {
+            panic!("lost the saved Sent destination")
+        };
+        assert_eq!(
+            identifiers::folder_from_entry(after, entry).unwrap(),
+            folder
+        );
+    }
+    #[test]
     fn destinations_and_persisted_options_cannot_override_foreign_objects_or_protected_properties()
     {
-        let owner = Uuid::new_v4();
+        let owner = identifiers::Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
         let folder = identifiers::short(91).unwrap();
         let eid = identifiers::folder_entry(owner, folder).unwrap();
         assert!(valid(owner, 0x0e0a, 0x102, &Value::Binary(eid.clone())));
-        assert!(!valid(Uuid::new_v4(), 0x0e0a, 0x102, &Value::Binary(eid)));
+        assert!(!valid(
+            identifiers::Identity {
+                mailbox: Uuid::new_v4(),
+                ..owner
+            },
+            0x0e0a,
+            0x102,
+            &Value::Binary(eid)
+        ));
         let mut server = vec![1];
         server.extend_from_slice(&folder.to_le_bytes());
         server.extend_from_slice(&[0; 12]);
@@ -318,7 +381,16 @@ mod tests {
             (0x0e01, Value::Bool(true)),
             (
                 0x0e0a,
-                Value::Binary(identifiers::folder_entry(Uuid::new_v4(), folder).unwrap()),
+                Value::Binary(
+                    identifiers::folder_entry(
+                        identifiers::Identity {
+                            mailbox: Uuid::new_v4(),
+                            ..owner
+                        },
+                        folder,
+                    )
+                    .unwrap(),
+                ),
             ),
             (0x0ff7, Value::Int(1)),
             (0x0039, Value::Time(u64::MAX)),

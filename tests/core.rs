@@ -3792,7 +3792,7 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     };
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
-    let (credential, _) = fixture
+    let (credential, password) = fixture
         .app
         .create_app_password(admin.id, "Backup restore verification")
         .await
@@ -3822,6 +3822,60 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         .unwrap();
     let mapi_instance: i64 = sqlx::query_scalar("SELECT mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2 AND mailbox_id=$3")
         .bind(admin.id).bind(id).bind(inbox.id).fetch_one(&fixture.app.pool).await.unwrap();
+    let rename_source = fixture
+        .app
+        .create_mailbox(admin.id, "Recovery A")
+        .await
+        .unwrap();
+    let rename_target = fixture
+        .app
+        .create_mailbox(admin.id, "Recovery B")
+        .await
+        .unwrap();
+    let (_, source_uid) = fixture
+        .app
+        .append(
+            admin.id,
+            rename_source,
+            b"Subject: Folder A\r\n\r\nA unique body\r\n".to_vec(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, target_uid) = fixture
+        .app
+        .append(
+            admin.id,
+            rename_target,
+            b"Subject: Folder B\r\n\r\nA different body\r\n".to_vec(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(source_uid, target_uid);
+    let browser_session = fixture.app.create_session(admin.id).await.unwrap();
+    let pending = Uuid::new_v4();
+    let failed = Uuid::new_v4();
+    sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,status,notification_pending,lease_until,lease_token) SELECT $1,owner_id,blob_id,$2,'recovery-recipient@external.test','pending',false,now()+interval '10 minutes',gen_random_uuid() FROM messages WHERE id=$3")
+        .bind(pending).bind(&admin.email).bind(id).execute(&fixture.app.pool).await.unwrap();
+    sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,status,notification_pending,last_error) SELECT $1,owner_id,blob_id,$2,'failed-recipient@external.test','failed',true,'Recovery fixture failure' FROM messages WHERE id=$3")
+        .bind(failed).bind(&admin.email).bind(id).execute(&fixture.app.pool).await.unwrap();
+    let mut probe = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"replica":admin.sync_id,"mid":mapi_instance});
+    let client_state = recovery_protocol_probe(fixture.app.clone(), &probe, "capture").await;
+    let refused = solidmailer::recovery::complete(&fixture.app.config, None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("Stop solidMailer"));
+    assert!(
+        fixture
+            .app
+            .session(&browser_session)
+            .await
+            .unwrap()
+            .is_some()
+    );
     solidmailer::tls::TlsManager::open(&fixture.app.config)
         .await
         .unwrap();
@@ -3837,6 +3891,17 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         .unwrap();
     drop(file);
     solidmailer::backup::create(&fixture.app.config, &config, &output)
+        .await
+        .unwrap();
+    let (_, future_uid) = fixture
+        .app
+        .append(
+            admin.id,
+            inbox.id,
+            b"Subject: After the backup\r\n\r\nOriginal future mail\r\n".to_vec(),
+            vec![],
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -3939,6 +4004,15 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     let mut restored_config = fixture.app.config.clone();
     restored_config.database_url = url.to_string();
     restored_config.data_dir = restored_data.clone();
+    std::fs::create_dir(&restored_data).unwrap();
+    let missing_key = solidmailer::recovery::complete(&restored_config, None)
+        .await
+        .unwrap_err();
+    assert!(
+        missing_key
+            .to_string()
+            .contains("credential key is missing")
+    );
     let failure = App::open(restored_config.clone()).await.err().unwrap();
     assert!(failure.to_string().contains("credential key is missing"));
     let key_path = restored_data.join("keys/app-credentials-v1.key");
@@ -3957,8 +4031,165 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     let failure = App::open(restored_config.clone()).await.err().unwrap();
     assert!(failure.to_string().contains("does not match the database"));
     std::fs::write(&key_path, &credential_key).unwrap();
-    let restored_app = App::open(restored_config).await.unwrap();
+    let offline = App::open(restored_config.clone()).await.unwrap();
+    offline.pool.close().await;
+    let idle_server = solidmailer::recovery::complete(&restored_config, None)
+        .await
+        .unwrap_err();
+    assert!(idle_server.to_string().contains("Stop solidMailer"));
+    drop(offline);
+    // Exhaustion must fail before changing any durable account or mailbox state.
+    assert!(
+        solidmailer::recovery::complete(&restored_config, Some(u32::MAX))
+            .await
+            .is_err()
+    );
+    let restored_config_path = fixture._directory.path().join("restored-config.toml");
+    let mut config_file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&restored_config_path)
+        .unwrap();
+    config_file
+        .write_all(toml::to_string(&restored_config).unwrap().as_bytes())
+        .unwrap();
+    drop(config_file);
+    let validity_floor = u32::try_from(chrono::Utc::now().timestamp() + 86400).unwrap();
+    let completed = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+        .env_remove("SOLIDMAILER_DATABASE_URL")
+        .arg("--config")
+        .arg(&restored_config_path)
+        .args(["recover", "--uid-validity-floor"])
+        .arg(validity_floor.to_string())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        completed.status.success(),
+        "Recovery CLI failed: {}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&completed.stdout).unwrap();
+    assert_eq!(report["accounts"], 1);
+    assert_eq!(report["held_deliveries"], 2);
+    assert_eq!(report["revoked_sessions"], 1);
+    assert_eq!(
+        report["uid_validity"],
+        validity_floor + report["mailboxes"].as_u64().unwrap() as u32
+    );
+    let restored_app = App::open(restored_config.clone()).await.unwrap();
+    let recovered_user = solidmailer::db::user(&restored_app.pool, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_user.id, admin.id);
+    assert_ne!(recovered_user.sync_id, admin.sync_id);
+    assert!(
+        restored_app
+            .session(&browser_session)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    probe["replica"] = serde_json::json!(recovered_user.sync_id);
+    probe["state"] = client_state;
+    assert_eq!(
+        recovery_protocol_probe(restored_app.clone(), &probe, "verify").await["verified"],
+        true
+    );
+    let cached_target = restored_app.mailbox(admin.id, rename_target).await.unwrap();
+    restored_app
+        .delete_mailbox(admin.id, rename_target)
+        .await
+        .unwrap();
+    restored_app
+        .rename_mailbox(admin.id, rename_source, "Recovery B")
+        .await
+        .unwrap();
+    let renamed = restored_app
+        .mailbox_named(admin.id, "Recovery B")
+        .await
+        .unwrap();
+    assert_ne!(
+        (renamed.uid_validity, source_uid),
+        (cached_target.uid_validity, target_uid),
+        "a restored folder renamed into a deleted name must not alias that name's cached mail"
+    );
+    let next_mailbox = restored_app
+        .create_mailbox(admin.id, "Recovery C")
+        .await
+        .unwrap();
+    assert!(
+        restored_app
+            .mailbox(admin.id, next_mailbox)
+            .await
+            .unwrap()
+            .uid_validity
+            > report["uid_validity"].as_i64().unwrap()
+    );
+    assert!(
+        !solidmailer::delivery::attempt_notice(&restored_app)
+            .await
+            .unwrap()
+    );
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()
+        .unwrap()
+        .build()
+        .unwrap();
+    assert!(
+        !solidmailer::delivery::attempt(&restored_app, &resolver)
+            .await
+            .unwrap()
+    );
+    let queue = restored_app.queue(&recovered_user).await.unwrap();
+    assert_eq!(queue.iter().filter(|row| row["held"] == true).count(), 2);
+    restored_app
+        .retry_queue(&recovered_user, pending)
+        .await
+        .unwrap();
+    let held: (bool,bool) = sqlx::query_as("SELECT (SELECT recovery_hold FROM queue WHERE id=$1),(SELECT recovery_hold FROM queue WHERE id=$2)")
+        .bind(pending).bind(failed).fetch_one(&restored_app.pool).await.unwrap();
+    assert_eq!(held, (false, true));
+    restored_app
+        .retry_queue(&recovered_user, failed)
+        .await
+        .unwrap();
+    let restored_inbox = restored_app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let (_, restored_uid) = restored_app
+        .append(
+            admin.id,
+            inbox.id,
+            b"Subject: After recovery\r\n\r\nDifferent future mail\r\n".to_vec(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        (restored_inbox.uid_validity, restored_uid),
+        (inbox.uid_validity, future_uid),
+        "restoring an older backup must not identify different mail as a cached message"
+    );
     restored_app.pool.close().await;
+    let reopened = App::open(restored_config).await.unwrap();
+    assert_eq!(
+        solidmailer::db::user(&reopened.pool, admin.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .sync_id,
+        recovered_user.sync_id
+    );
+    assert_eq!(
+        reopened
+            .mailbox_named(admin.id, "INBOX")
+            .await
+            .unwrap()
+            .uid_validity,
+        restored_inbox.uid_validity
+    );
+    reopened.pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE {restored} WITH (FORCE)"
     )))
@@ -3966,6 +4197,65 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     .await
     .unwrap();
     fixture.close().await;
+}
+
+async fn recovery_protocol_probe(
+    app: Arc<App>,
+    input: &serde_json::Value,
+    mode: &str,
+) -> serde_json::Value {
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    use tokio::io::AsyncWriteExt;
+    let tls = TlsManager::open(&app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app,
+        tls: tls.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();connections.spawn(async move {if let Ok(wire)=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await {let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport {peer,secure:true,channel_binding:None}).await;}});}
+                _=connections.join_next(),if !connections.is_empty()=>{}
+            }
+        }
+    });
+    let mut child = tokio::process::Command::new(
+        std::env::var("SOLIDMAILER_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
+    )
+    .arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/recovery_clients.py"
+    ))
+    .arg(port.to_string())
+    .arg(mode)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 fn calendar(uid: &str, summary: &str) -> Vec<u8> {

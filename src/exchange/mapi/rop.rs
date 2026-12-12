@@ -1300,7 +1300,7 @@ async fn single(
             out.byte(7)?;
             out.guid(user.id)?;
             out.u16(1)?;
-            out.guid(user.id)?;
+            out.guid(user.sync_id)?;
             let now = chrono::Utc::now();
             for value in [
                 now.second() as u8,

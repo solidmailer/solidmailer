@@ -4,6 +4,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+pub(super) fn change_key(namespace: Uuid, sequence: i64) -> String {
+    let mut bytes = namespace.as_bytes().to_vec();
+    bytes.extend_from_slice(&sequence.to_be_bytes());
+    STANDARD.encode(bytes)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Folder = 1,

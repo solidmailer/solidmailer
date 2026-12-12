@@ -8,6 +8,26 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub(crate) async fn maintenance(config: &Config) -> Result<PgConnection> {
+    let mut connection = unfenced(config).await?;
+    shared_lease(&mut connection).await?;
+    Ok(connection)
+}
+
+// Every runtime connection holds a database-scoped shared lease. Recovery
+// obtains the exclusive counterpart before touching any restored client state.
+pub(crate) const RECOVERY_LOCK: i64 = 0x534d_5245_434f_5652;
+pub(crate) async fn shared_lease(connection: &mut PgConnection) -> Result<()> {
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock_shared($1)")
+        .bind(RECOVERY_LOCK)
+        .fetch_one(connection)
+        .await?;
+    ensure!(
+        acquired,
+        "Database recovery is in progress; retry after it completes"
+    );
+    Ok(())
+}
+pub(crate) async fn unfenced(config: &Config) -> Result<PgConnection> {
     tokio::time::timeout(
         Duration::from_secs(10),
         PgConnection::connect(&config.database_url),
@@ -45,6 +65,7 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
         .after_connect(move |connection,_| {
             let statement=statement.clone();let lock=lock.clone();
             Box::pin(async move {
+                shared_lease(connection).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
                 // A hard-dropped request socket must also interrupt a blocked
                 // backend, rather than occupying PostgreSQL until its deadline.
                 sqlx::query("SELECT pg_catalog.set_config('statement_timeout',$1,false),pg_catalog.set_config('lock_timeout',$2,false),pg_catalog.set_config('idle_in_transaction_session_timeout','60s',false),pg_catalog.set_config('client_connection_check_interval','1s',false)")
@@ -62,6 +83,18 @@ pub async fn settings(pool: &PgPool) -> Result<Settings> {
 }
 
 pub async fn user(pool: &PgPool, id: Uuid) -> Result<Option<User>> {
-    Ok(sqlx::query_as::<_, User>("SELECT id, email, display_name, role, active, quota_bytes, change_seq FROM users WHERE id = $1 AND active")
+    Ok(sqlx::query_as::<_, User>("SELECT id, COALESCE(sync_identity,id) AS sync_id, email, display_name, role, active, quota_bytes, change_seq FROM users WHERE id = $1 AND active")
         .bind(id).fetch_optional(pool).await?)
+}
+
+pub(crate) async fn sync_identity(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: Uuid,
+) -> Result<Uuid> {
+    Ok(
+        sqlx::query_scalar("SELECT COALESCE(sync_identity,id) FROM users WHERE id=$1")
+            .bind(owner)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
 }

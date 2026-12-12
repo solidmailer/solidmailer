@@ -265,7 +265,7 @@ pub async fn import(app: &App, user: &User, args: &Value, context: &mut Context)
         .map_err(|_| CoreError::RateLimited)?;
     let mut tx = app.pool.begin().await?;
     core::lock_owner(&mut tx, user.id).await?;
-    let old = mutation::check_state(&mut tx, user.id, "Email", args).await?;
+    let old = mutation::check_state(&mut tx, user, "Email", args).await?;
     let mut response = mutation::Response::default();
     for (key, value) in request.create.into_iter().flatten() {
         let mut item = tx.begin().await?;
@@ -338,7 +338,7 @@ pub async fn import(app: &App, user: &User, args: &Value, context: &mut Context)
     if new != old {
         app.notify(user.id, new, "Email");
     }
-    let mut result = response.finish(user.id, "Email", old, new);
+    let mut result = response.finish(user, "Email", old, new);
     for property in ["updated", "destroyed", "notUpdated", "notDestroyed"] {
         result.as_object_mut().unwrap().remove(property);
     }
@@ -354,7 +354,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
         .map_err(|_| CoreError::RateLimited)?;
     let mut tx = app.pool.begin().await?;
     core::lock_owner(&mut tx, user.id).await?;
-    let old = mutation::check_state(&mut tx, user.id, "Email", args).await?;
+    let old = mutation::check_state(&mut tx, user, "Email", args).await?;
     let mut response = mutation::Response::default();
     // Keep creation references local until the outer transaction commits.
     let mut local = Context {
@@ -464,5 +464,5 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
     if new != old {
         app.notify(user.id, new, "Email");
     }
-    Ok(response.finish(user.id, "Email", old, new))
+    Ok(response.finish(user, "Email", old, new))
 }

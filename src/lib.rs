@@ -19,6 +19,7 @@ pub mod management;
 pub mod model;
 pub mod net;
 pub mod protocols;
+pub mod recovery;
 pub mod server;
 pub mod storage;
 pub mod tls;

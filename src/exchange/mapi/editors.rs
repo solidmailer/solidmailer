@@ -183,6 +183,7 @@ pub(super) struct Editor {
     pub codepage: u32,
     pub mid: u64,
     owner: Uuid,
+    identity: super::identifiers::Identity,
     id: Uuid,
     created: DateTime<Utc>,
     state: Mutex<State>,
@@ -206,6 +207,7 @@ impl Editor {
             codepage,
             mid,
             owner: user.id,
+            identity: user.into(),
             id: Uuid::new_v4(),
             created: Utc::now(),
             state: Mutex::new(State {
@@ -346,7 +348,7 @@ impl Editor {
                 (0x3fde, 3, Some(Value::Int(value))) => matches!(value, 1252 | 65001),
                 (0x0e07, 3, Some(Value::Int(value))) => value & !0x3ff == 0,
                 _ => normalized.as_ref().is_some_and(|value| {
-                    super::submission::valid(self.owner, id, *tag as u16, value)
+                    super::submission::valid(self.identity, id, *tag as u16, value)
                         || super::senders::valid(id, *tag as u16, value, self.codepage)
                 }),
             };
@@ -488,7 +490,7 @@ impl Editor {
         let mut props = if let Some(saved) = saved {
             let mut tx = app.pool.begin().await?;
             let item = messages::open(&mut tx, user.id, self.folder, saved.mid).await?;
-            let props = item.properties(user.id)?;
+            let props = item.properties(user.into())?;
             tx.commit().await?;
             props
         } else {
@@ -829,7 +831,7 @@ impl Editor {
         if recipient_changed {
             recipient_rows.save(&mut tx, user.id, id).await?;
         }
-        super::submission::persist(&mut tx, user.id, id, &values).await?;
+        super::submission::persist(&mut tx, user.into(), id, &values).await?;
         if let Some(links) = sender_links {
             super::senders::persist(&mut tx, user.id, id, links).await?;
         }

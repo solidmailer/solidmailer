@@ -124,6 +124,7 @@ async fn synchronize(
     );
     let context = eas_keys::Context {
         owner: user.id,
+        namespace: user.sync_id,
         collection: folder.source,
         scope: Scope::Mail,
         device,

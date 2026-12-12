@@ -237,5 +237,5 @@ pub async fn query(app: &App, user: &User, args: &Value, context: &Context) -> R
         })
         .map(|row| row.id)
         .collect::<Vec<_>>();
-    query::page(user.id, "MailboxQuery", newest, args, context, &ids)
+    query::page(user, "MailboxQuery", newest, args, context, &ids)
 }

@@ -13,7 +13,7 @@ pub async fn changes(app: &App, user: &User, entity: &str, args: &Value) -> Resu
     ensure!(limit > 0, fail("invalidArguments"));
     let mut tx = snapshot(app, user.id).await?;
     let newest = current(&mut tx, user.id, entity).await?;
-    let sequence = sequence(user.id, entity, since, newest)?;
+    let sequence = sequence(user.sync_id, entity, since, newest)?;
     let floor: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT floor_seq FROM entity_states WHERE owner_id=$1 AND entity=$2),0)",
     )
@@ -48,7 +48,7 @@ pub async fn changes(app: &App, user: &User, entity: &str, args: &Value) -> Resu
         }
     }
     tx.commit().await?;
-    let mut result = json!({"accountId":user.id.to_string(),"oldState":since,"newState":state(user.id,entity,end),"hasMoreChanges":more,"created":created,"updated":updated,"destroyed":destroyed});
+    let mut result = json!({"accountId":user.id.to_string(),"oldState":since,"newState":state(user.sync_id,entity,end),"hasMoreChanges":more,"created":created,"updated":updated,"destroyed":destroyed});
     if entity == "Mailbox" {
         result["updatedProperties"] = Value::Null;
     }

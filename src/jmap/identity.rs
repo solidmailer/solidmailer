@@ -94,7 +94,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     }
     tx.commit().await?;
     Ok(
-        json!({"accountId":user.id.to_string(),"state":state(user.id,"Identity",newest),"list":list,"notFound":missing}),
+        json!({"accountId":user.id.to_string(),"state":state(user.sync_id,"Identity",newest),"list":list,"notFound":missing}),
     )
 }
 fn text(value: &Value, property: &str, maximum: usize) -> Result<String> {
@@ -152,7 +152,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &Context) -> Res
         .execute(&mut *tx)
         .await?;
     core::lock_owner(&mut tx, user.id).await?;
-    let old = mutation::check_state(&mut tx, user.id, "Identity", args).await?;
+    let old = mutation::check_state(&mut tx, user, "Identity", args).await?;
     let selected = request
         .update
         .into_iter()
@@ -228,5 +228,5 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &Context) -> Res
     if new != old {
         app.notify(user.id, new, "Identity");
     }
-    Ok(response.finish(user.id, "Identity", old, new))
+    Ok(response.finish(user, "Identity", old, new))
 }

@@ -215,7 +215,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
         .collect::<BTreeMap<_, _>>();
     let mut tx = app.pool.begin().await?;
     core::lock_owner(&mut tx, user.id).await?;
-    let old_state = mutation::check_state(&mut tx, user.id, "Mailbox", args).await?;
+    let old_state = mutation::check_state(&mut tx, user, "Mailbox", args).await?;
     let rows = mailboxes::read(&mut tx, user.id).await?;
     let by_id = rows
         .iter()
@@ -400,5 +400,5 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
     if new_state != old_state {
         app.notify(user.id, new_state, "Mailbox");
     }
-    Ok(response.finish(user.id, "Mailbox", old_state, new_state))
+    Ok(response.finish(user, "Mailbox", old_state, new_state))
 }

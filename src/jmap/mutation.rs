@@ -88,7 +88,7 @@ pub struct Response {
     pub not_destroyed: Map<String, Value>,
 }
 impl Response {
-    pub fn finish(self, owner: Uuid, entity: &str, old: i64, new: i64) -> Value {
+    pub fn finish(self, user: &crate::model::User, entity: &str, old: i64, new: i64) -> Value {
         fn map(value: Map<String, Value>) -> Value {
             if value.is_empty() {
                 Value::Null
@@ -96,19 +96,22 @@ impl Response {
                 value.into()
             }
         }
-        json!({"accountId":owner.to_string(),"oldState":state(owner,entity,old),"newState":state(owner,entity,new),"created":map(self.created),"updated":map(self.updated),"destroyed":if self.destroyed.is_empty(){Value::Null}else{json!(self.destroyed)},"notCreated":map(self.not_created),"notUpdated":map(self.not_updated),"notDestroyed":map(self.not_destroyed)})
+        json!({"accountId":user.id.to_string(),"oldState":state(user.sync_id,entity,old),"newState":state(user.sync_id,entity,new),"created":map(self.created),"updated":map(self.updated),"destroyed":if self.destroyed.is_empty(){Value::Null}else{json!(self.destroyed)},"notCreated":map(self.not_created),"notUpdated":map(self.not_updated),"notDestroyed":map(self.not_destroyed)})
     }
 }
 pub async fn check_state(
     tx: &mut Transaction<'_, Postgres>,
-    owner: Uuid,
+    user: &crate::model::User,
     entity: &str,
     args: &Value,
 ) -> Result<i64> {
-    let old = current(tx, owner, entity).await?;
+    let old = current(tx, user.id, entity).await?;
     if let Some(value) = args.get("ifInState").filter(|value| !value.is_null()) {
         let value = value.as_str().ok_or_else(|| fail("invalidArguments"))?;
-        ensure!(value == state(owner, entity, old), fail("stateMismatch"));
+        ensure!(
+            value == state(user.sync_id, entity, old),
+            fail("stateMismatch")
+        );
     }
     Ok(old)
 }

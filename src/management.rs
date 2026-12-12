@@ -66,7 +66,7 @@ impl App {
 
     pub async fn users(&self, actor: &User) -> Result<Vec<User>> {
         self.require_admin(actor).await?;
-        Ok(sqlx::query_as("SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users ORDER BY email LIMIT 10000").fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT id,COALESCE(sync_identity,id) AS sync_id,email,display_name,role,active,quota_bytes,change_seq FROM users ORDER BY email LIMIT 10000").fetch_all(&self.pool).await?)
     }
 
     pub async fn update_user(&self, actor: &User, id: Uuid, update: UserUpdate) -> Result<()> {
@@ -346,15 +346,15 @@ impl App {
 
     pub async fn queue(&self, actor: &User) -> Result<Vec<Value>> {
         self.require_admin(actor).await?;
-        let rows=sqlx::query("SELECT id,envelope_from,recipient,status,attempts,last_error,next_attempt,created_at FROM queue ORDER BY created_at DESC LIMIT 1000").fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(|row|json!({"id":row.get::<Uuid,_>("id"),"from":row.get::<String,_>("envelope_from"),"recipient":row.get::<String,_>("recipient"),"status":row.get::<String,_>("status"),"attempts":row.get::<i32,_>("attempts"),"error":row.get::<Option<String>,_>("last_error"),"next_attempt":row.get::<chrono::DateTime<chrono::Utc>,_>("next_attempt"),"created_at":row.get::<chrono::DateTime<chrono::Utc>,_>("created_at")})).collect())
+        let rows=sqlx::query("SELECT id,envelope_from,recipient,status,recovery_hold,attempts,last_error,next_attempt,created_at FROM queue ORDER BY created_at DESC LIMIT 1000").fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(|row|json!({"id":row.get::<Uuid,_>("id"),"from":row.get::<String,_>("envelope_from"),"recipient":row.get::<String,_>("recipient"),"status":row.get::<String,_>("status"),"held":row.get::<bool,_>("recovery_hold"),"attempts":row.get::<i32,_>("attempts"),"error":row.get::<Option<String>,_>("last_error"),"next_attempt":row.get::<chrono::DateTime<chrono::Utc>,_>("next_attempt"),"created_at":row.get::<chrono::DateTime<chrono::Utc>,_>("created_at")})).collect())
     }
 
     pub async fn retry_queue(&self, actor: &User, id: Uuid) -> Result<()> {
         self.require_admin(actor).await?;
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
-        let result=sqlx::query("UPDATE queue SET next_attempt=now(),last_error=NULL WHERE id=$1 AND status='pending' AND (lease_until IS NULL OR lease_until<now())").bind(id).execute(&mut *tx).await?;
+        let result=sqlx::query("UPDATE queue SET recovery_hold=false,next_attempt=now(),notification_next_at=now(),last_error=CASE WHEN status='pending' THEN NULL ELSE last_error END WHERE id=$1 AND (status='pending' OR (status='failed' AND notification_pending AND recovery_hold)) AND (lease_until IS NULL OR lease_until<now())").bind(id).execute(&mut *tx).await?;
         ensure!(result.rows_affected() == 1, CoreError::Conflict);
         tx.commit().await?;
         Ok(())

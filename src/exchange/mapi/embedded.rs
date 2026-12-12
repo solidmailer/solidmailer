@@ -67,7 +67,7 @@ pub(super) async fn properties(
     mid: u64,
     writable: bool,
 ) -> Result<Properties> {
-    let owner = user.id;
+    let identity = user.into();
     attachments::load(app, user, source)
         .await?
         .run(move |raw, root| {
@@ -76,7 +76,7 @@ pub(super) async fn properties(
                 attachments::message(&parsed, source)?,
                 identifiers::counter(mid)?,
             )
-            .embedded_properties(owner, writable)
+            .embedded_properties(identity, writable)
         })
         .await
 }

@@ -232,8 +232,12 @@ impl Message {
             change_number: counter,
         }
     }
-    pub fn embedded_properties(&self, owner: Uuid, writable: bool) -> Result<Properties> {
-        let mut props = self.properties(owner)?;
+    pub fn embedded_properties(
+        &self,
+        identity: identifiers::Identity,
+        writable: bool,
+    ) -> Result<Properties> {
+        let mut props = self.properties(identity)?;
         // An embedded message has its own MID but no standalone store EntryID
         // or folder membership. Its access follows the containing attachment.
         for id in [0x6748, 0x0fff, 0x0e09, 0x65e1] {
@@ -275,7 +279,7 @@ impl Message {
     pub fn mid(&self) -> Result<u64> {
         identifiers::short(self.counter)
     }
-    pub fn properties(&self, owner: Uuid) -> Result<Properties> {
+    pub fn properties(&self, identity: identifiers::Identity) -> Result<Properties> {
         let mid = self.mid()?;
         let mut props = Properties::default();
         props.put(0x0ffe, Value::Int(5));
@@ -284,21 +288,30 @@ impl Message {
         props.put(0x674a, Value::Long(mid));
         props.put(
             0x0fff,
-            Value::Binary(identifiers::message_entry(owner, self.folder as u64, mid)?),
+            Value::Binary(identifiers::message_entry(
+                identity,
+                self.folder as u64,
+                mid,
+            )?),
         );
         props.put(
             0x0e09,
-            Value::Binary(identifiers::folder_entry(owner, self.folder as u64)?),
+            Value::Binary(identifiers::folder_entry(identity, self.folder as u64)?),
         );
-        props.put(0x0ff9, Value::Binary(identifiers::long_term(owner, mid)?));
+        props.put(
+            0x0ff9,
+            Value::Binary(identifiers::long_term(identity.replica, mid)?),
+        );
         // Source keys are 22-byte GIDs, unlike padded 24-byte LongTermIDs.
         props.put(
             0x65e0,
-            Value::Binary(identifiers::long_term(owner, mid)?[..22].to_vec()),
+            Value::Binary(identifiers::long_term(identity.replica, mid)?[..22].to_vec()),
         );
         props.put(
             0x65e1,
-            Value::Binary(identifiers::long_term(owner, self.folder as u64)?[..22].to_vec()),
+            Value::Binary(
+                identifiers::long_term(identity.replica, self.folder as u64)?[..22].to_vec(),
+            ),
         );
         props.put(0x0ff6, Value::Binary(mid.to_le_bytes().to_vec()));
         props.put(0x674d, Value::Long(mid));
@@ -346,14 +359,15 @@ impl Message {
         props.put(0x67a4, Value::Long(change));
         props.put(
             0x65e2,
-            Value::Binary(identifiers::long_term(owner, change)?[..22].to_vec()),
+            Value::Binary(identifiers::long_term(identity.replica, change)?[..22].to_vec()),
         );
         // All changes currently originate on this replica. Its maximum XID
         // includes every prior native version, without retaining a journal.
         props.put(
             0x65e3,
             Value::Binary(
-                super::sync_state::Predecessors::native(owner, self.change_number)?.encode()?,
+                super::sync_state::Predecessors::native(identity.replica, self.change_number)?
+                    .encode()?,
             ),
         );
         text(&mut props, 0x0037, &self.subject);
@@ -363,7 +377,7 @@ impl Message {
         text(&mut props, 0x0065, &self.from_address);
         props.put(0x0c1e, Value::Text("SMTP".into()));
         props.put(0x0064, Value::Text("SMTP".into()));
-        super::submission::project(owner, &mut props, self.native_state.as_ref());
+        super::submission::project(identity, &mut props, self.native_state.as_ref());
         text(&mut props, 0x3fd9, &self.preview);
         if let Some((prefix, normalized)) = self.subjects() {
             props.put(0x0e1d, Value::Text(normalized.into()));

@@ -15,7 +15,7 @@ use uuid::Uuid;
 struct Permanent(&'static str);
 
 pub async fn attempt_notice(app: &App) -> Result<bool> {
-    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='failed' AND notification_pending AND notification_next_at<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY notification_next_at,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '5 minutes',lease_token=gen_random_uuid() FROM candidate c WHERE q.id=c.id RETURNING q.id,q.owner_id,q.recipient,q.last_error,q.lease_token").fetch_optional(&app.pool).await?;
+    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='failed' AND NOT recovery_hold AND notification_pending AND notification_next_at<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY notification_next_at,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '5 minutes',lease_token=gen_random_uuid() FROM candidate c WHERE q.id=c.id RETURNING q.id,q.owner_id,q.recipient,q.last_error,q.lease_token").fetch_optional(&app.pool).await?;
     let Some(row) = row else { return Ok(false) };
     let id: Uuid = row.get("id");
     let lease: Uuid = row.get("lease_token");
@@ -65,7 +65,7 @@ pub async fn worker(app: Arc<App>) {
 }
 
 pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
-    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='pending' AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_attempt,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '15 minutes',lease_token=gen_random_uuid(),attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*")
+    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='pending' AND NOT recovery_hold AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_attempt,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '15 minutes',lease_token=gen_random_uuid(),attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*")
         .fetch_optional(&app.pool).await?;
     let Some(row) = row else { return Ok(false) };
     let id: Uuid = row.get("id");

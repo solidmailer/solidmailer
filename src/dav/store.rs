@@ -155,7 +155,7 @@ impl App {
                 );
             }
         }
-        let user: crate::model::User = sqlx::query_as("SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE id=$1 AND active").bind(owner).fetch_optional(&mut *tx).await?.ok_or(CoreError::Unauthorized)?;
+        let user: crate::model::User = sqlx::query_as("SELECT id,COALESCE(sync_identity,id) AS sync_id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE id=$1 AND active").bind(owner).fetch_optional(&mut *tx).await?.ok_or(CoreError::Unauthorized)?;
         for node in &mut resources {
             node.lock_discovery = super::locking::discovery(&user, node, &locks);
         }

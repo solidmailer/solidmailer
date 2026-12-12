@@ -3,6 +3,22 @@ use super::wire::{Reader, Writer, malformed};
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
+/// Store entry providers identify the mailbox; nested GIDs identify its current
+/// replica. Keeping these separate is essential after restoring an older dump.
+#[derive(Clone, Copy)]
+pub(super) struct Identity {
+    pub mailbox: Uuid,
+    pub replica: Uuid,
+}
+impl From<&crate::model::User> for Identity {
+    fn from(user: &crate::model::User) -> Self {
+        Self {
+            mailbox: user.id,
+            replica: user.sync_id,
+        }
+    }
+}
+
 pub(super) fn short(counter: i64) -> Result<u64> {
     ensure!(counter > 0 && counter < 1i64 << 48, malformed());
     let mut bytes = [0u8; 8];
@@ -39,31 +55,31 @@ pub(super) fn from_long_term(owner: Uuid, bytes: &[u8]) -> Result<u64> {
     counter(id)?;
     Ok(id)
 }
-pub(super) fn folder_entry(owner: Uuid, folder: u64) -> Result<Vec<u8>> {
+pub(super) fn folder_entry(identity: Identity, folder: u64) -> Result<Vec<u8>> {
     let mut out = Writer::new(46);
     out.u32(0)?;
-    out.guid(owner)?;
+    out.guid(identity.mailbox)?;
     out.u16(1)?;
-    out.raw(&long_term(owner, folder)?)?;
+    out.raw(&long_term(identity.replica, folder)?)?;
     Ok(out.finish())
 }
-pub(super) fn folder_from_entry(owner: Uuid, bytes: &[u8]) -> Result<u64> {
+pub(super) fn folder_from_entry(identity: Identity, bytes: &[u8]) -> Result<u64> {
     let mut input = Reader::new(bytes);
     ensure!(
-        input.u32()? == 0 && input.guid()? == owner && input.u16()? == 1,
+        input.u32()? == 0 && input.guid()? == identity.mailbox && input.u16()? == 1,
         malformed()
     );
-    let folder = from_long_term(owner, input.take(24)?)?;
+    let folder = from_long_term(identity.replica, input.take(24)?)?;
     input.finish()?;
     Ok(folder)
 }
-pub(super) fn message_entry(owner: Uuid, folder: u64, message: u64) -> Result<Vec<u8>> {
+pub(super) fn message_entry(identity: Identity, folder: u64, message: u64) -> Result<Vec<u8>> {
     let mut out = Writer::new(70);
     out.u32(0)?;
-    out.guid(owner)?;
+    out.guid(identity.mailbox)?;
     out.u16(7)?;
-    out.raw(&long_term(owner, folder)?)?;
-    out.raw(&long_term(owner, message)?)?;
+    out.raw(&long_term(identity.replica, folder)?)?;
+    out.raw(&long_term(identity.replica, message)?)?;
     Ok(out.finish())
 }
 pub(super) fn store_entry(owner: Uuid, hostname: &str) -> Result<Vec<u8>> {
@@ -119,10 +135,50 @@ mod tests {
         assert_eq!(bytes.len(), 24);
         assert_eq!(from_long_term(owner, &bytes).unwrap(), id);
         assert!(from_long_term(Uuid::new_v4(), &bytes).is_err());
-        assert_eq!(folder_entry(owner, id).unwrap().len(), 46);
         assert_eq!(
-            message_entry(owner, id, short(123).unwrap()).unwrap().len(),
+            folder_entry(
+                Identity {
+                    mailbox: owner,
+                    replica: owner
+                },
+                id
+            )
+            .unwrap()
+            .len(),
+            46
+        );
+        assert_eq!(
+            message_entry(
+                Identity {
+                    mailbox: owner,
+                    replica: owner
+                },
+                id,
+                short(123).unwrap()
+            )
+            .unwrap()
+            .len(),
             70
         );
+    }
+
+    #[test]
+    fn recovering_a_replica_preserves_the_provider_and_invalidates_old_long_term_ids() {
+        let before = Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
+        let after = Identity {
+            replica: Uuid::new_v4(),
+            ..before
+        };
+        let id = short(92).unwrap();
+        let old = folder_entry(before, id).unwrap();
+        let recovered = folder_entry(after, id).unwrap();
+        assert_eq!(&old[..22], &recovered[..22]);
+        assert_ne!(&old[22..38], &recovered[22..38]);
+        assert!(folder_from_entry(after, &old).is_err());
+        assert_eq!(folder_from_entry(after, &recovered).unwrap(), id);
+        assert!(from_long_term(after.replica, &long_term(before.replica, id).unwrap()).is_err());
     }
 }

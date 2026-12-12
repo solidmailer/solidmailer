@@ -70,7 +70,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     }
     tx.commit().await?;
     Ok(
-        json!({"accountId":user.id.to_string(),"state":super::types::state(user.id,"Mailbox",state),"list":list,"notFound":missing}),
+        json!({"accountId":user.id.to_string(),"state":super::types::state(user.sync_id,"Mailbox",state),"list":list,"notFound":missing}),
     )
 }
 

@@ -43,6 +43,7 @@ pub(super) async fn folder(
     core::lock_owner(&mut tx, user.id).await?;
     let context = eas_keys::Context {
         owner: user.id,
+        namespace: user.sync_id,
         collection: Uuid::nil(),
         scope: Scope::Hierarchy,
         device,
@@ -269,6 +270,7 @@ pub(super) async fn estimate(app: &App, user: &User, device: &str, node: &Node) 
             ensure!(filter == 0, core::invalid("unsupported estimate filter"));
             let cursor = (eas_keys::Context {
                 owner: user.id,
+                namespace: user.sync_id,
                 collection: folder.source,
                 scope: Scope::Mail,
                 device,

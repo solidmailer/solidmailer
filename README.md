@@ -57,7 +57,8 @@ cargo test --test core -- --ignored --test-threads=2
 
 These tests create and drop uniquely named databases. Use a dedicated test server.
 Independent Python standard-library clients exercise native mail, DAV and JMAP;
-the backup test restores PostgreSQL data and checks the stored message bytes.
+the backup test restores PostgreSQL data, checks message bytes, and verifies
+stale client-state rejection and held deliveries after offline recovery.
 See [backups](docs/BACKUPS.md) for snapshot behavior and restore requirements.
 Chromium exercises first-run setup, account administration, webmail, attachments,
 cross-account authorization, hostile HTML isolation and mobile navigation.

@@ -132,15 +132,17 @@ async fn snapshot(app: &App, owner: Uuid, types: &[&str]) -> anyhow::Result<(Val
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let sequence: i64 = sqlx::query_scalar("SELECT change_seq FROM users WHERE id=$1 AND active")
-        .bind(owner)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (sequence, sync_id): (i64, Uuid) = sqlx::query_as(
+        "SELECT change_seq,COALESCE(sync_identity,id) FROM users WHERE id=$1 AND active",
+    )
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
     let mut result = serde_json::Map::new();
     for entity in types {
         result.insert(
             entity.to_string(),
-            state(owner, entity, current(&mut tx, owner, entity).await?).into(),
+            state(sync_id, entity, current(&mut tx, owner, entity).await?).into(),
         );
     }
     tx.commit().await?;

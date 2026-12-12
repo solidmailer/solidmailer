@@ -219,7 +219,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     }
     tx.commit().await?;
     Ok(
-        json!({"accountId":user.id.to_string(),"state":super::types::state(user.id,"Email",state),"list":list,"notFound":missing}),
+        json!({"accountId":user.id.to_string(),"state":super::types::state(user.sync_id,"Email",state),"list":list,"notFound":missing}),
     )
 }
 async fn stored(

@@ -94,7 +94,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     }
     tx.commit().await?;
     Ok(
-        json!({"accountId":user.id,"state":state(user.id,"EmailSubmission",newest),"list":list,"notFound":missing}),
+        json!({"accountId":user.id,"state":state(user.sync_id,"EmailSubmission",newest),"list":list,"notFound":missing}),
     )
 }
 
@@ -367,7 +367,7 @@ pub async fn set(
         Some(user.id),
     )
     .await?;
-    let old = mutation::check_state(&mut tx, user.id, "EmailSubmission", args).await?;
+    let old = mutation::check_state(&mut tx, user, "EmailSubmission", args).await?;
     let mut success = BTreeMap::<String, Uuid>::new();
     let mut notices = Vec::new();
     let mut created_ids = Vec::new();
@@ -550,8 +550,5 @@ pub async fn set(
     } else {
         Some(json!({"accountId":user.id,"update":update,"destroy":destroy}))
     };
-    Ok((
-        response.finish(user.id, "EmailSubmission", old, new),
-        followup,
-    ))
+    Ok((response.finish(user, "EmailSubmission", old, new), followup))
 }

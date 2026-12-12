@@ -76,7 +76,10 @@ pub(super) async fn check(
 ) -> Result<()> {
     if let Some(key) = node.attr("ChangeKey") {
         ensure!(
-            key == STANDARD.encode(sequence(tx, owner, id).await?.to_be_bytes()),
+            key == super::ids::change_key(
+                crate::db::sync_identity(tx, owner).await?,
+                sequence(tx, owner, id).await?
+            ),
             fail("ErrorIrresolvableConflict")
         );
     } else {
@@ -158,7 +161,7 @@ pub(super) async fn render_at(
     out.raw(&format!(
         "<t:Message><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/>",
         view.encode(owner),
-        STANDARD.encode(seq.to_be_bytes())
+        super::ids::change_key(crate::db::sync_identity(tx, owner).await?, seq)
     ))?;
     if only
         && shape

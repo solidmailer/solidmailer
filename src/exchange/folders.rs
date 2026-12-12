@@ -4,7 +4,6 @@ use super::{
 };
 use crate::{core, xml::Node};
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -17,6 +16,7 @@ pub(super) struct Folder {
     pub total: i64,
     pub unread: i64,
     pub seq: i64,
+    namespace: Uuid,
 }
 pub(super) fn root(owner: Uuid) -> Folder {
     Folder {
@@ -30,9 +30,11 @@ pub(super) fn root(owner: Uuid) -> Folder {
         total: 0,
         unread: 0,
         seq: 0,
+        namespace: owner,
     }
 }
 pub(super) async fn list(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<Vec<Folder>> {
+    let namespace = crate::db::sync_identity(tx, owner).await?;
     let rows:Vec<(Uuid,String,Option<String>,i64,i64,i64)>=sqlx::query_as("SELECT m.id,m.name,m.role,count(mm.uid)::bigint,count(mm.uid) FILTER(WHERE NOT ('\\Seen'=ANY(mm.flags)))::bigint,m.change_seq FROM mailboxes m LEFT JOIN mailbox_messages mm ON mm.mailbox_id=m.id WHERE m.owner_id=$1 GROUP BY m.id ORDER BY m.name LIMIT 1001").bind(owner).fetch_all(&mut **tx).await?;
     ensure!(rows.len() <= 1000, fail("ErrorExceededFolderCountLimit"));
     let mut result = Vec::new();
@@ -45,6 +47,7 @@ pub(super) async fn list(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Res
             total,
             unread,
             seq,
+            namespace,
         });
     }
     let rows:Vec<(Uuid,String,String,i64,i64)>=sqlx::query_as("SELECT n.id,n.path,n.content_type,count(c.id)::bigint,n.change_seq FROM dav_nodes n LEFT JOIN dav_nodes c ON c.owner_id=n.owner_id AND c.exchange_parent_id=n.id AND NOT c.collection WHERE n.owner_id=$1 AND n.collection AND n.content_type IN('text/calendar','text/vcard') GROUP BY n.id ORDER BY n.path LIMIT 10001").bind(owner).fetch_all(&mut **tx).await?;
@@ -65,6 +68,7 @@ pub(super) async fn list(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Res
             total,
             unread: 0,
             seq,
+            namespace,
         });
     }
     Ok(result)
@@ -182,7 +186,7 @@ pub(super) async fn resolve(
 }
 impl Folder {
     pub fn change_key(&self) -> String {
-        STANDARD.encode(self.seq.to_be_bytes())
+        super::ids::change_key(self.namespace, self.seq)
     }
     pub fn check(&self, node: &Node, required: bool) -> Result<()> {
         if let Some(value) = node.attr("ChangeKey") {

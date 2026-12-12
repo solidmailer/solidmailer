@@ -167,7 +167,7 @@ pub async fn query(app: &App, user: &User, args: &Value, context: &Context) -> R
         .push_bind(limit as i64);
     let ids: Vec<Uuid> = sql.build_query_scalar().fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    let mut result = json!({"accountId":user.id,"queryState":state(user.id,"EmailSubmissionQuery",newest),"canCalculateChanges":false,"position":position,"ids":ids});
+    let mut result = json!({"accountId":user.id,"queryState":state(user.sync_id,"EmailSubmissionQuery",newest),"canCalculateChanges":false,"position":position,"ids":ids});
     if boolean(args, "calculateTotal", false)? {
         result["total"] = total.into();
     }

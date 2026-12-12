@@ -53,6 +53,6 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     }
     tx.commit().await?;
     Ok(
-        json!({"accountId":user.id.to_string(),"state":state(user.id,"Thread",newest),"list":list,"notFound":missing}),
+        json!({"accountId":user.id.to_string(),"state":state(user.sync_id,"Thread",newest),"list":list,"notFound":missing}),
     )
 }

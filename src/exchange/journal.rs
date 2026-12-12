@@ -20,17 +20,17 @@ mod tests {
     fn cursors_bind_to_account_collection_and_sync_scope() {
         let owner = Uuid::new_v4();
         let collection = Uuid::new_v4();
-        let cursor = Cursor::new(owner, collection, Scope::Mail, 42).encode();
+        let cursor = Cursor::new(owner, owner, collection, Scope::Mail, 42).encode();
         assert_eq!(
-            Cursor::parse(&cursor, owner, collection, Scope::Mail)
+            Cursor::parse(&cursor, owner, owner, collection, Scope::Mail)
                 .unwrap()
                 .since,
             42
         );
-        assert!(Cursor::parse(&cursor, Uuid::new_v4(), collection, Scope::Mail).is_err());
-        assert!(Cursor::parse(&cursor, owner, Uuid::new_v4(), Scope::Mail).is_err());
-        assert!(Cursor::parse(&cursor, owner, collection, Scope::Dav).is_err());
-        assert!(Cursor::parse(&(cursor + "="), owner, collection, Scope::Mail).is_err());
+        assert!(Cursor::parse(&cursor, owner, Uuid::new_v4(), collection, Scope::Mail).is_err());
+        assert!(Cursor::parse(&cursor, owner, owner, Uuid::new_v4(), Scope::Mail).is_err());
+        assert!(Cursor::parse(&cursor, owner, owner, collection, Scope::Dav).is_err());
+        assert!(Cursor::parse(&(cursor + "="), owner, owner, collection, Scope::Mail).is_err());
     }
 }
 impl Scope {
@@ -45,6 +45,7 @@ impl Scope {
 #[derive(Clone)]
 pub(super) struct Cursor {
     owner: Uuid,
+    namespace: Uuid,
     collection: Uuid,
     scope: Scope,
     initial: bool,
@@ -53,9 +54,10 @@ pub(super) struct Cursor {
     last: Uuid,
 }
 impl Cursor {
-    pub fn new(owner: Uuid, collection: Uuid, scope: Scope, since: i64) -> Self {
+    pub fn new(owner: Uuid, namespace: Uuid, collection: Uuid, scope: Scope, since: i64) -> Self {
         Self {
             owner,
+            namespace,
             collection,
             scope,
             initial: true,
@@ -73,7 +75,13 @@ impl Cursor {
         bytes[11..].copy_from_slice(self.last.as_bytes());
         bytes
     }
-    pub fn from_compact(owner: Uuid, collection: Uuid, scope: Scope, bytes: &[u8]) -> Result<Self> {
+    pub fn from_compact(
+        owner: Uuid,
+        namespace: Uuid,
+        collection: Uuid,
+        scope: Scope,
+        bytes: &[u8],
+    ) -> Result<Self> {
         ensure!(
             bytes.len() == 27 && bytes[0] == scope as u8 && bytes[1] <= 1 && bytes[2] <= 4,
             fail("ErrorInvalidSyncStateData")
@@ -82,6 +90,7 @@ impl Cursor {
         ensure!(since >= 0, fail("ErrorInvalidSyncStateData"));
         Ok(Self {
             owner,
+            namespace,
             collection,
             scope,
             initial: bytes[1] == 1,
@@ -104,14 +113,20 @@ impl Cursor {
     }
     pub fn encode(&self) -> String {
         let mut bytes = b"SMS1".to_vec();
-        bytes.extend_from_slice(self.owner.as_bytes());
+        bytes.extend_from_slice(self.namespace.as_bytes());
         bytes.extend_from_slice(self.collection.as_bytes());
         bytes.extend([self.scope as u8, u8::from(self.initial), self.last_kind]);
         bytes.extend_from_slice(&self.since.to_be_bytes());
         bytes.extend_from_slice(self.last.as_bytes());
         STANDARD.encode(bytes)
     }
-    fn parse(value: &str, owner: Uuid, collection: Uuid, scope: Scope) -> Result<Self> {
+    fn parse(
+        value: &str,
+        owner: Uuid,
+        namespace: Uuid,
+        collection: Uuid,
+        scope: Scope,
+    ) -> Result<Self> {
         ensure!(value.len() <= 128, fail("ErrorInvalidSyncStateData"));
         let bytes = STANDARD
             .decode(value)
@@ -121,7 +136,7 @@ impl Cursor {
             fail("ErrorInvalidSyncStateData")
         );
         ensure!(
-            &bytes[4..20] == owner.as_bytes()
+            &bytes[4..20] == namespace.as_bytes()
                 && &bytes[20..36] == collection.as_bytes()
                 && bytes[36] == scope as u8
                 && bytes[37] <= 1
@@ -132,6 +147,7 @@ impl Cursor {
         ensure!(since >= 0, fail("ErrorInvalidSyncStateData"));
         Ok(Self {
             owner,
+            namespace,
             collection,
             scope,
             initial: bytes[37] == 1,
@@ -170,10 +186,11 @@ pub(super) async fn page(
     maximum: usize,
 ) -> Result<Page> {
     ensure!((1..=512).contains(&maximum), fail("ErrorInvalidRequest"));
+    let namespace = crate::db::sync_identity(tx, owner).await?;
     let (current,floor):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT current_seq FROM exchange_event_states WHERE owner_id=$1),0),COALESCE((SELECT floor_seq FROM exchange_event_states WHERE owner_id=$1),0)").bind(owner).fetch_one(&mut **tx).await?;
     let mut cursor = match state {
-        Some(value) => Cursor::parse(value, owner, collection, scope)?,
-        None => Cursor::new(owner, collection, scope, current),
+        Some(value) => Cursor::parse(value, owner, namespace, collection, scope)?,
+        None => Cursor::new(owner, namespace, collection, scope, current),
     };
     ensure!(
         cursor.since >= floor && cursor.since <= current,
@@ -267,13 +284,14 @@ pub(super) async fn begin(
     collection: Uuid,
     scope: Scope,
 ) -> Result<Cursor> {
+    let namespace = crate::db::sync_identity(tx, owner).await?;
     let seq: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT current_seq FROM exchange_event_states WHERE owner_id=$1),0)",
     )
     .bind(owner)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(Cursor::new(owner, collection, scope, seq))
+    Ok(Cursor::new(owner, namespace, collection, scope, seq))
 }
 
 /// A bounded SQL estimate, including the initial snapshot and subsequent events.

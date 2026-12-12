@@ -361,6 +361,7 @@ async fn folder_sync(app: &App, user: &User, device: &str, node: &Node) -> Resul
     let all = folders::list(&mut tx, user.id).await?;
     let context = eas_keys::Context {
         owner: user.id,
+        namespace: user.sync_id,
         collection: Uuid::nil(),
         scope: Scope::Hierarchy,
         device,

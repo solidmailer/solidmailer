@@ -12,6 +12,8 @@ pub fn identity_id(owner: Uuid, address: &str) -> String {
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct User {
     pub id: Uuid,
+    #[serde(skip_serializing)]
+    pub sync_id: Uuid,
     pub email: String,
     pub display_name: String,
     pub role: String,

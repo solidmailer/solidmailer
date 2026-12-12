@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 pub(super) struct Context<'a> {
     pub owner: Uuid,
+    pub namespace: Uuid,
     pub collection: Uuid,
     pub scope: Scope,
     pub device: &'a str,
@@ -22,6 +23,7 @@ impl Context<'_> {
     fn signature(&self, key: &Key, bytes: &[u8]) -> [u8; 12] {
         key.sync_tag(&[
             self.owner.as_bytes(),
+            self.namespace.as_bytes(),
             self.collection.as_bytes(),
             self.device.as_bytes(),
             &[self.scope as u8, self.filter],
@@ -59,7 +61,13 @@ impl Context<'_> {
             i64::from(expires) >= chrono::Utc::now().timestamp(),
             fail("ErrorInvalidSyncStateData")
         );
-        Cursor::from_compact(self.owner, self.collection, self.scope, &bytes[1..28])
+        Cursor::from_compact(
+            self.owner,
+            self.namespace,
+            self.collection,
+            self.scope,
+            &bytes[1..28],
+        )
     }
 }
 #[cfg(test)]
@@ -71,9 +79,10 @@ mod tests {
         let key = Key::open(directory.path()).unwrap();
         let owner = Uuid::new_v4();
         let collection = Uuid::new_v4();
-        let cursor = Cursor::new(owner, collection, Scope::Mail, 42);
+        let cursor = Cursor::new(owner, owner, collection, Scope::Mail, 42);
         let context = Context {
             owner,
+            namespace: owner,
             collection,
             scope: Scope::Mail,
             device: "device-one",

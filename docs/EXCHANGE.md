@@ -215,6 +215,12 @@ use indexed reads and bounded metadata batches instead of loading mailbox MIME.
 Snapshots share the global mail snapshot budget; each context also has
 handle and table limits. MIME replacement and backup/restore preserve the native
 membership IDs reserved for MAPI message instances.
+Completing an older database restore with `solidmailer recover` rotates the
+replica namespace around those counters, so restored or subsequently reused
+counters cannot identify messages from the lost future. Mailbox GUIDs and
+account addresses stay stable; the new replica GUID, source keys, predecessor
+lists and nested EntryIDs consistently identify the recovered replica. See
+[recovery requirements](BACKUPS.md).
 An Execute batch has a 30-second deadline in addition to the database deadlines.
 Validated batches receive an immediate chunked `PROCESSING` response and
 `PENDING` keepalives every 15 seconds. The final `DONE` section reports the

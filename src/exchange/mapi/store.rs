@@ -246,7 +246,7 @@ pub(super) async fn properties(
     if let Object::Message { folder, id, .. } = object {
         return super::messages::open(tx, user.id, *folder, *id)
             .await?
-            .properties(user.id);
+            .properties(user.into());
     }
     let folders = folders(tx, user.id).await?;
     let mut props = Properties::default();
@@ -288,7 +288,7 @@ pub(super) async fn properties(
                 );
             }
             let mut replicas = 1u16.to_le_bytes().to_vec();
-            replicas.extend_from_slice(&user.id.to_bytes_le());
+            replicas.extend_from_slice(&user.sync_id.to_bytes_le());
             props.put(0x6638, Property::Binary(replicas));
         }
         Object::Folder { id, .. } => {
@@ -301,12 +301,12 @@ pub(super) async fn properties(
             props.put(0x67a4, Property::Long(change));
             props.put(
                 0x65e2,
-                Property::Binary(identifiers::long_term(user.id, change)?[..22].to_vec()),
+                Property::Binary(identifiers::long_term(user.sync_id, change)?[..22].to_vec()),
             );
             props.put(
                 0x65e3,
                 Property::Binary(
-                    super::sync_state::Predecessors::native(user.id, folder.change_number)?
+                    super::sync_state::Predecessors::native(user.sync_id, folder.change_number)?
                         .encode()?,
                 ),
             );
@@ -331,15 +331,15 @@ pub(super) async fn properties(
             };
             props.put(
                 0x0fff,
-                Property::Binary(identifiers::folder_entry(user.id, *id)?),
+                Property::Binary(identifiers::folder_entry(user.into(), *id)?),
             );
             props.put(
                 0x0ff9,
-                Property::Binary(identifiers::long_term(user.id, *id)?),
+                Property::Binary(identifiers::long_term(user.sync_id, *id)?),
             );
             props.put(
                 0x65e0,
-                Property::Binary(identifiers::long_term(user.id, *id)?[..22].to_vec()),
+                Property::Binary(identifiers::long_term(user.sync_id, *id)?[..22].to_vec()),
             );
             props.put(0x0ffe, Property::Int(3));
             props.put(0x3001, Property::Text(folder.name.clone()));
@@ -348,11 +348,11 @@ pub(super) async fn properties(
                 props.put(0x6749, Property::Long(parent));
                 props.put(
                     0x0e09,
-                    Property::Binary(identifiers::folder_entry(user.id, parent)?),
+                    Property::Binary(identifiers::folder_entry(user.into(), parent)?),
                 );
                 props.put(
                     0x65e1,
-                    Property::Binary(identifiers::long_term(user.id, parent)?[..22].to_vec()),
+                    Property::Binary(identifiers::long_term(user.sync_id, parent)?[..22].to_vec()),
                 );
             }
             props.put(
@@ -401,7 +401,7 @@ pub(super) async fn properties(
     ] {
         props.put(
             property,
-            Property::Binary(identifiers::folder_entry(user.id, defaults[index])?),
+            Property::Binary(identifiers::folder_entry(user.into(), defaults[index])?),
         );
     }
     for (property, kind, path, role) in [
@@ -419,7 +419,7 @@ pub(super) async fn properties(
         }) {
             props.put(
                 property,
-                Property::Binary(identifiers::folder_entry(user.id, folder.id)?),
+                Property::Binary(identifiers::folder_entry(user.into(), folder.id)?),
             );
         }
     }

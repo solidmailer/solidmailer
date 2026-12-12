@@ -385,7 +385,7 @@ pub async fn query(app: &App, user: &User, args: &Value, context: &Context) -> R
         .push_bind(limit as i64);
     let ids: Vec<Uuid> = sql.build_query_scalar().fetch_all(&mut *tx).await?;
     tx.commit().await?;
-    let mut result = json!({"accountId":user.id.to_string(),"queryState":state(user.id,"EmailQuery",newest),"canCalculateChanges":false,"position":position,"ids":ids});
+    let mut result = json!({"accountId":user.id.to_string(),"queryState":state(user.sync_id,"EmailQuery",newest),"canCalculateChanges":false,"position":position,"ids":ids});
     if calculate {
         result["total"] = total.into();
     }
@@ -396,7 +396,7 @@ pub async fn query(app: &App, user: &User, args: &Value, context: &Context) -> R
 }
 
 pub fn page(
-    owner: Uuid,
+    user: &User,
     entity: &str,
     newest: i64,
     args: &Value,
@@ -429,7 +429,7 @@ pub fn page(
         .skip(usize::try_from(position).unwrap_or(usize::MAX))
         .take(limit as usize)
         .collect::<Vec<_>>();
-    let mut result = json!({"accountId":owner.to_string(),"queryState":state(owner,entity,newest),"canCalculateChanges":false,"position":position,"ids":page});
+    let mut result = json!({"accountId":user.id.to_string(),"queryState":state(user.sync_id,entity,newest),"canCalculateChanges":false,"position":position,"ids":page});
     if boolean(args, "calculateTotal", false)? {
         result["total"] = total.into();
     }

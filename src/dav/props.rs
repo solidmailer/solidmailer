@@ -47,7 +47,7 @@ pub fn principal(user: &User) -> String {
     format!("/dav/principals/{}/", user.id)
 }
 pub fn token(user: &User, collection: Uuid, state: i64) -> String {
-    format!("urn:solidmailer:sync:{}:{collection}:{state}", user.id)
+    format!("urn:solidmailer:sync:{}:{collection}:{state}", user.sync_id)
 }
 
 pub struct Requested {

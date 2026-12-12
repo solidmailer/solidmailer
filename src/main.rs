@@ -60,6 +60,12 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Complete an offline database/file restore and invalidate cached client state.
+    Recover {
+        /// Highest UIDVALIDITY issued by the source, if its clock moved backward.
+        #[arg(long)]
+        uid_validity_floor: Option<u32>,
+    },
     /// Fetch and verify a GitHub release; apply an atomic update with a backup.
     Update {
         #[arg(long)]
@@ -153,11 +159,16 @@ fn main() -> Result<()> {
             | Command::Alias(_)
             | Command::Queue(_)
             | Command::Tls(_)
+            | Command::Recover { .. }
     );
     if data_operation && rustix::process::geteuid().is_root() {
         let config = Config::load(&cli.config)?;
         let metadata = std::fs::symlink_metadata(&config.data_dir)
-            .context("Server data directory is unavailable; start the service first")?;
+            .context(if matches!(&cli.command, Command::Recover { .. }) {
+                "Restored data directory is unavailable; restore private files before completing recovery"
+            } else {
+                "Server data directory is unavailable; start the service first"
+            })?;
         ensure!(
             metadata.is_dir() && !metadata.file_type().is_symlink(),
             "The server data path must be a real directory"
@@ -278,6 +289,11 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
             let config = load_config(&cli.config, &inputs)?;
             solidmailer::update::rollback(&config).await?;
         }
+        Command::Recover { uid_validity_floor } => {
+            let config = load_config(&cli.config, &inputs)?;
+            let report = solidmailer::recovery::complete(&config, uid_validity_floor).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         command => {
             let config = load_config(&cli.config, &inputs)?;
             if let Command::Backup { output } = command {
@@ -297,13 +313,13 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
 }
 
 async fn administrator(app: &App) -> Result<User> {
-    sqlx::query_as("SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE active AND role='admin' ORDER BY created_at,id LIMIT 1").fetch_optional(&app.pool).await?.context("Complete first-run setup before managing accounts")
+    sqlx::query_as("SELECT id,COALESCE(sync_identity,id) AS sync_id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE active AND role='admin' ORDER BY created_at,id LIMIT 1").fetch_optional(&app.pool).await?.context("Complete first-run setup before managing accounts")
 }
 
 async fn account(app: &App, email: &str) -> Result<User> {
     let email = solidmailer::config::email(email)?;
     sqlx::query_as(
-        "SELECT id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE email=$1",
+        "SELECT id,COALESCE(sync_identity,id) AS sync_id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE email=$1",
     )
     .bind(email)
     .fetch_optional(&app.pool)
