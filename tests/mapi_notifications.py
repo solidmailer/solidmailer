@@ -70,6 +70,11 @@ def run(port, fixture, tls, Client, path, connect, logon):
             handle, logon_id, flags = struct.unpack_from("<IBH", data, 1)
             assert logon_id == 0
             data = data[8:]
+            if flags in (0x0100, 0x8100):
+                assert data[:2] == b"\1\0", "expected the basic TableChanged event"
+                data = data[2:]
+                result.append((handle, flags, None, None, None, None, None))
+                continue
             folder, = struct.unpack_from("<Q", data)
             data = data[8:]
             message = parent = old_folder = old_parent = None
@@ -256,5 +261,280 @@ def run(port, fixture, tls, Client, path, connect, logon):
     assert client.call("PING")[0] == 0
     client.rops(b"\1\0\0", [subscription])
     assert drain(client) == b""
+    tables(client, store, folders, jmap, drain, notifications, start_wait, finish_wait)
     assert client.call("Disconnect", b"\0" * 4)[0] == 0
     print("Native notifications: durable IDs, scope, waits, concurrent Execute, deletion, reply bounds and cancellation passed.")
+
+
+def tables(client, store, folders, jmap, drain, notifications, start_wait, finish_wait):
+    def open_folder(fid):
+        _, response, handles = client.rops(b"\2\0\0\1" + struct.pack("<Q", fid) + b"\0", [store, 0xffffffff])
+        assert response == b"\2\1" + b"\0" * 6
+        return handles[1]
+
+    def open_table(folder, hierarchy=False, flags=0x40):
+        tag = 4 if hierarchy else 5
+        _, response, handles = client.rops(bytes([tag, 0, 0, 1, flags]), [folder, 0xffffffff])
+        assert response[:6] == bytes([tag, 1]) + b"\0" * 4
+        return handles[1]
+
+    def columns(table, tags):
+        _, response, _ = client.rops(b"\x12\0\0\0" + struct.pack("<H", len(tags)) + struct.pack("<" + "I" * len(tags), *tags), [table])
+        assert response[:7] == b"\x12\0" + b"\0" * 5
+        return notifications(response[7:])
+
+    def rows(table, tags, count=64):
+        _, response, _ = client.rops(b"\x15\0\0\0\1" + struct.pack("<H", count), [table])
+        assert response[:6] == b"\x15\0" + b"\0" * 4, response[:6].hex()
+        origin, count = struct.unpack_from("<BH", response, 6)
+        offset, result = 9, []
+        for _ in range(count):
+            assert response[offset] == 0, "unexpected missing property"
+            offset += 1
+            row = []
+            for tag in tags:
+                kind = tag & 0xffff
+                if kind in (3, 0x14):
+                    size = 4 if kind == 3 else 8
+                    row.append(int.from_bytes(response[offset:offset + size], "little"))
+                    offset += size
+                elif kind == 0x1f:
+                    start = offset
+                    while response[offset:offset + 2] != b"\0\0":
+                        offset += 2
+                    row.append(response[start:offset].decode("utf-16le"))
+                    offset += 2
+                else:
+                    raise AssertionError(("unknown test column", tag))
+            result.append(row)
+        return origin, result, notifications(response[offset:])
+
+    def seek(table):
+        _, response, _ = client.rops(b"\x18\0\0\0" + struct.pack("<iB", 0, 0), [table])
+        assert response[:11] == b"\x18\0" + b"\0" * 9
+        return notifications(response[11:])
+
+    def release(handle):
+        assert client.rops(b"\1\0\0", [handle])[1] == b""
+
+    def hints(data, handles):
+        assert {event[:2] for event in notifications(data)} == set(handles), notifications(data)
+
+    parent = jmap("Mailbox/set", {"create": {"n": {"name": "Live table parent"}}})["created"]["n"]["id"]
+    ipm = open_folder(folders[3])
+    hierarchy = open_table(ipm, hierarchy=True)
+    hierarchy_tags = [0x3001001f, 0x67480014, 0x67490014]
+    assert columns(hierarchy, hierarchy_tags) == []
+    before_view = jmap("Mailbox/set", {"create": {"n": {"name": "Live table before view"}}})["created"]["n"]["id"]
+    assert drain(client) == b"", "SetColumns incorrectly activated a table watch"
+    _, initial, extra = rows(hierarchy, hierarchy_tags)
+    assert not extra and "Live table before view" in {row[0] for row in initial}
+    parent_fid, = [row[1] for row in initial if row[0] == "Live table parent"]
+    parent_handle = open_folder(parent_fid)
+    contents = open_table(parent_handle)
+    silent = open_table(parent_handle, flags=0x50)
+    content_tags = [0x674a0014, 0x0e070003]
+    assert columns(contents, content_tags) == columns(silent, content_tags) == []
+
+    def email(label):
+        return jmap("Email/set", {"create": {"n": {"mailboxIds": {parent: True},
+            "from": [{"email": client.user}], "subject": "Live table " + label,
+            "textBody": [{"partId": "text", "type": "text/plain"}],
+            "bodyValues": {"text": {"value": "Live table body"}}}}})["created"]["n"]["id"]
+
+    first = email("first")
+    hints(drain(client), [(hierarchy, 0x0100)])
+    _, first_rows, extra = rows(contents, content_tags)
+    assert len(first_rows) == 1 and not extra
+    _, silent_rows, extra = rows(silent, content_tags)
+    assert silent_rows == first_rows and not extra
+    waiting, response = start_wait(client)
+    second = email("second")
+    finish_wait(waiting, response)
+    hints(drain(client), [(hierarchy, 0x0100), (contents, 0x8100)])
+    assert seek(contents) == []
+    _, added, extra = rows(contents, content_tags)
+    assert len(added) == 2 and not extra and added[0] == first_rows[0]
+    third = email("third")
+    _, silent_added, extra = rows(silent, content_tags)
+    assert len(silent_added) == 2 and silent_added[0] == added[1], "live cursor repeated or skipped a later arrival"
+    assert {event[:2] for event in extra} == {(hierarchy, 0x0100), (contents, 0x8100)}
+    _, later, extra = rows(contents, content_tags)
+    assert later == [silent_added[-1]] and not extra
+    jmap("Email/set", {"update": {first: {"keywords/$seen": True}}})
+    hints(drain(client), [(hierarchy, 0x0100), (contents, 0x8100)])
+    assert seek(contents) == []
+    _, modified, extra = rows(contents, content_tags)
+    assert len(modified) == 3 and modified[0] == [first_rows[0][0], 1] and not extra
+
+    assert client.rops(b"\x81\0\0", [contents])[1] == b"\x81\0" + b"\0" * 4
+    fourth = email("after reset")
+    hints(drain(client), [(hierarchy, 0x0100)])
+    _, missing_columns, _ = client.rops(b"\x15\0\0\0\1\1\0", [contents])
+    assert missing_columns == b"\x15\0" + struct.pack("<I", 0x4b9)
+    assert drain(client) == b"", "a failed view operation activated notifications"
+    assert columns(contents, content_tags) == []
+    _, reset, extra = rows(contents, content_tags)
+    assert len(reset) == 4 and not extra
+    jmap("Email/set", {"destroy": [fourth]})
+    hints(drain(client), [(hierarchy, 0x0100), (contents, 0x8100)])
+    assert seek(contents) == []
+    _, remaining, extra = rows(contents, content_tags)
+    assert len(remaining) == 3 and not extra
+
+    cursor_extra = email("cursor successor")
+    hints(drain(client), [(hierarchy, 0x0100), (contents, 0x8100)])
+    assert seek(contents) == []
+    assert len(rows(contents, content_tags, count=2)[1]) == 2
+    # Delete both an earlier row and the cursor's next row. Retaining its old
+    # numeric offset would skip the surviving successor.
+    jmap("Email/set", {"destroy": [first, third]})
+    hints(drain(client), [(hierarchy, 0x0100), (contents, 0x8100)])
+    _, successor, extra = rows(contents, content_tags)
+    assert len(successor) == 1 and not extra, "deleting the cursor row skipped its surviving successor"
+
+    child = jmap("Mailbox/set", {"create": {"n": {"name": "Subtree child", "parentId": parent}}})["created"]["n"]["id"]
+    hints(drain(client), [(hierarchy, 0x0100)])
+    deep = open_table(parent_handle, hierarchy=True, flags=0x44)
+    assert columns(deep, hierarchy_tags) == []
+    _, children, extra = rows(deep, hierarchy_tags)
+    assert len(children) == 1 and children[0][0] == "Subtree child" and not extra
+    grandchild = jmap("Mailbox/set", {"create": {"n": {"name": "Subtree grandchild", "parentId": child}}})["created"]["n"]["id"]
+    hints(drain(client), [(deep, 0x0100)])
+    assert seek(deep) == []
+    _, descendants, extra = rows(deep, hierarchy_tags)
+    assert len(descendants) == 2 and not extra
+    jmap("Mailbox/set", {"update": {child: {"parentId": None}}})
+    hints(drain(client), [(hierarchy, 0x0100), (deep, 0x0100)])
+    assert seek(deep) == []
+    assert rows(deep, hierarchy_tags)[1:] == ([], [])
+    jmap("Mailbox/set", {"destroy": [grandchild, child]})
+    hints(drain(client), [(hierarchy, 0x0100)])
+    release(deep)
+    release(contents)
+    release(hierarchy)
+    fifth = email("silent only")
+    assert drain(client) == b"", "released or NoNotifications table retained a watch"
+    assert seek(silent) == []
+    _, silent_final, extra = rows(silent, content_tags)
+    assert len(silent_final) == 3 and not extra
+    release(silent)
+    release(parent_handle)
+    release(ipm)
+    jmap("Email/set", {"destroy": [second, cursor_extra, fifth]})
+    jmap("Mailbox/set", {"destroy": [parent, before_view]})
+    assert drain(client) == b""
+    print("Live MAPI tables: automatic watches, waits, cursor refresh, NoNotifications, subtree scope, reset and release passed.")
+
+
+def budget(port, fixture, tls, Client, path, connect, logon):
+    """The parent fixture reserves all but TWO global snapshot rows."""
+    authorization = "Basic " + base64.b64encode((fixture["email"] + ":" + fixture["password"]).encode()).decode()
+
+    def jmap(name, arguments):
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+        connection.request("POST", "/jmap", json.dumps({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [[name, {"accountId": fixture["owner"], **arguments}, "c"]]}).encode(),
+            {"Authorization": authorization, "Content-Type": "application/json"})
+        response = connection.getresponse()
+        result = json.loads(response.read())["methodResponses"][0]
+        assert response.status == 200 and result[0] == name, result
+        connection.close()
+        return result[1]
+
+    inbox, = [item["id"] for item in jmap("Mailbox/get", {"properties": ["id", "role"]})["list"] if item.get("role") == "inbox"]
+
+    def email(label):
+        return jmap("Email/set", {"create": {"n": {"mailboxIds": {inbox: True}, "from": [{"email": fixture["email"]}],
+            "subject": "Row budget " + label, "textBody": [{"partId": "text", "type": "text/plain"}],
+            "bodyValues": {"text": {"value": "Row budget body"}}}}})["created"]["n"]["id"]
+
+    first, second = email("first"), email("second")
+    client = Client(path)
+    assert client.call("Connect", connect)[0] == 0
+    _, response, handles = client.rops(logon, [0xffffffff])
+    store = handles[0]
+    folders = struct.unpack_from("<13Q", response, 7)
+    _, response, handles = client.rops(b"\2\0\0\1" + struct.pack("<Q", folders[4]) + b"\0", [store, 0xffffffff])
+    assert response == b"\2\1" + b"\0" * 6
+    inbox_handle = handles[1]
+
+    def open_table(hierarchy=False):
+        tag = 4 if hierarchy else 5
+        _, response, handles = client.rops(bytes([tag, 0, 0, 1, 0x40]), [inbox_handle, 0xffffffff])
+        assert response[:6] == bytes([tag, 1]) + b"\0" * 4, response.hex()
+        table = handles[1]
+        tags = [0x67480014] if hierarchy else [0x674a0014, 0x0e070003]
+        _, response, _ = client.rops(b"\x12\0\0\0" + struct.pack("<H", len(tags)) + struct.pack("<" + "I" * len(tags), *tags), [table])
+        assert response == b"\x12\0" + b"\0" * 5
+        return table
+
+    def query(table, hierarchy=False, error=None, changed=False, reset=False):
+        request = b"\x15\0\0\1\1\x10\0"  # NoAdvance
+        if reset:
+            request = b"\x18\0\0\0" + struct.pack("<iB", 0, 0) + request
+        _, response, _ = client.rops(request, [table])
+        if reset:
+            assert response[:11] == b"\x18\0" + b"\0" * 9
+            response = response[11:]
+        if error is not None:
+            assert response[:6] == b"\x15\0" + struct.pack("<I", error), response.hex()
+            offset, values = 6, []
+        else:
+            assert response[:6] == b"\x15\0" + b"\0" * 4, response.hex()
+            _, count = struct.unpack_from("<BH", response, 6)
+            offset, values = 9, []
+            for _ in range(count):
+                assert response[offset] == 0
+                if hierarchy:
+                    values.append(struct.unpack_from("<Q", response, offset + 1)[0])
+                    offset += 9
+                else:
+                    values.append(struct.unpack_from("<QI", response, offset + 1))
+                    offset += 13
+        expected = b"\x2a" + struct.pack("<IBHH", table, 0, 0x0100 if hierarchy else 0x8100, 1) if changed else b""
+        assert response[offset:] == expected, response[offset:].hex()
+        return values
+
+    def release(table):
+        assert client.rops(b"\1\0\0", [table])[1] == b""
+
+    table = open_table()
+    original = query(table)
+    assert len(original) == 2
+    assert client.rops(b"\x1a\0\0" + struct.pack("<II", 5, 2), [table])[1] == b"\x1a\0" + b"\0" * 4
+    assert client.rops(b"\x17\0\0", [table])[1] == b"\x17\0" + b"\0" * 4 + struct.pack("<II", 2, 2)
+    assert client.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [table])[1] == b"\x1a\0" + b"\0" * 4
+    jmap("Email/set", {"update": {first: {"keywords/$seen": True}}})
+    modified = query(table, changed=True)
+    assert modified == [(original[0][0], 1), original[1]], "same-size refresh required a second reservation"
+    third = email("denied growth")
+    query(table, error=0x8004010b, changed=True)
+    jmap("Email/set", {"destroy": [third]})
+    assert query(table, changed=True) == modified, "failed growth damaged the next refresh"
+    jmap("Email/set", {"destroy": [second]})
+    assert query(table, changed=True) == [modified[0]]
+    replacement = open_table()
+    assert query(replacement) == [modified[0]], "shrinking did not release its row reservation"
+    release(table)
+    fourth = email("growth after release")
+    assert len(query(replacement, changed=True)) == 2
+    release(replacement)
+    jmap("Email/set", {"destroy": [first, fourth]})
+
+    # This two-row subtree is much smaller than the account's complete folder
+    # hierarchy. Its view must reserve only its own rows, then reuse them.
+    children = jmap("Mailbox/set", {"create": {"a": {"name": "Budget a", "parentId": inbox}, "b": {"name": "Budget b", "parentId": inbox}}})["created"]
+    hierarchy = open_table(hierarchy=True)
+    before = query(hierarchy, hierarchy=True)
+    assert len(before) == 2
+    jmap("Mailbox/set", {"update": {children["a"]["id"]: {"name": "Budget z"}}})
+    assert query(hierarchy, hierarchy=True, changed=True, reset=True) == list(reversed(before))
+    third = jmap("Mailbox/set", {"create": {"n": {"name": "Budget c", "parentId": inbox}}})["created"]["n"]["id"]
+    query(hierarchy, hierarchy=True, error=0x8004010b, changed=True)
+    jmap("Mailbox/set", {"destroy": [third]})
+    assert query(hierarchy, hierarchy=True, changed=True) == list(reversed(before))
+    release(hierarchy)
+    jmap("Mailbox/set", {"destroy": [entry["id"] for entry in children.values()]})
+    assert client.call("Disconnect", b"\0" * 4)[0] == 0
+    print("Live MAPI tables reuse two reserved rows, reject excess growth atomically, shrink, release and recover.")

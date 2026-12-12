@@ -163,6 +163,7 @@ enum Operation {
         count: u16,
     },
     TableStatus,
+    ResetTable,
     Position,
     Seek {
         origin: u8,
@@ -259,6 +260,7 @@ impl Request {
             Operation::PropertyList => 6 + 2 + 128 * 4,
             Operation::Hierarchy { .. } | Operation::Contents { .. } => 10,
             Operation::Columns { .. } | Operation::TableStatus => 7,
+            Operation::ResetTable => 6,
             Operation::Rows { .. } => 9,
             Operation::Position => 14,
             Operation::Seek { .. } => 11,
@@ -498,6 +500,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 count: rops.u16()?,
             },
             0x16 => Operation::TableStatus,
+            0x81 => Operation::ResetTable,
             0x17 => Operation::Position,
             0x18 => Operation::Seek {
                 origin: rops.byte()?,
@@ -971,6 +974,13 @@ async fn single(
     request: &Request,
     out: &mut Writer,
 ) -> Result<()> {
+    let view = matches!(
+        request.op,
+        Operation::Rows { .. }
+            | Operation::Position
+            | Operation::Seek { .. }
+            | Operation::Fraction { .. }
+    );
     if let Some(Object::Table { rows, .. }) = context.handles.get(&handles[request.index as usize])
     {
         if let Some(next) = tables::refresh(app, user, rows).await? {
@@ -988,6 +998,29 @@ async fn single(
             }
         }
     }
+    if view && context.logons.contains_key(&request.logon) {
+        let ipm = context.logons[&request.logon][3];
+        if let Some(Object::Table {
+            logon,
+            rows,
+            position,
+            watch,
+            ..
+        }) = context.handles.get_mut(&handles[request.index as usize])
+        {
+            if *logon == request.logon {
+                let bookmark = tables::Bookmark::capture(rows, *position)?;
+                if tables::refresh_live(app, user, rows, ipm).await? {
+                    *position = bookmark.restore(rows)?;
+                }
+                if let Some(watch) = watch {
+                    if let Some(scope) = tables::scope(rows, ipm)? {
+                        watch.update_scope(scope)?;
+                    }
+                }
+            }
+        }
+    }
     match &request.op {
         Operation::RegisterNotification {
             output,
@@ -999,7 +1032,13 @@ async fn single(
             );
             context.can_allocate()?;
             ensure!(
-                context.notifications.snapshot()?.len() < 32,
+                context
+                    .notifications
+                    .snapshot()?
+                    .iter()
+                    .filter(|subscription| !subscription.is_table())
+                    .count()
+                    < 32,
                 CoreError::Quota
             );
             let mut tx = app.pool.begin().await?;
@@ -1262,6 +1301,7 @@ async fn single(
                 columns: Vec::new(),
                 position: 0,
                 unicode,
+                watch: None,
             })?;
         }
         Operation::OpenMessage {
@@ -2226,6 +2266,7 @@ async fn single(
                     columns: Vec::new(),
                     position: 0,
                     unicode: flags & 0x40 != 0,
+                    watch: None,
                 })?;
                 keep_editor(context, handles[request.index as usize], &root);
                 handles[*output as usize] = handle;
@@ -2239,6 +2280,7 @@ async fn single(
                 columns: Vec::new(),
                 position: 0,
                 unicode: flags & 0x40 != 0,
+                watch: None,
             })?;
         }
         Operation::OpenAttachment {
@@ -2421,6 +2463,24 @@ async fn single(
             );
             out.byte(0)?;
         }
+        Operation::ResetTable => {
+            object(context, handles, request)?;
+            let Some(Object::Table {
+                columns,
+                position,
+                watch,
+                ..
+            }) = context.handles.get_mut(&handles[request.index as usize])
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            if let Some(subscription) = watch.take() {
+                subscription.cancel();
+            }
+            columns.clear();
+            *position = 0;
+            context.notifications.changed.notify_waiters();
+        }
         Operation::Position => {
             let Object::Table { rows, position, .. } = object(context, handles, request)? else {
                 return Err(Failure(0x80040102).into());
@@ -2460,19 +2520,38 @@ async fn single(
             denominator,
         } => {
             object(context, handles, request)?;
-            ensure!(
-                *denominator != 0 && numerator <= denominator,
-                Failure(0x80070057)
-            );
+            ensure!(*denominator != 0, Failure(0x80070057));
             let Some(Object::Table { rows, position, .. }) =
                 context.handles.get_mut(&handles[request.index as usize])
             else {
                 return Err(Failure(0x80040102).into());
             };
-            *position =
-                ((rows.rows.len() as u64) * (*numerator as u64) / (*denominator as u64)) as usize;
+            *position = if numerator >= denominator {
+                rows.rows.len()
+            } else {
+                ((rows.rows.len() as u64) * (*numerator as u64) / (*denominator as u64)) as usize
+            };
         }
         Operation::Release => unreachable!("Release is handled without a response"),
+    }
+    if view {
+        let state = context.notifications.clone();
+        let ipm = context.logons[&request.logon][3];
+        let handle = handles[request.index as usize];
+        if let Some(Object::Table { rows, watch, .. }) = context.handles.get_mut(&handle) {
+            if watch.is_none() && tables::notifies(rows) {
+                if let Some(scope) = tables::scope(rows, ipm)? {
+                    let subscription = std::sync::Arc::new(notifications::Subscription::table(
+                        request.logon,
+                        handle,
+                        scope,
+                        rows.head,
+                    ));
+                    state.insert(&subscription)?;
+                    *watch = Some(subscription);
+                }
+            }
+        }
     }
     Ok(())
 }

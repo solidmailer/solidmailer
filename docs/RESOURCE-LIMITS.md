@@ -25,6 +25,7 @@ body search index retains the first 8 MiB of normalized text.
 | MAPI development contexts | 16 per account and 1024 globally; 15-minute idle timeout and 12-hour maximum lifetime |
 | MAPI handles and tables | 256 handles and 32 tables per context; table rows share the 300,000-row global mail snapshot budget |
 | MAPI object notifications | 32 subscriptions per context; the existing bounded account journal retains pending details; expired history requires a fresh context |
+| MAPI table notifications | Up to 32 automatic watches per context, separate from object subscriptions; basic events coalesce changes, and live refresh reuses existing row reservations |
 | MAPI notification waits | One per mailbox context, up to 5 minutes; separate shared long-poll admission, without retaining an ordinary request guard or database connection while idle |
 | MAPI mailbox wire data | 256 KiB request, 512 ROPs per batch, 256 handle references, 256 properties per get and 128 table columns; bounded 32 KiB property output |
 | MAPI address book | 256 KiB request; 128 rows per page, 128 columns, 256 names and 4096 explicit IDs per request; 1 MiB reply |

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from dissect.util.compression import lzxpress
 
 
-def run(port, fixture, tls, notifications_only=False):
+def run(port, fixture, tls, mode=None):
     # Validate the published DIRECT2 patterns with a separate decoder as well
     # as the native Rust codec's structured property tests.
     for data, expected in [(b"\0\0\0\x11ABC\x10\0DEF", b"ABCABCDEF"),
@@ -105,11 +105,14 @@ def run(port, fixture, tls, notifications_only=False):
         url = urlsplit(published[-1])
         paths.append(url.path + "?" + url.query)
     mail, address_book = Client(paths[0]), Client(paths[1])
-    if notifications_only:
+    if mode:
         connect = dn.encode("ascii") + b"\0" + struct.pack("<5I", 0, 1252, 1033, 1033, 0)
         logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(dn) + 1) + dn.encode("ascii") + b"\0"
         import mapi_notifications
-        mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
+        if mode == "table-budget":
+            mapi_notifications.budget(port, fixture, tls, Client, paths[0], connect, logon)
+        else:
+            mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
         return
     server_dn = document.find(f".//{{{result_ns}}}ServerDN").text
     database_dn = document.find(f".//{{{result_ns}}}MdbDN").text
@@ -294,7 +297,9 @@ def run(port, fixture, tls, notifications_only=False):
     parent = jmap("Mailbox/set", {"create": {"p": {"name": "MAPI café"}}})["created"]["p"]["id"]
     child = jmap("Mailbox/set", {"create": {"c": {"name": "Child 📨", "parentId": parent}}})["created"]["c"]["id"]
     _, _, ipm = mail.rops(b"\2\0\0\1" + struct.pack("<Q", folders[3]) + b"\0", [store, 0xffffffff])
-    _, hierarchy, table_handles = mail.rops(b"\4\0\0\1\x44", [ipm[1], 0xffffffff])
+    # These property/stream checks opt out of unsolicited table notifications;
+    # the dedicated notification client exercises enabled live table watches.
+    _, hierarchy, table_handles = mail.rops(b"\4\0\0\1\x54", [ipm[1], 0xffffffff])
     assert hierarchy[:6] == b"\4\1\0\0\0\0"
     total = struct.unpack_from("<I", hierarchy, 6)[0]
     table = table_handles[1]
@@ -386,7 +391,7 @@ def run(port, fixture, tls, notifications_only=False):
     }})
     assert set(created["created"]) == {"a", "b", "large"}, created
     native_ids = [created["created"][key]["id"] for key in ("a", "b", "large")]
-    _, contents, content_handles = mail.rops(b"\5\0\0\1\x40", [inbox_handle, 0xffffffff])
+    _, contents, content_handles = mail.rops(b"\5\0\0\1\x50", [inbox_handle, 0xffffffff])
     assert contents[:6] == b"\5\1\0\0\0\0" and struct.unpack_from("<I", contents, 6)[0] == 3
     table = content_handles[1]
     table_columns = [0x674a0014, 0x67480014, 0x0037001f, 0x0e070003, 0x0fff0102, 0x00390040]
@@ -776,7 +781,7 @@ def run(port, fixture, tls, notifications_only=False):
         return base64.b64encode(b"SMV1" + uuid.UUID(fixture["owner"]).bytes + uuid.UUID(email_id).bytes + uuid.UUID(draft_mailbox_id).bytes).decode()
 
     def find_draft_mid(subject):
-        _, _, handles = mail.rops(b"\5\0\0\1\0", [drafts_handle, 0xffffffff])
+        _, _, handles = mail.rops(b"\5\0\0\1\x10", [drafts_handle, 0xffffffff])
         handle = handles[1]
         tags = [0x674a0014, 0x0037001f]
         mail.rops(b"\x12\0\0\0" + struct.pack("<HII", 2, *tags), [handle])
@@ -1789,7 +1794,7 @@ def run(port, fixture, tls, notifications_only=False):
     native_ids.append(legacy_id)
     native_subject = jmap("Email/get", {"ids": [legacy_id], "properties": ["subject"]})["list"][0]["subject"]
     assert native_subject == "ÿ" * 150000 and len(native_subject.encode()) > 262144
-    _, _, fresh_contents = mail.rops(b"\5\0\0\1\x40", [inbox_handle, 0xffffffff])
+    _, _, fresh_contents = mail.rops(b"\5\0\0\1\x50", [inbox_handle, 0xffffffff])
     fresh_table = fresh_contents[1]
     mail.rops(b"\x12\0\0\0" + struct.pack("<HI", 1, 0x674a0014), [fresh_table])
     _, fresh_rows, _ = mail.rops(b"\x15\0\0\0\1" + struct.pack("<H", 16), [fresh_table])
@@ -1830,7 +1835,7 @@ def run(port, fixture, tls, notifications_only=False):
     assert mail.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [table])[1] == b"\x1a\0" + b"\0" * 4
     assert jmap("Email/set", {"destroy": [native_ids[1]]})["destroyed"] == [native_ids[1]]
     origin, remaining = table_rows(count=100)
-    assert origin == 2 and len(remaining) == 2 and {row[0] for row in remaining} == {mid, large_mid}
+    assert origin == 2 and len(remaining) == 3 and {row[0] for row in remaining} == {mid, large_mid, legacy_mid}, "an open contents table did not incorporate later arrivals"
     # A release for an unrelated LogonId must not invalidate this mailbox.
     mail.rops(b"\1\1\0", [store])
     _, state, _ = mail.rops(b"\x7b\0\0", [store])

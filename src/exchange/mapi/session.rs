@@ -104,6 +104,7 @@ pub(super) enum Object {
         columns: Vec<u32>,
         position: usize,
         unicode: bool,
+        watch: Option<Arc<super::notifications::Subscription>>,
     },
 }
 impl Object {

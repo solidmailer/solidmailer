@@ -1,6 +1,6 @@
 //! Stable hierarchy cursors share the server-wide snapshot admission budget.
 use super::{
-    attachment_state, attachments, identifiers, messages,
+    attachment_state, attachments, identifiers, messages, notifications,
     properties::{Properties, Value},
     store::{self, Folder, Kind},
     wire::Writer,
@@ -10,7 +10,8 @@ use crate::{
     model::User,
 };
 use anyhow::{Result, ensure};
-use sqlx::{Postgres, Transaction};
+use futures::TryStreamExt;
+use sqlx::{Acquire, Postgres, Transaction};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
@@ -19,13 +20,19 @@ pub(super) struct Snapshot {
     pub rows: Vec<(u64, u32)>,
     kind: TableKind,
     _permit: OwnedSemaphorePermit,
+    pub head: i64,
+    dirty: bool,
 }
 #[derive(Clone)]
 enum TableKind {
-    Hierarchy,
+    Hierarchy {
+        folder: u64,
+        flags: u8,
+    },
     Contents {
         folder: u64,
         mailbox: Option<Uuid>,
+        flags: u8,
     },
     Attachments {
         source: attachments::Source,
@@ -34,6 +41,82 @@ enum TableKind {
     EditingAttachments {
         lease: Arc<attachment_state::Lease>,
     },
+}
+pub(super) enum Bookmark {
+    Contents { boundary: Option<(i64, bool)> },
+    Hierarchy { rows: Vec<u64>, position: usize },
+    Other(usize),
+}
+impl Bookmark {
+    pub fn capture(snapshot: &Snapshot, position: usize) -> Result<Self> {
+        Ok(match snapshot.kind {
+            TableKind::Contents { .. } => Self::Contents {
+                boundary: if let Some(row) = snapshot.rows.get(position) {
+                    Some((identifiers::counter(row.0)?, false))
+                } else {
+                    snapshot
+                        .rows
+                        .last()
+                        .map(|row| identifiers::counter(row.0).map(|id| (id, true)))
+                        .transpose()?
+                },
+            },
+            TableKind::Hierarchy { .. } => Self::Hierarchy {
+                rows: snapshot.rows.iter().map(|row| row.0).collect(),
+                position,
+            },
+            _ => Self::Other(position),
+        })
+    }
+    pub fn restore(self, snapshot: &Snapshot) -> Result<usize> {
+        Ok(match self {
+            Self::Contents { boundary: None } => 0,
+            Self::Contents {
+                boundary: Some((boundary, inclusive)),
+            } => {
+                // Native short-ID integers are not numerically ordered by
+                // their global counters. Compare the decoded counters used by
+                // the database's order, including when the anchor was deleted.
+                let (mut low, mut high) = (0, snapshot.rows.len());
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    let counter = identifiers::counter(snapshot.rows[middle].0)?;
+                    if counter < boundary || (inclusive && counter == boundary) {
+                        low = middle + 1;
+                    } else {
+                        high = middle;
+                    }
+                }
+                low
+            }
+            Self::Hierarchy { rows, position } => {
+                if let Some(index) = rows
+                    .get(position)
+                    .and_then(|id| snapshot.rows.iter().position(|row| row.0 == *id))
+                {
+                    return Ok(index);
+                }
+                let positions = snapshot
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (row.0, index))
+                    .collect::<HashMap<_, _>>();
+                let split = position.min(rows.len());
+                rows[split..]
+                    .iter()
+                    .find_map(|id| positions.get(id).copied())
+                    .or_else(|| {
+                        rows[..split]
+                            .iter()
+                            .rev()
+                            .find_map(|id| positions.get(id).map(|index| index + 1))
+                    })
+                    .unwrap_or(0)
+            }
+            Self::Other(position) => position.min(snapshot.rows.len()),
+        })
+    }
 }
 pub(super) fn editing_root(snapshot: &Snapshot) -> Option<Arc<super::editors::Editor>> {
     match &snapshot.kind {
@@ -66,6 +149,8 @@ pub(super) async fn editing_attachments(
             lease: Arc::new(attachment_state::Set::lease(root)),
         },
         _permit: permit,
+        head: 0,
+        dirty: false,
     }))
 }
 pub(super) async fn refresh(
@@ -99,6 +184,8 @@ pub(super) async fn refresh(
             lease: lease.clone(),
         },
         _permit: permit,
+        head: 0,
+        dirty: false,
     })))
 }
 pub(super) async fn attachments(
@@ -125,6 +212,8 @@ pub(super) async fn attachments(
             .collect(),
         kind: TableKind::Attachments { source, writable },
         _permit: permit,
+        head: 0,
+        dirty: false,
     }))
 }
 pub(super) async fn contents(
@@ -184,11 +273,18 @@ pub(super) async fn contents(
         .into_iter()
         .map(|id| Ok((identifiers::short(id)?, 0)))
         .collect::<Result<Vec<_>>>()?;
+    let (head, _) = notifications::head(&mut tx, user.id).await?;
     tx.commit().await?;
     Ok(Arc::new(Snapshot {
         rows,
-        kind: TableKind::Contents { folder, mailbox },
+        kind: TableKind::Contents {
+            folder,
+            mailbox,
+            flags,
+        },
         _permit: permit,
+        head,
+        dirty: false,
     }))
 }
 pub(super) async fn hierarchy(
@@ -197,8 +293,9 @@ pub(super) async fn hierarchy(
     folder: u64,
     flags: u8,
 ) -> Result<Arc<Snapshot>> {
+    ensure!(flags & 0x80 == 0, super::rop::Failure(0x80040102));
     ensure!(
-        flags & 3 == 0,
+        flags & !0xfc == 0,
         CoreError::Invalid("invalid hierarchy flags".into())
     );
     let mut tx = app.pool.begin().await?;
@@ -207,8 +304,49 @@ pub(super) async fn hierarchy(
         folders.all.iter().any(|entry| entry.id == folder),
         CoreError::NotFound
     );
+    let mut count = 0;
+    hierarchy_visit(&folders.all, folder, flags, |_, _| {
+        count += 1;
+        Ok(())
+    })?;
+    let permit = app
+        .snapshot_budget
+        .clone()
+        .try_acquire_many_owned(count)
+        .map_err(|_| CoreError::RateLimited)?;
+    let mut rows = Vec::new();
+    hierarchy_rows(&folders.all, folder, flags, &mut rows)?;
+    let (head, _) = notifications::head(&mut tx, user.id).await?;
+    tx.commit().await?;
+    Ok(Arc::new(Snapshot {
+        rows,
+        kind: TableKind::Hierarchy { folder, flags },
+        _permit: permit,
+        head,
+        dirty: false,
+    }))
+}
+
+fn hierarchy_rows(
+    folders: &[Folder],
+    folder: u64,
+    flags: u8,
+    rows: &mut Vec<(u64, u32)>,
+) -> Result<()> {
+    rows.clear();
+    hierarchy_visit(folders, folder, flags, |id, depth| {
+        rows.push((id, depth));
+        Ok(())
+    })
+}
+fn hierarchy_visit(
+    folders: &[Folder],
+    folder: u64,
+    flags: u8,
+    mut visit: impl FnMut(u64, u32) -> Result<()>,
+) -> Result<()> {
     let mut children: HashMap<u64, Vec<&Folder>> = HashMap::new();
-    for entry in &folders.all {
+    for entry in folders {
         if let Some(parent) = entry.parent {
             children.entry(parent).or_default().push(entry);
         }
@@ -216,12 +354,6 @@ pub(super) async fn hierarchy(
     for entries in children.values_mut() {
         entries.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
     }
-    let permit = app
-        .snapshot_budget
-        .clone()
-        .try_acquire_many_owned(folders.all.len() as u32)
-        .map_err(|_| CoreError::RateLimited)?;
-    let mut rows = Vec::new();
     if flags & 0x20 == 0 {
         let mut pending = children
             .get(&folder)
@@ -230,9 +362,11 @@ pub(super) async fn hierarchy(
             .rev()
             .map(|entry| (entry.id, 1u32))
             .collect::<Vec<_>>();
+        let mut count = 0;
         while let Some((id, depth)) = pending.pop() {
-            ensure!(rows.len() < 12000 && depth <= 64, CoreError::Quota);
-            rows.push((id, depth));
+            ensure!(count < 12000 && depth <= 64, CoreError::Quota);
+            count += 1;
+            visit(id, depth)?;
             if flags & 4 != 0 {
                 pending.extend(
                     children
@@ -245,16 +379,146 @@ pub(super) async fn hierarchy(
             }
         }
     }
-    let mut permit = permit;
-    if let Some(extra) = permit.split(folders.all.len() - rows.len()) {
-        drop(extra);
+    Ok(())
+}
+
+pub(super) fn scope(snapshot: &Snapshot, ipm: u64) -> Result<Option<notifications::TableScope>> {
+    Ok(match snapshot.kind {
+        TableKind::Contents {
+            folder,
+            mailbox: Some(_),
+            flags,
+        } if flags & 0x22 == 0 => Some(notifications::TableScope::Contents(identifiers::counter(
+            folder,
+        )?)),
+        TableKind::Hierarchy { folder, flags } if flags & 0x20 == 0 => {
+            let mut folders = snapshot
+                .rows
+                .iter()
+                .map(|row| identifiers::counter(row.0))
+                .collect::<Result<Vec<_>>>()?;
+            folders.push(identifiers::counter(folder)?);
+            Some(notifications::TableScope::Hierarchy {
+                folders,
+                ipm: identifiers::counter(ipm)?,
+            })
+        }
+        _ => None,
+    })
+}
+pub(super) fn notifies(snapshot: &Snapshot) -> bool {
+    match snapshot.kind {
+        TableKind::Contents { flags, .. } | TableKind::Hierarchy { flags, .. } => flags & 0x10 == 0,
+        _ => false,
     }
+}
+fn reserve(snapshot: &mut Snapshot, app: &App, count: usize) -> Result<()> {
+    if count > snapshot._permit.num_permits() {
+        let extra = app
+            .snapshot_budget
+            .clone()
+            .try_acquire_many_owned((count - snapshot._permit.num_permits()) as u32)
+            .map_err(|_| CoreError::RateLimited)?;
+        snapshot._permit.merge(extra);
+    }
+    Ok(())
+}
+// Reuse the original table's reservation and allocation. A full table can be
+// refreshed without simultaneously charging a second full snapshot.
+pub(super) async fn refresh_live(
+    app: &App,
+    user: &User,
+    snapshot: &mut Arc<Snapshot>,
+    ipm: u64,
+) -> Result<bool> {
+    let Some(scope) = scope(snapshot, ipm)? else {
+        return Ok(false);
+    };
+    let snapshot = Arc::get_mut(snapshot).ok_or(CoreError::RateLimited)?;
+    let mut connection = super::editors::SavingConnection {
+        connection: Some(app.pool.acquire().await?),
+        complete: false,
+    };
+    let mut tx = connection
+        .connection
+        .as_mut()
+        .expect("live table connection")
+        .begin()
+        .await?;
+    crate::core::lock_owner(&mut tx, user.id).await?;
+    let (head, floor) = notifications::head(&mut tx, user.id).await?;
+    let changed = snapshot.dirty
+        || snapshot.head < floor
+        || (snapshot.head < head
+            && notifications::table_changed(&mut tx, user.id, snapshot.head, &scope).await?);
+    if changed {
+        snapshot.dirty = true;
+        match snapshot.kind.clone() {
+            TableKind::Contents {
+                folder, mailbox, ..
+            } => {
+                ensure!(
+                    store::exists(&mut tx, user.id, folder).await?
+                        && messages::mailbox(&mut tx, user.id, folder).await? == mailbox,
+                    CoreError::NotFound
+                );
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2",
+                )
+                .bind(user.id)
+                .bind(mailbox)
+                .fetch_one(&mut *tx)
+                .await?;
+                ensure!(count <= 300000, CoreError::Quota);
+                reserve(snapshot, app, count as usize)?;
+                let mut ids = sqlx::query_scalar::<_, i64>("SELECT mapi_id FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 ORDER BY mapi_id LIMIT 300001").bind(user.id).bind(mailbox).fetch(&mut *tx);
+                let mut index = 0;
+                while let Some(id) = ids.try_next().await? {
+                    ensure!(index < count as usize, CoreError::RateLimited);
+                    let row = (identifiers::short(id)?, 0);
+                    if let Some(existing) = snapshot.rows.get_mut(index) {
+                        *existing = row;
+                    } else {
+                        snapshot.rows.push(row);
+                    }
+                    index += 1;
+                }
+                ensure!(index == count as usize, CoreError::RateLimited);
+                snapshot.rows.truncate(index);
+            }
+            TableKind::Hierarchy { folder, flags } => {
+                let folders = store::folders(&mut tx, user.id).await?;
+                ensure!(
+                    folders.all.iter().any(|entry| entry.id == folder),
+                    CoreError::NotFound
+                );
+                let mut count = 0;
+                hierarchy_visit(&folders.all, folder, flags, |_, _| {
+                    count += 1;
+                    Ok(())
+                })?;
+                reserve(snapshot, app, count)?;
+                hierarchy_rows(&folders.all, folder, flags, &mut snapshot.rows)?;
+            }
+            _ => unreachable!("live scope belongs to a mail table"),
+        }
+    }
+    // Hierarchy mapping may itself have created folders in the same fence.
+    let (head, _) = notifications::head(&mut tx, user.id).await?;
     tx.commit().await?;
-    Ok(Arc::new(Snapshot {
-        rows,
-        kind: TableKind::Hierarchy,
-        _permit: permit,
-    }))
+    connection.complete = true;
+    snapshot.head = head;
+    snapshot.dirty = false;
+    if changed {
+        snapshot.rows.shrink_to_fit();
+        if let Some(extra) = snapshot
+            ._permit
+            .split(snapshot._permit.num_permits() - snapshot.rows.len())
+        {
+            drop(extra);
+        }
+    }
+    Ok(changed)
 }
 
 fn folder_properties(
@@ -348,7 +612,10 @@ pub(super) async fn query(
         flags & !3 == 0 && !columns.is_empty(),
         CoreError::Invalid("invalid table query".into())
     );
-    if let TableKind::Contents { folder, mailbox } = &snapshot.kind {
+    if let TableKind::Contents {
+        folder, mailbox, ..
+    } = &snapshot.kind
+    {
         return query_contents(
             app, user, snapshot, *folder, *mailbox, columns, position, unicode, codepage, flags,
             forward, count, out,
@@ -656,4 +923,74 @@ fn write_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn snapshot(ids: &[i64], hierarchy: bool) -> Snapshot {
+        let permit = Arc::new(tokio::sync::Semaphore::new(ids.len()))
+            .try_acquire_many_owned(ids.len() as u32)
+            .unwrap();
+        Snapshot {
+            rows: ids
+                .iter()
+                .map(|id| (identifiers::short(*id).unwrap(), 0))
+                .collect(),
+            kind: if hierarchy {
+                TableKind::Hierarchy {
+                    folder: identifiers::short(2).unwrap(),
+                    flags: 0x40,
+                }
+            } else {
+                TableKind::Contents {
+                    folder: identifiers::short(2).unwrap(),
+                    mailbox: Some(Uuid::new_v4()),
+                    flags: 0x40,
+                }
+            },
+            _permit: permit,
+            head: 0,
+            dirty: false,
+        }
+    }
+    #[test]
+    fn live_bookmarks_keep_successors_when_anchor_and_earlier_rows_disappear() {
+        let old = snapshot(&[1, 255, 256, 257], false);
+        let next = snapshot(&[255, 257, 300], false);
+        assert_eq!(
+            Bookmark::capture(&old, 2).unwrap().restore(&next).unwrap(),
+            1
+        );
+        let next = snapshot(&[255, 300], false);
+        assert_eq!(
+            Bookmark::capture(&old, 4).unwrap().restore(&next).unwrap(),
+            1
+        );
+        // The native integer's byte order reverses at the 255/256 boundary;
+        // comparing short IDs directly would return the wrong position.
+        assert!(identifiers::short(255).unwrap() > identifiers::short(256).unwrap());
+
+        let old = snapshot(&[900, 100, 200], true);
+        let next = snapshot(&[200, 300], true);
+        assert_eq!(
+            Bookmark::capture(&old, 1).unwrap().restore(&next).unwrap(),
+            0
+        );
+        let reordered = snapshot(&[200, 100, 900], true);
+        assert_eq!(
+            Bookmark::capture(&old, 1)
+                .unwrap()
+                .restore(&reordered)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            Bookmark::capture(&old, 3)
+                .unwrap()
+                .restore(&reordered)
+                .unwrap(),
+            1
+        );
+    }
 }

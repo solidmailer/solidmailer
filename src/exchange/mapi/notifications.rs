@@ -21,6 +21,16 @@ pub(super) struct Registration {
     pub types: u16,
     pub scope: Option<(u64, u64)>,
 }
+#[derive(Clone)]
+pub(super) enum TableScope {
+    Contents(i64),
+    Hierarchy { folders: Vec<i64>, ipm: i64 },
+}
+impl TableScope {
+    fn contents(&self) -> bool {
+        matches!(self, Self::Contents(_))
+    }
+}
 impl Registration {
     pub fn read(input: &mut Reader<'_>) -> Result<Self> {
         let types = input.u16()?;
@@ -63,7 +73,15 @@ impl State {
         self.valid()?;
         let mut subscriptions = self.subscriptions.lock().map_err(|_| Fault(1))?;
         subscriptions.retain(|entry| entry.upgrade().is_some_and(|s| s.active()));
-        ensure!(subscriptions.len() < 32, CoreError::Quota);
+        ensure!(
+            subscriptions
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|entry| entry.is_table() == subscription.is_table())
+                .count()
+                < 32,
+            CoreError::Quota
+        );
         subscriptions.push(Arc::downgrade(subscription));
         self.changed.notify_waiters();
         Ok(())
@@ -83,6 +101,7 @@ pub(super) struct Subscription {
     ipm: i64,
     cursor: Mutex<Cursor>,
     canceled: AtomicBool,
+    table: Option<Mutex<TableScope>>,
 }
 impl Subscription {
     pub fn new(logon: u8, handle: u32, request: Registration, ipm: u64, seq: i64) -> Result<Self> {
@@ -111,7 +130,44 @@ impl Subscription {
             ipm: identifiers::counter(ipm)?,
             cursor: Mutex::new(Cursor { seq, partial: 0 }),
             canceled: AtomicBool::new(false),
+            table: None,
         })
+    }
+    pub fn table(logon: u8, handle: u32, scope: TableScope, seq: i64) -> Self {
+        Self {
+            logon,
+            handle,
+            types: 0,
+            folder: None,
+            message: None,
+            ipm: 0,
+            cursor: Mutex::new(Cursor { seq, partial: 0 }),
+            canceled: AtomicBool::new(false),
+            table: Some(Mutex::new(scope)),
+        }
+    }
+    pub fn is_table(&self) -> bool {
+        self.table.is_some()
+    }
+    pub fn update_scope(&self, scope: TableScope) -> Result<()> {
+        *self
+            .table
+            .as_ref()
+            .ok_or(Fault(1))?
+            .lock()
+            .map_err(|_| Fault(1))? = scope;
+        Ok(())
+    }
+    fn table_scope(&self) -> Result<Option<TableScope>> {
+        self.table
+            .as_ref()
+            .map(|scope| {
+                scope
+                    .lock()
+                    .map(|scope| scope.clone())
+                    .map_err(|_| Fault(1).into())
+            })
+            .transpose()
     }
     pub fn cancel(&self) {
         self.canceled.store(true, Ordering::Release);
@@ -212,7 +268,7 @@ async fn rows(
     Ok(sqlx::query_as("SELECT seq,kind,COALESCE(mapi_operation,operation) operation,mapi_folder,mapi_mid,mapi_parent,mapi_old_parent,mapi_moved,mapi_new_mail,mapi_flags FROM exchange_events WHERE owner_id=$1 AND seq>$2 AND mapi_folder IS NOT NULL AND kind IN('message','folder') AND ($3::bigint IS NULL OR (mapi_folder=$3 AND ($4::bigint IS NULL OR mapi_mid=$4)) OR ($4 IS NULL AND kind='folder' AND (COALESCE(mapi_parent,$6)=$3 OR (mapi_moved AND COALESCE(mapi_old_parent,$6)=$3)))) AND ((COALESCE(mapi_operation,operation)='created' AND (($5 & 4)<>0 OR (mapi_new_mail AND ($5 & 2)<>0))) OR (COALESCE(mapi_operation,operation)='destroyed' AND ($5 & 8)<>0) OR (COALESCE(mapi_operation,operation)='updated' AND CASE WHEN mapi_moved THEN ($5 & 32)<>0 ELSE ($5 & 16)<>0 END)) ORDER BY seq LIMIT $7")
         .bind(owner).bind(cursor.seq).bind(sub.folder).bind(sub.message).bind(sub.types).bind(sub.ipm).bind(limit).fetch_all(&mut **tx).await?)
 }
-async fn head(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<(i64, i64)> {
+pub(super) async fn head(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<(i64, i64)> {
     Ok(
         sqlx::query_as("SELECT current_seq,floor_seq FROM exchange_event_states WHERE owner_id=$1")
             .bind(owner)
@@ -220,6 +276,28 @@ async fn head(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<(i64, i
             .await?
             .unwrap_or((0, 0)),
     )
+}
+pub(super) async fn table_changed(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    seq: i64,
+    scope: &TableScope,
+) -> Result<bool> {
+    Ok(match scope {
+        TableScope::Contents(folder) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM exchange_events WHERE owner_id=$1 AND seq>$2 AND mapi_folder=$3 AND (kind='message' OR (kind='folder' AND operation='destroyed')))")
+            .bind(owner).bind(seq).bind(folder).fetch_one(&mut **tx).await?,
+        TableScope::Hierarchy { folders, ipm } => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM exchange_events e LEFT JOIN exchange_objects d ON e.kind IN('dav_folder','dav_item') AND d.owner_id=e.owner_id AND d.kind='dav_folder' AND d.source_id=CASE WHEN e.kind='dav_folder' THEN e.source_id ELSE e.collection_id END WHERE e.owner_id=$1 AND e.seq>$2 AND (e.mapi_folder=ANY($3::bigint[]) OR (e.kind='folder' AND (COALESCE(e.mapi_parent,$4)=ANY($3) OR (e.mapi_moved AND COALESCE(e.mapi_old_parent,$4)=ANY($3)))) OR (e.kind='dav_folder' AND ($4=ANY($3) OR d.id=ANY($3))) OR (e.kind='dav_item' AND d.id=ANY($3))))")
+            .bind(owner).bind(seq).bind(folders).bind(ipm).fetch_one(&mut **tx).await?,
+    })
+}
+fn table_notification(subscription: &Subscription, scope: &TableScope) -> Result<Vec<u8>> {
+    let mut out = Writer::new(10);
+    out.byte(0x2a)?;
+    out.u32(subscription.handle)?;
+    out.byte(subscription.logon)?;
+    out.u16(if scope.contents() { 0x8100 } else { 0x0100 })?;
+    out.u16(1)?; // TableChanged: no row-specific payload.
+    Ok(out.finish())
 }
 pub(super) async fn pending(
     app: &App,
@@ -251,6 +329,19 @@ pub(super) async fn pending(
             continue;
         }
         let cursor = subscription.cursor()?;
+        if let Some(scope) = subscription.table_scope()? {
+            if cursor.seq < floor
+                || (cursor.seq < head && table_changed(&mut tx, owner, cursor.seq, &scope).await?)
+            {
+                if subscription.active() {
+                    pending = true;
+                    break;
+                }
+            } else {
+                subscription.skip_unmatched(cursor, head)?;
+            }
+            continue;
+        }
         ensure!(cursor.seq >= floor, Fault(15));
         if cursor.seq >= head {
             continue;
@@ -304,6 +395,23 @@ pub(super) async fn drain(
             continue;
         }
         let mut cursor = subscription.cursor()?;
+        if let Some(scope) = subscription.table_scope()? {
+            if cursor.seq < floor
+                || (cursor.seq < head && table_changed(&mut tx, owner, cursor.seq, &scope).await?)
+            {
+                let detail = table_notification(&subscription, &scope)?;
+                if detail.len() + 3 > out.remaining() {
+                    pending = true;
+                    break;
+                }
+                out.raw(&detail)?;
+            }
+            subscription.advance(Cursor {
+                seq: head,
+                partial: 0,
+            })?;
+            continue;
+        }
         ensure!(cursor.seq >= floor, Fault(15));
         if cursor.seq >= head {
             continue;
@@ -353,14 +461,83 @@ pub(super) async fn drain(
 }
 
 pub(super) fn cancel(object: &Object) {
-    if let Object::Notification { subscription, .. } = object {
-        subscription.cancel();
+    match object {
+        Object::Notification { subscription, .. }
+        | Object::Table {
+            watch: Some(subscription),
+            ..
+        } => subscription.cancel(),
+        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn basic_table_events_use_the_table_handle_without_row_fields() {
+        let contents = TableScope::Contents(3);
+        let sub = Subscription::table(7, 0x10203040, contents.clone(), 0);
+        assert_eq!(
+            table_notification(&sub, &contents).unwrap(),
+            [0x2a, 0x40, 0x30, 0x20, 0x10, 7, 0, 0x81, 1, 0]
+        );
+        let hierarchy = TableScope::Hierarchy {
+            folders: vec![3],
+            ipm: 1,
+        };
+        assert_eq!(
+            table_notification(&sub, &hierarchy).unwrap(),
+            [0x2a, 0x40, 0x30, 0x20, 0x10, 7, 0, 1, 1, 0]
+        );
+    }
+    #[test]
+    fn table_watches_do_not_consume_the_explicit_subscription_limit() {
+        let state = State::default();
+        let mut retained = Vec::new();
+        for handle in 0..32 {
+            let sub = Arc::new(
+                Subscription::new(
+                    0,
+                    handle,
+                    Registration {
+                        types: 4,
+                        scope: None,
+                    },
+                    identifiers::short(1).unwrap(),
+                    0,
+                )
+                .unwrap(),
+            );
+            state.insert(&sub).unwrap();
+            retained.push(sub);
+        }
+        for handle in 32..64 {
+            let sub = Arc::new(Subscription::table(0, handle, TableScope::Contents(2), 0));
+            state.insert(&sub).unwrap();
+            retained.push(sub);
+        }
+        assert_eq!(state.snapshot().unwrap().len(), 64);
+        let extra = Arc::new(Subscription::table(0, 64, TableScope::Contents(2), 0));
+        assert!(state.insert(&extra).is_err());
+        retained[32].cancel();
+        state.insert(&extra).unwrap();
+        let explicit = Arc::new(
+            Subscription::new(
+                0,
+                65,
+                Registration {
+                    types: 4,
+                    scope: None,
+                },
+                identifiers::short(1).unwrap(),
+                0,
+            )
+            .unwrap(),
+        );
+        assert!(state.insert(&explicit).is_err());
+        assert_eq!(state.snapshot().unwrap().len(), 64);
+    }
     #[test]
     fn notification_records_use_view_ids_and_documented_conditional_fields() {
         let registration = Registration {

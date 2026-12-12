@@ -216,9 +216,24 @@ It permits concurrent Execute requests and has a separate long-poll admission
 limit. Idle waits retain no database connection, poll for writes from other
 processes, and recheck active accounts, domains and application credentials.
 Canceling a wait releases its lease and preserves the ordinary mailbox context;
-duplicate waits fail without invalidating the first. Automatic table-view
-notifications, informative move/copy events for message transfers, search-folder
-events and incremental synchronization remain release work.
+duplicate waits fail without invalidating the first.
+Hierarchy and mail contents views subscribe automatically after their first
+successful view operation. Basic `TableChanged` notifications use the actual table
+handle and coalesce the journal's pending changes. `NoNotifications` disables the
+watch while keeping the table live. Contents changes also invalidate the affected
+hierarchy rows' counts; subtree watches retain deleted parents and track moved
+folders. Opening a table or setting columns does not activate its watch.
+View operations refresh their row membership under the account fence, reuse their
+existing global row reservation and acquire only the additional rows needed for
+growth. Failed growth returns a busy result and remains retryable; shrinking and
+closing release admission. Message cursors use decoded global counters, preserving
+their successors when earlier rows and the anchor are deleted together. Hierarchy
+cursors follow surviving row identities through renames and deletions. Resetting
+a table clears its columns and cursor, and suspends the watch until another
+successful view operation. Hierarchy suppression of the caller's own notifications
+is currently refused explicitly. Informative row notifications, move/copy events
+for message transfers, search-folder events and incremental synchronization remain
+release work.
 Retained stream data uses anonymous files created with mode `0600`, reclaimed
 when handles or contexts are released. Limits apply across all contexts: 32 files
 and 256 MiB per account, 256 files and 512 MiB server-wide. Admission precedes

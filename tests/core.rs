@@ -2174,16 +2174,22 @@ async fn exchange_reads_and_sync_work_with_one_runtime_connection() {
 }
 
 async fn exchange_clients(connections: u32) {
-    exchange_clients_mode(connections, false).await;
+    exchange_clients_mode(connections, "all").await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies native notifications over actual TLS with one runtime connection"]
 async fn native_notifications_preserve_ids_scope_and_separate_wait_admission() {
-    exchange_clients_mode(1, true).await;
+    exchange_clients_mode(1, "notifications").await;
 }
 
-async fn exchange_clients_mode(connections: u32, notifications_only: bool) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies live MAPI refresh against a fully reserved snapshot budget"]
+async fn live_mapi_tables_reuse_their_reservations_and_recover_after_growth_is_denied() {
+    exchange_clients_mode(1, "table-budget").await;
+}
+
+async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
         .with_test_writer()
@@ -2221,6 +2227,16 @@ async fn exchange_clients_mode(connections: u32, notifications_only: bool) {
     let mut config = fixture.app.config.clone();
     config.database_connections = connections;
     let app = App::open(config).await.unwrap();
+    let _row_reservation = if mode == "table-budget" {
+        Some(
+            app.snapshot_budget
+                .clone()
+                .try_acquire_many_owned((app.snapshot_budget.available_permits() - 2) as u32)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let tls = TlsManager::open(&app.config).await.unwrap();
     let router = solidmailer::http::router(HttpState {
         app: app.clone(),
@@ -2245,11 +2261,7 @@ async fn exchange_clients_mode(connections: u32, notifications_only: bool) {
         "/tests/exchange_clients.py"
     ))
     .arg(port.to_string())
-    .arg(if notifications_only {
-        "notifications"
-    } else {
-        "all"
-    })
+    .arg(mode)
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
@@ -2275,6 +2287,13 @@ async fn exchange_clients_mode(connections: u32, notifications_only: bool) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    if mode == "table-budget" {
+        assert_eq!(
+            app.snapshot_budget.available_permits(),
+            2,
+            "table release leaked row admission"
+        );
+    }
     let remaining: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM exchange_devices WHERE owner_id=$1 AND credential_id=$2",
     )
