@@ -141,6 +141,9 @@ def run(port, fixture, tls, mode=None):
         elif mode == "hierarchy-deletes":
             import mapi_hierarchy_deletes
             mapi_hierarchy_deletes.run(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "message-moves":
+            import mapi_message_moves
+            mapi_message_moves.run(port, fixture, tls, Client, paths[0], connect, logon)
         elif mode == "collector-read":
             import mapi_collector
             mapi_collector.run(port, fixture, tls, Client, paths[0], connect, logon)

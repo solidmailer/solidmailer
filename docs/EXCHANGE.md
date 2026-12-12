@@ -94,8 +94,8 @@ includes its previous versions. Folder versions also track child creation,
 removal and moves, including the virtual IPM parent. Read state has its own
 durable per-view change number; content-only MIME saves retain it while preserving
 the native message ID. These numbers survive rollback, restart and history
-pruning. Foreign change-key import and conflict resolution remain synchronization
-work.
+pruning. Foreign change-key imports and conflict originals share that durable
+history, as described below.
 
 Native hierarchy synchronization downloads real descendant folders from the
 shared mail and DAV stores. It accepts chunked Given/Seen state uploads, reports
@@ -160,8 +160,19 @@ the later writer; an equal timestamp keeps the server version. The conflict resu
 remains unseen for the client to download. Mail delivery/read-count updates leave
 the folder's own version intact, while real name, parent and property changes
 advance it. Immutable checkpoints, validation and allocation claims commit with
-the final hierarchy. Typed folder uploads, import moves/deletes, associated messages
-and destination FastTransfer uploads remain release work.
+the final hierarchy. Typed folder uploads, retained soft deletions, associated
+messages and destination FastTransfer uploads remain release work.
+
+Native mail moves claim a fresh, reserved destination MID and atomically remove
+the source view. They preserve immutable MIME and other folder memberships. If
+the destination already contains the same logical Email, it receives a separate
+copy without collapsing either destination view; that additional copy consumes
+storage quota. Ordinary moves require no additional message storage. A client
+history containing unsaved content receives the successful NewerClientChange
+warning, without applying its supplied change key or predecessors. The client
+can then upload that content to the new destination MID. Committed moves update
+the collector's Seen state while previously captured checkpoints stay immutable.
+Validation, quota failures and database timeouts roll back the move and ID claim.
 
 Offline ID reservations publish contiguous ranges from the shared allocator only
 after committing their sequence boundary and account/replica-bound free ledger.

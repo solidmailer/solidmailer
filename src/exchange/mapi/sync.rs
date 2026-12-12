@@ -15,6 +15,7 @@ use super::{
 };
 mod folder_upload;
 mod hierarchy_delete;
+mod message_move;
 use crate::{
     core::{self, App, CoreError},
     model::User,

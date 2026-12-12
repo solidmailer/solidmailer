@@ -139,6 +139,11 @@ impl Collector {
             }),
         )
     }
+    pub async fn move_message(&self, app: &App, user: &User, fields: &[Vec<u8>; 5]) -> Result<()> {
+        ensure!(self.contents, Failure(0x80040108));
+        let _memory = self.memory.reserve(3 * 1024 * 1024 + fields[2].len() * 4)?;
+        super::message_move::import(app, user, self.folder, self, fields).await
+    }
     pub async fn acknowledge(
         &self,
         app: &App,
@@ -342,7 +347,7 @@ impl Collector {
         Ok(())
     }
 }
-fn gid(user: &User, key: &[u8]) -> Result<i64> {
+pub(super) fn gid(user: &User, key: &[u8]) -> Result<i64> {
     ensure!(
         key.len() == 22 && key[..16] == user.sync_id.to_bytes_le(),
         Failure(0x80070057)

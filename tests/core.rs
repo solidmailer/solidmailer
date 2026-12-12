@@ -2414,6 +2414,12 @@ async fn native_hierarchy_hard_deletes_preserve_scope_defaults_and_shared_mail()
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies native moves, shared-label collisions and newer-client warnings over TLS"]
+async fn native_message_moves_preserve_versions_and_destination_collisions() {
+    exchange_clients_mode(1, "message-moves").await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies the imported-history reader boundary against live leases and lost backends"]
 async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old_pools() {
     let fixture = Fixture::new().await;
@@ -2552,7 +2558,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         .unwrap();
     let mut config = fixture.app.config.clone();
     config.database_connections = connections;
-    if matches!(mode, "contents-sync" | "replica-ids") {
+    if matches!(mode, "contents-sync" | "replica-ids" | "message-moves") {
         config.database_statement_timeout_secs = 2;
         config.database_lock_timeout_secs = 1;
     }
@@ -2597,7 +2603,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         app: app.clone(),
         tls: tls.clone(),
     });
-    if matches!(mode, "contents-sync" | "replica-ids") {
+    if matches!(mode, "contents-sync" | "replica-ids" | "message-moves") {
         // The independent client can interrupt an already captured contents
         // scan with a real PostgreSQL lock timeout, then retry the same handle.
         let blocked = Arc::new(tokio::sync::Mutex::new(
@@ -2610,11 +2616,13 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
                 "/__test/contents",
                 "LOCK TABLE mailbox_messages IN ACCESS EXCLUSIVE MODE",
             )
-        } else {
+        } else if mode == "replica-ids" {
             (
                 "/__test/replica",
                 "ALTER SEQUENCE exchange_objects_id_seq NO CYCLE",
             )
+        } else {
+            ("/__test/moves", "LOCK TABLE mailboxes IN SHARE MODE")
         };
         router = router
             .route(

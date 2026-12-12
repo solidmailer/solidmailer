@@ -38,6 +38,9 @@ fn failure_code(error: &anyhow::Error) -> u32 {
     }
 }
 enum Operation {
+    ImportMove {
+        fields: [Vec<u8>; 5],
+    },
     ImportDeletes {
         flags: u8,
         keys: Option<Vec<Vec<u8>>>,
@@ -292,7 +295,9 @@ impl Request {
     }
     fn reserved_response(&self) -> usize {
         match &self.op {
-            Operation::ImportMessage { .. } | Operation::ImportHierarchy { .. } => 14,
+            Operation::ImportMessage { .. }
+            | Operation::ImportHierarchy { .. }
+            | Operation::ImportMove { .. } => 14,
             Operation::ReserveIds { .. } => 28,
             Operation::FastTransfer { .. }
             | Operation::Collector { .. }
@@ -483,6 +488,15 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
             }
             0x7b => Operation::State,
             0x7f => Operation::ReserveIds { count: rops.u32()? },
+            0x78 => Operation::ImportMove {
+                fields: [
+                    rops.binary32(65535)?.to_vec(),
+                    rops.binary32(65535)?.to_vec(),
+                    rops.binary32(65535)?.to_vec(),
+                    rops.binary32(65535)?.to_vec(),
+                    rops.binary32(65535)?.to_vec(),
+                ],
+            },
             0x74 => {
                 let flags = rops.byte()?;
                 let count = rops.u16()? as usize;
@@ -1268,6 +1282,15 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::ImportMove { fields } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            let upload = sync.lock().await.upload()?;
+            upload.move_message(app, user, fields).await?;
+            out.u64(0)?;
+        }
         Operation::ImportHierarchy { hierarchy, values } => {
             let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
             else {
