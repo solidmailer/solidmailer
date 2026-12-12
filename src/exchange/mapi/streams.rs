@@ -387,9 +387,10 @@ pub(super) async fn attachment(
     let directory = app.config.data_dir.clone();
     super::attachments::load(app, user, source)
         .await?
-        .run(move |raw| {
+        .run(move |raw, _| {
             let parsed = crate::mail::parsed(raw)?;
-            let part = super::attachments::part(&parsed, number)?;
+            let part =
+                super::attachments::part(super::attachments::message(&parsed, source)?, number)?;
             let props = super::attachments::project(source, number, part, writable)?;
             ensure!(props.value(tag, true).is_some(), CoreError::NotFound);
             let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);
@@ -398,6 +399,41 @@ pub(super) async fn attachment(
             } else {
                 render(&mut out, &props, None, tag, codepage)?;
             }
+            out.flush().map_err(stream_error)?;
+            let staging = out
+                .into_inner()
+                .map_err(|error| stream_error(error.into_error()))?;
+            Ok(Arc::new(staging.finish()))
+        })
+        .await
+}
+pub(super) async fn embedded(
+    app: &App,
+    user: &User,
+    source: super::attachments::Source,
+    mid: u64,
+    tag: u32,
+    codepage: u32,
+    writable: bool,
+) -> Result<Arc<Buffer>> {
+    ensure!(
+        matches!(tag as u16, 0x1e | 0x1f | 0x102),
+        Failure(0x80040102)
+    );
+    app.mapi_sessions.collect()?;
+    let admission = app.mapi_sessions.streams.admit(user.id)?;
+    let directory = app.config.data_dir.clone();
+    let owner = user.id;
+    super::attachments::load(app, user, source)
+        .await?
+        .run(move |raw, root| {
+            let parsed = crate::mail::parsed(raw)?;
+            let message = super::attachments::message(&parsed, source)?;
+            let item = root.embedded(message, super::identifiers::counter(mid)?);
+            let props = item.embedded_properties(owner, writable)?;
+            ensure!(props.value(tag, true).is_some(), CoreError::NotFound);
+            let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);
+            render(&mut out, &props, Some(message.raw()), tag, codepage)?;
             out.flush().map_err(stream_error)?;
             let staging = out
                 .into_inner()

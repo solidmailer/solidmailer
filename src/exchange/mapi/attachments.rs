@@ -20,20 +20,23 @@ pub(super) struct Source {
     pub folder: u64,
     pub mid: u64,
     pub blob: Uuid,
+    /// Global parsed message index within this immutable blob (zero is root).
+    pub message: u32,
 }
 pub(super) struct Loaded {
     raw: Vec<u8>,
+    root: messages::Message,
     _cpu: OwnedSemaphorePermit,
     _transfer: OwnedSemaphorePermit,
 }
 impl Loaded {
     pub async fn run<T: Send + 'static>(
         self,
-        render: impl FnOnce(&[u8]) -> Result<T> + Send + 'static,
+        render: impl FnOnce(&[u8], &messages::Message) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         tokio::task::spawn_blocking(move || {
             let loaded = self;
-            render(&loaded.raw)
+            render(&loaded.raw, &loaded.root)
         })
         .await?
     }
@@ -65,12 +68,22 @@ pub(super) async fn load(app: &App, user: &User, source: Source) -> Result<Loade
     let raw = messages::raw(app, user.id, item.id, source.mid, source.blob).await?;
     Ok(Loaded {
         raw,
+        root: item,
         _cpu: cpu,
         _transfer: transfer,
     })
 }
-pub(super) fn part<'a>(
+pub(super) fn message<'a>(
     message: &'a mail_parser::Message<'_>,
+    source: Source,
+) -> Result<mail_parser::MessageRef<'a>> {
+    message
+        .messages()
+        .nth(source.message as usize)
+        .ok_or_else(|| CoreError::NotFound.into())
+}
+pub(super) fn part<'a>(
+    message: mail_parser::MessageRef<'a>,
     number: u32,
 ) -> Result<MessagePart<'a>> {
     message
@@ -135,6 +148,7 @@ pub(super) fn project(
         .content_disposition()
         .is_some_and(|value| value.is_inline());
     let mut record = source.blob.as_bytes().to_vec();
+    record.extend_from_slice(&source.message.to_le_bytes());
     record.extend_from_slice(&number.to_le_bytes());
     props.put(0x0ffe, Value::Int(7));
     props.put(0x0ff4, Value::Int(if writable { 7 } else { 2 }));
@@ -201,9 +215,9 @@ pub(super) fn project(
 pub(super) async fn list(app: &App, user: &User, source: Source) -> Result<Vec<u32>> {
     load(app, user, source)
         .await?
-        .run(|raw| {
+        .run(move |raw, _| {
             let parsed = crate::mail::parsed(raw)?;
-            let count = parsed.attachments().len();
+            let count = message(&parsed, source)?.attachments().len();
             ensure!(count <= 4096, CoreError::Quota);
             Ok((0..count as u32).collect())
         })
@@ -218,9 +232,14 @@ pub(super) async fn properties(
 ) -> Result<Properties> {
     load(app, user, source)
         .await?
-        .run(move |raw| {
+        .run(move |raw, _| {
             let parsed = crate::mail::parsed(raw)?;
-            project(source, number, part(&parsed, number)?, writable)
+            project(
+                source,
+                number,
+                part(message(&parsed, source)?, number)?,
+                writable,
+            )
         })
         .await
 }
@@ -244,9 +263,9 @@ pub(super) async fn query(
     }
     load(app, user, source)
         .await?
-        .run(move |raw| {
+        .run(move |raw, _| {
             let parsed = crate::mail::parsed(raw)?;
-            let parts = parsed.attachments().collect::<Vec<_>>();
+            let parts = message(&parsed, source)?.attachments().collect::<Vec<_>>();
             ensure!(parts.len() == total, Failure(0x80040109));
             let mut cursor = position.min(total);
             let mut returned = 0;

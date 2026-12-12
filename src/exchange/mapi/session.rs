@@ -49,6 +49,13 @@ pub(super) enum Object {
         codepage: u32,
         writable: bool,
     },
+    Embedded {
+        logon: u8,
+        source: super::attachments::Source,
+        mid: u64,
+        codepage: u32,
+        writable: bool,
+    },
     Stream {
         logon: u8,
         folder: u64,
@@ -78,6 +85,7 @@ impl Object {
             Self::Store { logon }
             | Self::Folder { logon, .. }
             | Self::Message { logon, .. }
+            | Self::Embedded { logon, .. }
             | Self::Stream { logon, .. }
             | Self::Attachment { logon, .. }
             | Self::Table { logon, .. } => *logon,

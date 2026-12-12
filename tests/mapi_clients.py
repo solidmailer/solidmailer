@@ -5,6 +5,8 @@ import json
 import struct
 import uuid
 import xml.etree.ElementTree as ET
+from email.message import EmailMessage
+from email.policy import SMTP
 from xml.sax.saxutils import escape, quoteattr
 from urllib.parse import urlsplit
 from dissect.util.compression import lzxpress
@@ -299,6 +301,22 @@ def run(port, fixture, tls):
     binary_attachment = bytes(range(256)) * 1024 + b"\0\r\n\xff"
     text_attachment = "café\r\n".encode("cp1252")
     binary_blob, text_blob = upload_bytes(binary_attachment), upload_bytes(text_attachment)
+    nested_payload = b"nested\0payload\xff"
+    nested_body = "Nested café 📨 body.\n"
+    deep_body = "Deep message body.\n"
+    deep = EmailMessage(policy=SMTP)
+    deep["From"], deep["To"], deep["Subject"] = "deep@example.test", "reader@example.test", "Deep message"
+    deep.set_content(deep_body)
+    nested = EmailMessage(policy=SMTP)
+    nested["From"] = "Nested Sender <nested@example.test>"
+    nested["To"] = "Nested Reader <reader@example.test>"
+    nested["Subject"] = "Re: Embedded café 📨"
+    nested["Date"] = "Fri, 11 Dec 2026 12:13:14 +0000"
+    nested["Message-ID"] = "<nested@example.test>"
+    nested.set_content(nested_body)
+    nested.add_attachment(nested_payload, maintype="application", subtype="octet-stream", filename="nested.bin")
+    nested.add_attachment(deep)
+    nested_blob = upload_bytes(nested.as_bytes(), "message/rfc822")
     created = jmap("Email/set", {"create": {
         "a": {"mailboxIds": {inbox_id: True}, "keywords": {"$draft": True},
               "from": [{"email": fixture["email"], "name": "Admin café"}],
@@ -308,7 +326,8 @@ def run(port, fixture, tls):
               "subject": "Re: Native café 📨", "sentAt": "2026-01-02T03:04:05Z",
               "textBody": [{"partId": "text", "type": "text/plain"}],
               "attachments": [{"blobId": binary_blob, "type": "application/octet-stream", "name": "payload café 📨.bin"},
-                              {"blobId": text_blob, "type": "text/plain", "charset": "windows-1252", "name": "latin1.txt"}],
+                              {"blobId": text_blob, "type": "text/plain", "charset": "windows-1252", "name": "latin1.txt"},
+                              {"blobId": nested_blob, "type": "message/rfc822", "name": "attached.eml"}],
               "bodyValues": {"text": {"value": plain_body}}},
         "b": {"mailboxIds": {inbox_id: True}, "subject": "Second native message",
               "htmlBody": [{"partId": "html", "type": "text/html"}],
@@ -486,12 +505,12 @@ def run(port, fixture, tls):
                                [1, "latin1.txt", len(text_attachment), 1, "text/plain", False]]
     assert attachment_rows(count=2, forward=False)[1] == [first, second]
     _, valid, _ = mail.rops(b"\x52\0\0", [message_handle])
-    assert valid == b"\x52\0" + b"\0" * 4 + struct.pack("<HII", 2, 0, 1)
+    assert valid == b"\x52\0" + b"\0" * 4 + struct.pack("<HIII", 3, 0, 1, 2)
     _, small_ids, _ = mail.rops(b"\x52\0\0", [message_handle], maximum=22)
     assert struct.unpack_from("<I", small_ids, 2)[0] == 0x47d
 
-    def open_attachment(parent, number, flags=3):
-        _, response, handles = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", flags, number), [parent, 0xffffffff])
+    def open_attachment(parent, number, flags=3, client=mail):
+        _, response, handles = client.rops(b"\x22\0\0\1" + struct.pack("<BI", flags, number), [parent, 0xffffffff])
         assert response == b"\x22\1" + b"\0" * 4, response
         return handles[1]
 
@@ -514,6 +533,69 @@ def run(port, fixture, tls):
     assert struct.unpack_from("<I", denied, 2)[0] == 0x80070005, "read-only parent granted write access"
     _, invalid, _ = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", 2, 0), [message_handle, 0xffffffff])
     assert struct.unpack_from("<I", invalid, 2)[0] == 0x80070057
+    # message/rfc822 attachments are native message objects, including their
+    # own recipients, attachment numbering and recursively embedded messages.
+    embedded_attachment = open_attachment(message_handle, 2)
+    assert get_properties(embedded_attachment, [0x37050003, 0x370e001f, 0x37010102])[0] == [5, "message/rfc822", missing]
+    _, unprocessed, unchanged = mail.rops(b"\x46\0\0\1" + struct.pack("<HB", 0x0fff, 0), [embedded_attachment, 0xffffffff], maximum=32)
+    assert unprocessed[:1] == b"\xff" and unchanged == [embedded_attachment, 0xffffffff]
+
+    def open_embedded(attachment, subject, expected_recipient, client=mail):
+        _, response, handles = client.rops(b"\x46\0\0\1" + struct.pack("<HB", 0x0fff, 0), [attachment, 0xffffffff])
+        assert response[:7] == b"\x46\1" + b"\0" * 5, response
+        reader = PropertyReader(response[7:])
+        identifier = reader.integer(8)
+        assert identifier != mid and struct.pack("<Q", identifier)[:2] == b"\1\0"
+        assert reader.integer(1) == 0
+        prefix, normalized = typed_string(reader), typed_string(reader)
+        assert (prefix or "") + (normalized or "") == subject
+        assert reader.integer(2) == 1 and reader.integer(2) == 0
+        assert recipient_rows(reader, reader.integer(1)) == [expected_recipient]
+        return handles[1], identifier
+
+    embedded_handle, embedded_mid = open_embedded(embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"))
+    reopened_embedded, same_mid = open_embedded(embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"))
+    assert same_mid == embedded_mid, "embedded MID changed on reopening"
+    mail.rops(b"\1\0\0", [reopened_embedded])
+    assert get_properties(embedded_handle, [0x0037001f, 0x674a0014, 0x0fff0102, 0x0e1b000b, 0x0ff40003])[0] == ["Re: Embedded café 📨", embedded_mid, missing, True, 2]
+    _, standalone, _ = open_message(mail, store, folders[4], embedded_mid)
+    assert struct.unpack_from("<I", standalone, 2)[0] == 0x8004010f, "embedded message acquired standalone folder membership"
+    _, rows, _ = mail.rops(b"\x0f\0\0" + struct.pack("<IH", 0, 0), [embedded_handle])
+    reader = PropertyReader(rows[6:])
+    assert recipient_rows(reader, reader.integer(1), read=True) == [(0, 1, "reader@example.test", "Nested Reader")]
+    stream, length = open_stream(embedded_handle, 0x1000001f)
+    assert all_stream(stream, length).decode("utf-16le").replace("\r\n", "\n") == nested_body
+    mail.rops(b"\1\0\0", [stream])
+    nested_attachment = open_attachment(embedded_handle, 0)
+    stream, length = open_stream(nested_attachment, 0x37010102)
+    assert all_stream(stream, length) == nested_payload
+    mail.rops(b"\1\0\0", [stream])
+    deep_attachment = open_attachment(embedded_handle, 1)
+    deep_handle, deep_mid = open_embedded(deep_attachment, "Deep message", (0, 1, "reader@example.test", "reader@example.test"))
+    assert deep_mid != embedded_mid
+    stream, length = open_stream(deep_handle, 0x1000001f)
+    assert all_stream(stream, length).decode("utf-16le").replace("\r\n", "\n") == deep_body
+    mail.rops(b"\1\0\0", [stream])
+    _, nested_ids, _ = mail.rops(b"\x52\0\0", [embedded_handle])
+    assert nested_ids == b"\x52\0" + b"\0" * 4 + struct.pack("<HII", 2, 0, 1)
+    _, table_result, nested_tables = mail.rops(b"\x21\0\0\1\x40", [embedded_handle, 0xffffffff])
+    assert table_result == b"\x21\1" + b"\0" * 4
+    nested_table = nested_tables[1]
+    columns = [0x0e210003, 0x3707001f, 0x37050003]
+    mail.rops(b"\x12\0\0\0" + struct.pack("<H3I", 3, *columns), [nested_table])
+    _, rows, _ = mail.rops(b"\x15\0\0\0\1\x10\0", [nested_table])
+    reader = PropertyReader(rows[6:])
+    assert reader.integer(1) == 2 and reader.integer(2) == 2
+    assert [reader.row(columns), reader.row(columns)] == [[0, "nested.bin", 1], [1, "attachment", 5]]
+    assert reader.offset == len(reader.value)
+    _, wrong_type, _ = mail.rops(b"\x46\0\0\1" + struct.pack("<HB", 0x0fff, 0), [attachment_handle, 0xffffffff])
+    assert struct.unpack_from("<I", wrong_type, 2)[0] == 0x8004010f
+    _, denied, _ = mail.rops(b"\x46\0\0\1" + struct.pack("<HB", 0x0fff, 1), [embedded_attachment, 0xffffffff])
+    assert struct.unpack_from("<I", denied, 2)[0] == 0x80070005
+    _, unknown_codepage, _ = mail.rops(b"\x46\0\0\1" + struct.pack("<HB", 932, 0), [embedded_attachment, 0xffffffff])
+    assert struct.unpack_from("<I", unknown_codepage, 2)[0] == 0x3ef
+    _, wrong_parent, _ = mail.rops(b"\x46\0\0\1" + struct.pack("<HB", 0x0fff, 0), [message_handle, 0xffffffff])
+    assert struct.unpack_from("<I", wrong_parent, 2)[0] == 0x4b9
     # An EWS MIME edit retains the MID but changes its immutable blob. Handles
     # from the earlier version must not silently retarget an attachment number.
     stale_stream, _ = open_stream(attachment_handle, 0x37010102)
@@ -538,7 +620,11 @@ def run(port, fixture, tls):
     native_ids[0], = jmap("Email/query", {"filter": {"subject": "MAPI attachment edit"}})["ids"]
     for request, handle in [(b"\7\0\0" + struct.pack("<HHHI", 0, 1, 1, 0x3707001f), attachment_handle),
                             (b"\x2c\0\0\1\0", stale_stream),
-                            (b"\x15\0\0\0\1\1\0", attachment_table)]:
+                            (b"\x15\0\0\0\1\1\0", attachment_table),
+                            (b"\7\0\0" + struct.pack("<HHHI", 0, 1, 1, 0x0037001f), embedded_handle),
+                            (b"\x0f\0\0" + struct.pack("<IH", 0, 0), deep_handle),
+                            (b"\7\0\0" + struct.pack("<HHHI", 0, 1, 1, 0x3707001f), nested_attachment),
+                            (b"\x15\0\0\0\1\1\0", nested_table)]:
         _, changed, _ = mail.rops(request, [handle])
         assert struct.unpack_from("<I", changed, 2)[0] == 0x80040109, "stale attachment object retargeted edited MIME"
     mail.rops(b"\1\0\0", [stale_stream])
@@ -553,6 +639,9 @@ def run(port, fixture, tls):
     stream, length = open_stream(fresh_text, 0x37010102)
     assert all_stream(stream, length) == text_attachment, "MIME editing transcoded a text attachment"
     mail.rops(b"\1\0\0", [stream])
+    fresh_embedded_attachment = open_attachment(message_handle, 2)
+    fresh_embedded, fresh_embedded_mid = open_embedded(fresh_embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"))
+    assert fresh_embedded_mid != embedded_mid, "a replaced MIME version reused an embedded identity"
 
     # Valid short RFC 2047 words can expand a 253-KiB Latin-1 header to a
     # 300-KiB Unicode subject. Reopening its bounded metadata cell as a stream
@@ -594,6 +683,10 @@ def run(port, fixture, tls):
     assert second_client.call("Connect", connect)[0] == 0
     _, _, second_store = second_client.rops(logon, [0xffffffff])
     _, _, second_message = open_message(second_client, second_store[0], folders[4], large_mid)
+    _, _, second_main = open_message(second_client, second_store[0], folders[4], mid)
+    second_embedded_attachment = open_attachment(second_main[1], 2, client=second_client)
+    _, second_embedded_mid = open_embedded(second_embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"), client=second_client)
+    assert second_embedded_mid == fresh_embedded_mid, "embedded identity changed across MAPI contexts"
     held_streams = [open_stream(large_handles[1], 0x0037001f)[0] for _ in range(32)]
     _, busy, _ = second_client.rops(b"\x2b\0\0\1" + struct.pack("<IB", 0x0037001f, 0), [second_message[1], 0xffffffff])
     assert struct.unpack_from("<I", busy, 2)[0] == 0x8004010b

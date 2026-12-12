@@ -73,6 +73,9 @@ pub(super) fn windows_1252(character: char) -> u8 {
 #[derive(Default)]
 pub(super) struct Properties(BTreeMap<u32, Value>);
 impl Properties {
+    pub fn remove(&mut self, id: u16) {
+        self.0.retain(|tag, _| *tag >> 16 != u32::from(id));
+    }
     pub fn put(&mut self, id: u16, value: Value) {
         self.0
             .insert(((id as u32) << 16) | value.kind() as u32, value);

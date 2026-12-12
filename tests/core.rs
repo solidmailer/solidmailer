@@ -741,6 +741,13 @@ async fn exchange_clients(connections: u32) {
         remaining, 0,
         "revoking the application credential must remove its device state"
     );
+    let remaining: (i64, i64) = sqlx::query_as("SELECT embedded_count,(SELECT count(*) FROM mapi_embedded_messages WHERE owner_id=$1) FROM account_resources WHERE owner_id=$1")
+        .bind(admin.id).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        remaining,
+        (0, 0),
+        "removing the native root must release persistent embedded identities"
+    );
     app.pool.close().await;
     fixture.close().await;
 }
@@ -847,6 +854,92 @@ async fn resource_counts_enforce_atomic_admission_and_membership_ownership() {
     .await
     .unwrap();
     assert_eq!(count, 0);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; validates native embedded-message ownership and admission"]
+async fn mapi_embedded_identities_are_owned_bounded_and_removed_with_their_root() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let alice = fixture
+        .app
+        .create_user(
+            &admin,
+            "alice@example.test",
+            "Alice",
+            "correct alice password".into(),
+            "user",
+            1000000,
+        )
+        .await
+        .unwrap();
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let raw = b"From: sender@example.test\r\nTo: admin@example.test\r\nSubject: Root\r\nContent-Type: multipart/mixed; boundary=example\r\n\r\n--example\r\nContent-Type: text/plain\r\n\r\nRoot body\r\n--example\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment\r\n\r\nFrom: inner@example.test\r\nSubject: Inner\r\n\r\nInner body\r\n--example--\r\n".to_vec();
+    let (id, _) = fixture
+        .app
+        .append(admin.id, inbox.id, raw, vec![], None)
+        .await
+        .unwrap();
+    let (root, blob): (i64, Uuid) = sqlx::query_as("SELECT mm.mapi_id,m.blob_id FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.owner_id=$1 AND mm.message_id=$2")
+        .bind(admin.id).bind(id).fetch_one(&fixture.app.pool).await.unwrap();
+    for (owner, version) in [(alice.id, blob), (admin.id, Uuid::new_v4())] {
+        let error = sqlx::query("INSERT INTO mapi_embedded_messages(owner_id,root_mid,blob_id,message_index) VALUES($1,$2,$3,1)")
+            .bind(owner).bind(root).bind(version).execute(&fixture.app.pool).await.unwrap_err();
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|value| value.code())
+                .as_deref(),
+            Some("23503")
+        );
+    }
+    // Put the fixture at the admission boundary without materializing 250,000
+    // MIME identities merely to exercise one transactional constraint.
+    sqlx::query("UPDATE account_resources SET embedded_count=249999 WHERE owner_id=$1")
+        .bind(admin.id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let embedded: i64 = sqlx::query_scalar("INSERT INTO mapi_embedded_messages(owner_id,root_mid,blob_id,message_index) VALUES($1,$2,$3,1) RETURNING mapi_id")
+        .bind(admin.id).bind(root).bind(blob).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_ne!(root, embedded);
+    let failure = sqlx::query("INSERT INTO mapi_embedded_messages(owner_id,root_mid,blob_id,message_index) VALUES($1,$2,$3,2)")
+        .bind(admin.id).bind(root).bind(blob).execute(&fixture.app.pool).await.unwrap_err();
+    assert!(solidmailer::core::is_quota(&failure.into()));
+    let counts: (i64,i64) = sqlx::query_as("SELECT embedded_count,(SELECT count(*) FROM mapi_embedded_messages WHERE owner_id=$1) FROM account_resources WHERE owner_id=$1")
+        .bind(admin.id).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        counts,
+        (250000, 1),
+        "quota failure must roll back both row and counter"
+    );
+    assert!(
+        sqlx::query("UPDATE mapi_embedded_messages SET owner_id=$1 WHERE mapi_id=$2")
+            .bind(alice.id)
+            .bind(embedded)
+            .execute(&fixture.app.pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE account_resources SET embedded_count=1 WHERE owner_id=$1")
+        .bind(admin.id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM messages WHERE owner_id=$1 AND id=$2")
+        .bind(admin.id)
+        .bind(id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let counts: (i64,i64) = sqlx::query_as("SELECT embedded_count,(SELECT count(*) FROM mapi_embedded_messages WHERE owner_id=$1) FROM account_resources WHERE owner_id=$1")
+        .bind(admin.id).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        counts,
+        (0, 0),
+        "native deletion must cascade embedded IDs and release admission"
+    );
     fixture.close().await;
 }
 

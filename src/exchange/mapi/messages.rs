@@ -170,6 +170,86 @@ fn text(props: &mut Properties, id: u16, value: &Option<String>) {
     );
 }
 impl Message {
+    pub fn embedded(&self, message: mail_parser::MessageRef<'_>, counter: i64) -> Self {
+        Self {
+            id: self.id,
+            blob_id: self.blob_id,
+            counter,
+            folder: self.folder,
+            subject: Some(message.subject().unwrap_or_default().replace('\0', "")),
+            from_address: Some(
+                message
+                    .from()
+                    .and_then(|list| list.first())
+                    .and_then(|value| value.address())
+                    .unwrap_or_default()
+                    .replace('\0', ""),
+            ),
+            headers: Some(serde_json::json!({
+                "from":crate::mail::addresses(message.from()),
+                "to":crate::mail::addresses(message.to()),
+                "cc":crate::mail::addresses(message.cc()),
+                "bcc":crate::mail::addresses(message.bcc()),
+            })),
+            preview: Some(
+                message
+                    .body_preview(256)
+                    .map(|value| value.into_owned())
+                    .unwrap_or_default()
+                    .replace('\0', ""),
+            ),
+            size: message.raw().len() as i64,
+            received_at: self.received_at,
+            sent_at: message
+                .date()
+                .and_then(|date| DateTime::from_timestamp(date.to_timestamp(), 0)),
+            modified_at: self.modified_at,
+            message_id: Some(message.message_id().unwrap_or_default().replace('\0', "")),
+            has_attachment: message.attachments().next().is_some(),
+            has_html: message
+                .html_body()
+                .any(|part| matches!(part.kind(), mail_parser::PartKind::Html)),
+            flags: Vec::new(),
+            modseq: self.modseq,
+        }
+    }
+    pub fn embedded_properties(&self, owner: Uuid, writable: bool) -> Result<Properties> {
+        let mut props = self.properties(owner)?;
+        // An embedded message has its own MID but no standalone store EntryID
+        // or folder membership. Its access follows the containing attachment.
+        for id in [0x6748, 0x0fff, 0x0e09, 0x65e1] {
+            props.remove(id);
+        }
+        props.put(0x0ff4, Value::Int(if writable { 7 } else { 2 }));
+        props.put(0x0ff7, Value::Int(u32::from(writable)));
+        Ok(props)
+    }
+    pub fn opening(&self, codepage: u32, out: &mut Writer) -> Result<()> {
+        let recipients = self.recipients()?.len();
+        out.byte(0)?;
+        if let Some((prefix, subject)) = self.subjects() {
+            if (prefix.encode_utf16().count() + subject.encode_utf16().count()) * 2 + 6
+                <= out.remaining().saturating_sub(5)
+            {
+                out.byte(4)?;
+                out.unicode(&prefix)?;
+                out.byte(4)?;
+                out.unicode(subject)?;
+            } else {
+                out.byte(0)?;
+                out.byte(0)?;
+            }
+        } else {
+            out.byte(0)?;
+            out.byte(0)?;
+        }
+        out.u16(recipients as u16)?;
+        out.u16(0)?;
+        let mut rows = Writer::new(out.remaining().saturating_sub(1));
+        let count = self.recipient_rows(0, false, codepage, &mut rows)?;
+        out.byte(count)?;
+        out.raw(&rows.finish())
+    }
     /// Full metadata is loaded only for a property reopened as a stream. The
     /// bounded table/read projection must never become silent truncation.
     pub async fn expand(&mut self, tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<()> {

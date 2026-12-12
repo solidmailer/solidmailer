@@ -1,7 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
-    attachments, messages,
+    attachments, embedded, messages,
     properties::{self, Properties},
     rpc,
     session::{Context, Fault, Object},
@@ -69,6 +69,11 @@ enum Operation {
         flags: u8,
         number: u32,
     },
+    OpenEmbedded {
+        output: u8,
+        codepage: u16,
+        mode: u8,
+    },
     ValidAttachments,
     Properties {
         size: u16,
@@ -123,6 +128,7 @@ impl Request {
         | Operation::OpenMessage { output, .. }
         | Operation::OpenStream { output, .. }
         | Operation::OpenAttachment { output, .. }
+        | Operation::OpenEmbedded { output, .. }
         | Operation::AttachmentTable { output, .. } = self.op
         {
             output
@@ -138,6 +144,7 @@ impl Request {
             Operation::Receive { .. } => 15,
             Operation::Open { .. } => 8,
             Operation::OpenMessage { .. } => 14,
+            Operation::OpenEmbedded { .. } => 23,
             Operation::Recipients { .. } => 7,
             Operation::OpenStream { .. } | Operation::StreamSize => 10,
             // A nonempty read needs at least one data byte. Reserving only
@@ -246,6 +253,11 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 number: rops.u32()?,
             },
             0x52 => Operation::ValidAttachments,
+            0x46 => Operation::OpenEmbedded {
+                output: rops.byte()?,
+                codepage: rops.u16()?,
+                mode: rops.byte()?,
+            },
             7 => {
                 let size = rops.u16()?;
                 let unicode = rops.u16()? != 0;
@@ -470,6 +482,15 @@ async fn projected(
     object: &Object,
     defaults: &[u64; 13],
 ) -> Result<Properties> {
+    if let Object::Embedded {
+        source,
+        mid,
+        writable,
+        ..
+    } = object
+    {
+        return embedded::properties(app, user, *source, *mid, *writable).await;
+    }
     if let Object::Attachment {
         source,
         number,
@@ -490,6 +511,34 @@ async fn projected(
     .await?;
     tx.commit().await?;
     Ok(props)
+}
+fn message_source(object: &Object) -> Result<(attachments::Source, u32, bool)> {
+    match object {
+        Object::Message {
+            folder,
+            id,
+            blob,
+            codepage,
+            writable,
+            ..
+        } => Ok((
+            attachments::Source {
+                folder: *folder,
+                mid: *id,
+                blob: *blob,
+                message: 0,
+            },
+            *codepage,
+            *writable,
+        )),
+        Object::Embedded {
+            source,
+            codepage,
+            writable,
+            ..
+        } => Ok((*source, *codepage, *writable)),
+        _ => Err(Failure(0x80040102).into()),
+    }
 }
 async fn single(
     app: &App,
@@ -594,7 +643,7 @@ async fn single(
             let selected = object(context, handles, request)?.clone();
             let mut props =
                 projected(app, user, &selected, &context.logons[&request.logon]).await?;
-            if matches!(selected, Object::Message { .. }) {
+            if matches!(selected, Object::Message { .. } | Object::Embedded { .. }) {
                 if let Operation::Properties { tags, .. } = &request.op {
                     // Best body must fit a body type the client requested.
                     if tags.iter().any(|tag| tag >> 16 == 0x1000)
@@ -605,6 +654,7 @@ async fn single(
                 }
             }
             let codepage = if let Object::Message { codepage, .. }
+            | Object::Embedded { codepage, .. }
             | Object::Attachment { codepage, .. } = selected
             {
                 codepage
@@ -670,32 +720,7 @@ async fn single(
             ensure!(matches!(codepage, 1252 | 65001), Failure(0x80040102));
             let mut tx = app.pool.begin().await?;
             let item = messages::open(&mut tx, user.id, *folder, *message).await?;
-            let recipients = item.recipients()?.len();
-            out.byte(0)?; // No named properties on MIME mail yet.
-            // TypedString permits absence when a large subject must be read
-            // through its property stream. Leave the fixed recipient fields.
-            if let Some((prefix, subject)) = item.subjects() {
-                if (prefix.encode_utf16().count() + subject.encode_utf16().count()) * 2 + 6
-                    <= out.remaining().saturating_sub(5)
-                {
-                    out.byte(4)?;
-                    out.unicode(&prefix)?;
-                    out.byte(4)?;
-                    out.unicode(subject)?;
-                } else {
-                    out.byte(0)?;
-                    out.byte(0)?;
-                }
-            } else {
-                out.byte(0)?;
-                out.byte(0)?;
-            }
-            out.u16(recipients as u16)?;
-            out.u16(0)?;
-            let mut rows = Writer::new(out.remaining().saturating_sub(1));
-            let count = item.recipient_rows(0, false, codepage, &mut rows)?;
-            out.byte(count)?;
-            out.raw(&rows.finish())?;
+            item.opening(codepage, out)?;
             tx.commit().await?;
             handles[*output as usize] = context.allocate(Object::Message {
                 logon: request.logon,
@@ -707,6 +732,27 @@ async fn single(
             })?;
         }
         Operation::Recipients { start } => {
+            if let Object::Embedded {
+                source,
+                mid,
+                codepage,
+                ..
+            } = object(context, handles, request)?
+            {
+                let (count, rows) = embedded::recipients(
+                    app,
+                    user,
+                    *source,
+                    *mid,
+                    *start,
+                    *codepage,
+                    out.remaining(),
+                )
+                .await?;
+                out.byte(count)?;
+                out.raw(&rows)?;
+                return Ok(());
+            }
             let Object::Message {
                 folder,
                 id,
@@ -754,6 +800,18 @@ async fn single(
                     Some(source.blob),
                     streams::attachment(app, user, source, number, *tag, codepage, writable)
                         .await?,
+                ),
+                Object::Embedded {
+                    source,
+                    mid,
+                    codepage,
+                    writable,
+                    ..
+                } => (
+                    source.folder,
+                    source.mid,
+                    Some(source.blob),
+                    streams::embedded(app, user, source, mid, *tag, codepage, writable).await?,
                 ),
                 _ => return Err(Failure(0x80040102).into()),
             };
@@ -824,28 +882,8 @@ async fn single(
             *position = next;
         }
         Operation::AttachmentTable { output, flags } => {
-            let Object::Message {
-                folder,
-                id,
-                blob,
-                writable,
-                ..
-            } = object(context, handles, request)?.clone()
-            else {
-                return Err(Failure(0x80040102).into());
-            };
-            let rows = tables::attachments(
-                app,
-                user,
-                attachments::Source {
-                    folder,
-                    mid: id,
-                    blob,
-                },
-                *flags,
-                writable,
-            )
-            .await?;
+            let (source, _, writable) = message_source(object(context, handles, request)?)?;
+            let rows = tables::attachments(app, user, source, *flags, writable).await?;
             handles[*output as usize] = context.allocate(Object::Table {
                 logon: request.logon,
                 rows,
@@ -859,24 +897,9 @@ async fn single(
             flags,
             number,
         } => {
-            let Object::Message {
-                folder,
-                id,
-                blob,
-                codepage,
-                writable,
-                ..
-            } = object(context, handles, request)?.clone()
-            else {
-                return Err(Failure(0x80040102).into());
-            };
+            let (source, codepage, writable) = message_source(object(context, handles, request)?)?;
             ensure!(matches!(flags, 0 | 1 | 3), Failure(0x80070057));
             ensure!(*flags != 1 || writable, Failure(0x80070005));
-            let source = attachments::Source {
-                folder,
-                mid: id,
-                blob,
-            };
             let writable = writable && flags & 1 != 0;
             // Validate both the current MIME version and attachment number
             // before allocating a persistent object handle.
@@ -890,27 +913,49 @@ async fn single(
             })?;
         }
         Operation::ValidAttachments => {
-            let Object::Message {
-                folder, id, blob, ..
-            } = object(context, handles, request)?.clone()
-            else {
-                return Err(Failure(0x80040102).into());
-            };
-            let ids = attachments::list(
-                app,
-                user,
-                attachments::Source {
-                    folder,
-                    mid: id,
-                    blob,
-                },
-            )
-            .await?;
+            let (source, _, _) = message_source(object(context, handles, request)?)?;
+            let ids = attachments::list(app, user, source).await?;
             ensure!(out.remaining() >= 2 + ids.len() * 4, Failure(0x47d));
             out.u16(ids.len() as u16)?;
             for id in ids {
                 out.u32(id)?;
             }
+        }
+        Operation::OpenEmbedded {
+            output,
+            codepage,
+            mode,
+        } => {
+            let Object::Attachment {
+                source,
+                number,
+                writable,
+                ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x4b9).into());
+            };
+            ensure!(*mode <= 2, Failure(0x80070057));
+            ensure!(*mode == 0 || writable, Failure(0x80070005));
+            ensure!(*mode != 2, Failure(0x80040102)); // creation is a separate mutation path
+            let codepage = if *codepage == 0x0fff {
+                context.codepage
+            } else {
+                u32::from(*codepage)
+            };
+            ensure!(matches!(codepage, 1252 | 65001), Failure(0x3ef));
+            let (source, item) = embedded::open(app, user, source, number).await?;
+            let mid = item.mid()?;
+            out.byte(0)?;
+            out.u64(mid)?;
+            item.opening(codepage, out)?;
+            handles[*output as usize] = context.allocate(Object::Embedded {
+                logon: request.logon,
+                source,
+                mid,
+                codepage,
+                writable: *mode == 1,
+            })?;
         }
         Operation::Columns { flags, tags } => {
             ensure!(*flags & !1 == 0, Failure(0x80070057));

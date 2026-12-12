@@ -1185,6 +1185,7 @@ pub fn is_quota(error: &anyhow::Error) -> bool {
                         | "sm_limit_dav_properties"
                         | "sm_limit_exchange"
                         | "sm_limit_exchange_properties"
+                        | "sm_limit_embedded"
                 )
             })
 }

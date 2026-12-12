@@ -70,7 +70,7 @@ pub fn parser() -> MessageParser {
         .max_headers(8192)
 }
 
-fn addresses(value: Option<AddressList<'_>>) -> Value {
+pub(crate) fn addresses(value: Option<AddressList<'_>>) -> Value {
     Value::Array(
         value
             .map(|list| {
