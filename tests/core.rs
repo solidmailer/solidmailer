@@ -578,6 +578,127 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies backfill traversal with concurrent lower-ID changes"]
+async fn derived_index_backfill_rescans_late_lower_ids_without_changing_mail_identity() {
+    use std::time::Duration;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    for number in 0..3 {
+        let raw = format!(
+            "From: Represented <sender@example.test>\r\nSender: Actual <actual@example.test>\r\nTo: admin@example.test\r\nSubject: Legacy {number}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Legacy {number}</p>\r\n"
+        );
+        fixture
+            .app
+            .append(admin.id, inbox.id, raw.into_bytes(), vec![], None)
+            .await
+            .unwrap();
+    }
+    let blobs: Vec<Uuid> =
+        sqlx::query_scalar("SELECT blob_id FROM messages WHERE owner_id=$1 ORDER BY blob_id")
+            .bind(admin.id)
+            .fetch_all(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(blobs.len(), 3);
+    sqlx::query("UPDATE messages SET headers=headers-'sender' WHERE owner_id=$1")
+        .bind(admin.id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=ANY($1)")
+        .bind(&blobs[1..])
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let snapshot = "SELECT jsonb_agg(jsonb_build_array(m.id,m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq,m.mapi_change_number,m.mapi_modified_at,m.mapi_committed_at) ORDER BY m.id) FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id AND mm.owner_id=m.owner_id WHERE m.owner_id=$1";
+    let before: serde_json::Value = sqlx::query_scalar(snapshot)
+        .bind(admin.id)
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    // Fixture-only trigger pauses the first stale blob's index update. The
+    // lower UUID is current at startup, then becomes stale behind its cursor.
+    let gate_function = format!(
+        "CREATE FUNCTION sm_backfill_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.blob_id='{}'::uuid THEN PERFORM pg_advisory_xact_lock(8100137); END IF; RETURN NEW; END $$",
+        blobs[1]
+    );
+    sqlx::query(sqlx::AssertSqlSafe(gate_function))
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER sm_backfill_gate BEFORE INSERT OR UPDATE ON blob_mail_index FOR EACH ROW EXECUTE FUNCTION sm_backfill_gate()")
+        .execute(&fixture.app.pool).await.unwrap();
+    let mut gate = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(8100137)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let config = fixture.app.config.clone();
+    let unblock = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'INSERT INTO blob_mail_index%' AND cardinality(pg_blocking_pids(pid))>0)")
+                .fetch_one(&fixture.app.pool).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("startup backfill never reached the controlled index update");
+        sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=$1")
+            .bind(blobs[0])
+            .execute(&fixture.app.pool)
+            .await
+            .unwrap();
+        gate.rollback().await.unwrap();
+    };
+    // Poll startup and the observer together; the startup/migration future
+    // itself does not need to be moved onto a separate runtime task.
+    let (reopened, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(App::open(config), unblock)
+    })
+    .await
+    .unwrap();
+    let reopened = reopened.unwrap();
+    let versions: Vec<(i16,bool)> = sqlx::query_as("SELECT version,COALESCE(has_html,false) FROM blob_mail_index WHERE blob_id=ANY($1) ORDER BY blob_id")
+        .bind(&blobs).fetch_all(&reopened.pool).await.unwrap();
+    assert_eq!(
+        versions,
+        vec![(5, true); 3],
+        "backfill missed a lower-ID blob that became stale during traversal"
+    );
+    let senders: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT headers->'sender' FROM messages WHERE owner_id=$1 ORDER BY blob_id",
+    )
+    .bind(admin.id)
+    .fetch_all(&reopened.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        senders,
+        vec![serde_json::json!([{"name":"Actual","email":"actual@example.test"}]); 3]
+    );
+    let after: serde_json::Value = sqlx::query_scalar(snapshot)
+        .bind(admin.id)
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after, before,
+        "backfill changed message IDs, UIDs, content versions or modification times"
+    );
+    sqlx::query("DROP TRIGGER sm_backfill_gate ON blob_mail_index")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION sm_backfill_gate()")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    reopened.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies aggregate MAPI cancellation and context recovery"]
 async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidated() {
     use axum::http::HeaderMap;

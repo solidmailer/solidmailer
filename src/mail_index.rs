@@ -26,11 +26,26 @@ pub async fn store(
     Ok(())
 }
 pub async fn initialize(pool: &PgPool) -> Result<()> {
+    let mut after = None;
     loop {
-        let row:Option<(Uuid,Vec<u8>)>=sqlx::query_as("SELECT b.id,b.raw FROM blobs b WHERE EXISTS(SELECT 1 FROM messages m WHERE m.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM blob_mail_index bm WHERE bm.blob_id=b.id AND bm.version>=$1 AND bm.has_html IS NOT NULL) ORDER BY b.id LIMIT 1").bind(VERSION).fetch_optional(pool).await?;
+        // Continue through the blob index instead of scanning the already
+        // processed prefix again for every message in a large upgrade.
+        let row: Option<(Uuid, Vec<u8>)> = if let Some(id) = after {
+            sqlx::query_as("SELECT b.id,b.raw FROM blobs b WHERE b.id>$2 AND EXISTS(SELECT 1 FROM messages m WHERE m.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM blob_mail_index bm WHERE bm.blob_id=b.id AND bm.version>=$1 AND bm.has_html IS NOT NULL) ORDER BY b.id LIMIT 1")
+                .bind(VERSION).bind(id).fetch_optional(pool).await?
+        } else {
+            sqlx::query_as("SELECT b.id,b.raw FROM blobs b WHERE EXISTS(SELECT 1 FROM messages m WHERE m.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM blob_mail_index bm WHERE bm.blob_id=b.id AND bm.version>=$1 AND bm.has_html IS NOT NULL) ORDER BY b.id LIMIT 1")
+                .bind(VERSION).fetch_optional(pool).await?
+        };
         let Some((blob, raw)) = row else {
+            // A concurrent legacy writer or newly referenced blob can appear
+            // below the cursor. Only finish after a complete empty rescan.
+            if after.take().is_some() {
+                continue;
+            }
             return Ok(());
         };
+        after = Some(blob);
         let metadata = tokio::task::spawn_blocking(move || mail::metadata(&raw)).await??;
         let mut tx = pool.begin().await?;
         let retained: Option<Uuid> =
