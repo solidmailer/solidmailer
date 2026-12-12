@@ -20,6 +20,7 @@ const context = await browser.newContext({
 const page = await context.newPage();
 const errors = [];
 const external = [];
+const plainBody = 'A real message with an attachment. <b>literal markup</b>.';
 page.on('pageerror', (error) => errors.push(error.message));
 await page.route('**/*', (route) => {
   if (
@@ -86,7 +87,7 @@ try {
   let compose = page.getByRole('dialog', { name: 'New message', exact: true });
   await compose.getByLabel('To', { exact: true }).fill('team@example.test');
   await compose.getByLabel('Subject', { exact: true }).fill('Hello from the browser');
-  await compose.getByLabel('Message', { exact: true }).fill('A real message with an attachment.');
+  await compose.getByLabel('Message', { exact: true }).fill(plainBody);
   await compose.locator('input[type=file]').setInputFiles({
     name: 'tiny.bin',
     mimeType: 'application/octet-stream',
@@ -102,9 +103,7 @@ try {
   await page.getByRole('button', { name: /Hello from the browser/ }).click();
   await page.getByRole('button', { name: 'Edit draft', exact: true }).click();
   compose = page.getByRole('dialog', { name: 'New message', exact: true });
-  await expect(compose.getByLabel('Message', { exact: true })).toHaveValue(
-    'A real message with an attachment.',
-  );
+  await expect(compose.getByLabel('Message', { exact: true })).toHaveValue(plainBody);
   await compose.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect(compose).not.toBeVisible({ timeout: 30000 });
   await expect(
@@ -119,9 +118,8 @@ try {
   await expect(
     page.getByRole('heading', { name: 'Hello from the browser', exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByText('A real message with an attachment.', { exact: true }).last(),
-  ).toBeVisible();
+  await expect(page.locator('article.reader .plain-message')).toHaveText(plainBody);
+  await expect(page.locator('article.reader iframe')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Admin', exact: true })).toHaveCount(0);
   assert.equal(await page.evaluate(async () => (await fetch('/api/admin/users')).status), 403);
   const downloadEvent = page.waitForEvent('download');
@@ -132,7 +130,9 @@ try {
   assert.deepEqual(await fs.readFile(downloadedPath), Buffer.from([0, 1, 2, 255]));
   assert.equal(external.length, 0, 'Unexpected external network request');
   const raw =
-    'From: Attacker <attacker@remote.example>\r\nTo: bob@example.test\r\nSubject: An untrusted HTML message\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' +
+    'From: Attacker <attacker@remote.example>\r\nTo: bob@example.test\r\nSubject: An untrusted HTML message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=browser-mail\r\n\r\n' +
+    '--browser-mail\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n<b>literal header</b>\r\n' +
+    '--browser-mail\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' +
     '<meta http-equiv="refresh" content="0;url=https://attacker.invalid/redirect">' +
     '<style>@import url("https://attacker.invalid/style"); body{background-image:url("https://tracking.invalid/background")}</style>' +
     '<h2>A message, safely contained.</h2><p>The readable content should survive.</p>' +
@@ -140,7 +140,8 @@ try {
     '<img alt="Tracking image" src="https://tracking.invalid/pixel" onerror="parent.document.body.innerHTML=\'owned\'">' +
     '<a href="javascript:parent.document.body.innerHTML=\'owned\'">Unsafe link</a>' +
     '<iframe src="https://attacker.invalid/frame"></iframe>' +
-    '<form action="https://attacker.invalid/form"><input value="secret"><button>Submit</button></form>\r\n';
+    '<form action="https://attacker.invalid/form"><input value="secret"><button>Submit</button></form>\r\n' +
+    '--browser-mail\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n<img src="https://attacker.invalid/plain">\r\n--browser-mail--\r\n';
   await page.evaluate(async (raw) => {
     const owner = (await (await fetch('/api/me')).json()).id;
     const request = async (name, args) => {
@@ -177,6 +178,10 @@ try {
   await expect(
     frame.getByRole('heading', { name: 'A message, safely contained.', exact: true }),
   ).toBeVisible();
+  await expect(frame.getByText('<b>literal header</b>', { exact: true })).toBeVisible();
+  await expect(
+    frame.getByText('<img src="https://attacker.invalid/plain">', { exact: true }),
+  ).toBeVisible();
   await expect(frame.locator('script,form,input,button,iframe,object,embed')).toHaveCount(0);
   await expect(frame.getByText('Unsafe link', { exact: true })).not.toHaveAttribute('href');
   await expect(frame.getByAltText('Tracking image', { exact: true })).not.toHaveAttribute('src');
@@ -198,7 +203,7 @@ try {
     .poll(() => external.some((url) => url === 'https://tracking.invalid/pixel'))
     .toBe(true);
   assert.equal(
-    external.some((url) => /attacker\.invalid\/(script|redirect|frame|form)/.test(url)),
+    external.some((url) => /attacker\.invalid\/(script|redirect|frame|form|plain)/.test(url)),
     false,
   );
   await page.getByRole('button', { name: 'Block images', exact: true }).click();

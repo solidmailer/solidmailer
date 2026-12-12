@@ -24,7 +24,17 @@ export function Reader({
   destroy: () => void;
 }) {
   const [plain, setPlain] = useState(false);
-  const rich = email.htmlBody.map((part) => email.bodyValues[part.partId]?.value || '').join('\n');
+  // JMAP's HTML display list may contain plain-text fallback/header/footer
+  // parts. Only actual HTML selects the rich view; other parts remain text.
+  const rich = email.htmlBody.some((part) => part.type.toLowerCase() === 'text/html')
+    ? email.htmlBody
+        .map((part) => {
+          const value = email.bodyValues[part.partId]?.value || '';
+          if (part.type.toLowerCase() === 'text/html') return value;
+          return `<pre>${value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</pre>`;
+        })
+        .join('\n')
+    : '';
   const text = email.textBody.map((part) => email.bodyValues[part.partId]?.value || '').join('\n');
   const truncated = Object.values(email.bodyValues).some((body) => body.isTruncated);
   const trash = folders.find((item) => item.role === 'trash');
