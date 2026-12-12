@@ -80,12 +80,26 @@ pub(super) async fn insert(
     received: Option<DateTime<Utc>>,
     maximum: usize,
 ) -> Result<Value> {
+    insert_held(app, tx, owner, raw, boxes, flags, received, maximum, None).await
+}
+pub(super) async fn insert_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    raw: Vec<u8>,
+    boxes: &BTreeSet<Uuid>,
+    flags: &[String],
+    received: Option<DateTime<Utc>>,
+    maximum: usize,
+    hold: Option<super::interop::Hold>,
+) -> Result<Value> {
     validate_boxes(tx, owner, boxes).await?;
     let raw = mail::canonicalize(raw).map_err(|_| fail("invalidEmail"))?;
     ensure!(raw.len() <= maximum, fail("tooLarge"));
     let permit = app.cpu_permit()?;
     let (metadata, received, raw) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _permit = permit;
+        let _hold = hold;
         let received = if received.is_some() {
             received
         } else {

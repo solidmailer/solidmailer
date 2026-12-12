@@ -5,6 +5,7 @@ use super::{
     properties::{self, Input, Properties, Value},
     recipients,
     rop::Failure,
+    streams,
 };
 use crate::{
     core::{self, App, CoreError},
@@ -14,6 +15,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::json;
+use sqlx::Acquire;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, Weak},
@@ -154,6 +156,27 @@ struct State {
     clear_recipients: bool,
     recipients: BTreeMap<u32, Option<recipients::Row>>,
     memory: Memory,
+    streams: BTreeMap<u16, Arc<streams::Editable>>,
+    writable: bool,
+}
+struct SaveHold {
+    _transfer: OwnedSemaphorePermit,
+    _editor: Arc<Editor>,
+}
+struct SavingConnection {
+    connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    complete: bool,
+}
+impl Drop for SavingConnection {
+    fn drop(&mut self) {
+        if !self.complete {
+            if let Some(connection) = self.connection.take() {
+                // Hard-drop the socket and its large protocol buffers rather
+                // than returning a canceled query to an asynchronous drainer.
+                drop(connection.detach());
+            }
+        }
+    }
 }
 pub(super) struct Editor {
     pub folder: u64,
@@ -190,6 +213,8 @@ impl Editor {
                 clear_recipients: false,
                 recipients: BTreeMap::new(),
                 memory,
+                streams: BTreeMap::new(),
+                writable: true,
             }),
             _admission: admission,
         }))
@@ -197,9 +222,69 @@ impl Editor {
     pub fn saved(&self) -> Result<Option<Saved>> {
         Ok(self.state.lock().map_err(|_| CoreError::RateLimited)?.saved)
     }
-    pub fn dirty(&self) -> Result<bool> {
+    pub fn writable(&self) -> Result<bool> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| CoreError::RateLimited)?
+            .writable)
+    }
+    pub fn set_writable(&self, value: bool) -> Result<()> {
+        self.state
+            .lock()
+            .map_err(|_| CoreError::RateLimited)?
+            .writable = value;
+        Ok(())
+    }
+    pub fn retained(&self) -> Result<bool> {
+        let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        state
+            .streams
+            .retain(|_, data| data.changed() || Arc::strong_count(data) > 1);
+        let size =
+            value_bytes(&state.values) + row_bytes(&state.recipients) + 512 * state.streams.len();
+        state.memory.resize(size)?;
+        Ok(!state.streams.is_empty()
+            || !state.values.is_empty()
+            || state.clear_recipients
+            || !state.recipients.is_empty())
+    }
+    pub fn active_stream(&self, tag: u32) -> Result<Option<Arc<streams::Editable>>> {
         let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
-        Ok(!state.values.is_empty() || state.clear_recipients || !state.recipients.is_empty())
+        Ok(state
+            .streams
+            .get(&((tag >> 16) as u16))
+            .filter(|data| data.changed())
+            .cloned())
+    }
+    pub fn check_stream(&self, data: &Arc<streams::Editable>) -> Result<()> {
+        let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        ensure!(state.writable, Failure(0x80030005));
+        ensure!(
+            state
+                .streams
+                .get(&((data.tag >> 16) as u16))
+                .is_some_and(|active| Arc::ptr_eq(active, data)),
+            Failure(0x80040109)
+        );
+        Ok(())
+    }
+    pub fn attach_stream(&self, data: Arc<streams::Editable>) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        ensure!(state.writable, Failure(0x80030005));
+        let id = (data.tag >> 16) as u16;
+        let mut values = state.values.clone();
+        let changed = values.remove(&id).is_some()
+            || state.streams.get(&id).is_some_and(|prior| prior.changed());
+        let count = state.streams.len() + usize::from(!state.streams.contains_key(&id));
+        let size = value_bytes(&values) + row_bytes(&state.recipients) + 512 * count;
+        state.memory.resize(size)?;
+        if changed {
+            data.mark_changed();
+        }
+        state.values = values;
+        state.streams.insert(id, data);
+        Ok(())
     }
     pub async fn validate(&self, app: &App, user: &User) -> Result<()> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
@@ -212,6 +297,7 @@ impl Editor {
     }
     pub fn set(&self, values: &[(u32, Input)]) -> Result<Vec<(u16, u32, u32)>> {
         let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        ensure!(state.writable, CoreError::Forbidden);
         let mut pending = state.values.clone();
         let mut problems = Vec::new();
         for (index, (tag, input)) in values.iter().enumerate() {
@@ -241,9 +327,26 @@ impl Editor {
         }
         let size = value_bytes(&pending);
         ensure!(size <= MAXIMUM, CoreError::Quota);
-        let size = size + row_bytes(&state.recipients);
+        let removed: Vec<_> = pending
+            .keys()
+            .filter(|id| {
+                values.iter().any(|(tag, _)| (tag >> 16) as u16 == **id)
+                    && state.streams.contains_key(id)
+            })
+            .copied()
+            .collect();
+        let size =
+            size + row_bytes(&state.recipients) + 512 * (state.streams.len() - removed.len());
         state.memory.resize(size)?;
         state.values = pending;
+        for id in removed {
+            state.streams.remove(&id);
+        }
+        if let Some(Value::Int(codepage)) = state.values.get(&0x3fde) {
+            if let Some(data) = state.streams.get(&0x1013) {
+                data.set_html_codepage(*codepage);
+            }
+        }
         Ok(problems)
     }
     pub async fn recipients(&self, app: &App, user: &User) -> Result<recipients::Set> {
@@ -296,14 +399,15 @@ impl Editor {
         }
         rows.apply(clear, &pending)?;
         rows.columns()?;
-        let size = value_bytes(&state.values) + row_bytes(&pending);
+        ensure!(state.writable, CoreError::Forbidden);
+        let size = value_bytes(&state.values) + row_bytes(&pending) + 512 * state.streams.len();
         state.memory.resize(size)?;
         state.clear_recipients |= clear;
         state.recipients = pending;
         Ok(())
     }
     pub async fn opening(
-        &self,
+        self: &Arc<Self>,
         app: &App,
         user: &User,
         out: &mut super::wire::Writer,
@@ -320,16 +424,30 @@ impl Editor {
             out,
         )
     }
-    pub async fn properties(&self, app: &App, user: &User) -> Result<Properties> {
+    pub async fn properties(self: &Arc<Self>, app: &App, user: &User) -> Result<Properties> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
-        let (saved, values, recipient_changed) = {
+        let (saved, mut values, recipient_changed, files, writable) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
             (
                 state.saved,
                 state.values.clone(),
                 state.clear_recipients || !state.recipients.is_empty(),
+                state.streams.clone(),
+                state.writable,
             )
         };
+        for (id, data) in files {
+            if data.changed() {
+                values.insert(
+                    id,
+                    data.value(app, super::properties::ROW_LIMIT, self.clone(), None)
+                        .await?,
+                );
+                if id == 0x1013 && !values.contains_key(&0x3fde) {
+                    values.insert(0x3fde, Value::Int(data.html_codepage()));
+                }
+            }
+        }
         let mut props = if let Some(saved) = saved {
             let mut tx = app.pool.begin().await?;
             let item = messages::open(&mut tx, user.id, self.folder, saved.mid).await?;
@@ -363,8 +481,14 @@ impl Editor {
                         Some(Value::Int(value)) => *value,
                         _ => 65001,
                     };
-                    let html = properties::string8(bytes, cpid).map_err(|_| Failure(0x80070057))?;
-                    props.put(0x1000, Value::Text(mail_parser::html_to_text(&html)));
+                    match properties::string8(bytes, cpid) {
+                        Ok(html) if !html.contains('\0') => {
+                            props.put(0x1000, Value::Text(mail_parser::html_to_text(&html)))
+                        }
+                        _ => props.put(0x1000, Value::Error(0x1f, 0x8004011b)),
+                    }
+                } else if let Some(Value::TooLarge(_)) = values.get(&0x1013) {
+                    props.put(0x1000, Value::TooLarge(0x1f));
                 }
             }
         }
@@ -389,27 +513,56 @@ impl Editor {
         if saved.is_none() || recipient_changed {
             self.recipients(app, user).await?.display(&mut props);
         }
-        props.put(0x0ff4, Value::Int(7));
-        props.put(0x0ff7, Value::Int(1));
+        props.put(0x0ff4, Value::Int(if writable { 7 } else { 2 }));
+        props.put(0x0ff7, Value::Int(u32::from(writable)));
         Ok(props)
     }
-    pub async fn save(&self, app: &App, user: &User, force: bool) -> Result<Saved> {
+    pub async fn save(self: &Arc<Self>, app: &App, user: &User, force: bool) -> Result<Saved> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
-        let (saved, values, clear, changes) = {
+        let (saved, mut values, clear, changes, files) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+            ensure!(state.writable, CoreError::Forbidden);
             (
                 state.saved,
                 state.values.clone(),
                 state.clear_recipients,
                 state.recipients.clone(),
+                state.streams.clone(),
             )
         };
-        let _transfer = app
+        let transfer = app
             .transfer_slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| CoreError::RateLimited)?;
-        let mut tx = app.pool.begin().await?;
+        let hold: interop::Hold = Arc::new(SaveHold {
+            _transfer: transfer,
+            _editor: self.clone(),
+        });
+        for (id, data) in &files {
+            if data.changed() {
+                let value = data
+                    .value(app, usize::MAX, self.clone(), Some(hold.clone()))
+                    .await?;
+                if let Value::Error(_, code) = &value {
+                    return Err(Failure(*code).into());
+                }
+                values.insert(*id, value);
+                if *id == 0x1013 && !values.contains_key(&0x3fde) {
+                    values.insert(0x3fde, Value::Int(data.html_codepage()));
+                }
+            }
+        }
+        let mut connection = SavingConnection {
+            connection: Some(app.pool.acquire().await?),
+            complete: false,
+        };
+        let mut tx = connection
+            .connection
+            .as_mut()
+            .expect("live saving connection")
+            .begin()
+            .await?;
         core::lock_owner(&mut tx, user.id).await?;
         let mailbox = messages::mailbox(&mut tx, user.id, self.folder)
             .await?
@@ -430,6 +583,7 @@ impl Editor {
                 };
                 sqlx::query("UPDATE messages SET mapi_committed_at=clock_timestamp() WHERE owner_id=$1 AND id=$2").bind(user.id).bind(current.id).execute(&mut *tx).await?;
                 tx.commit().await?;
+                connection.complete = true;
                 self.state.lock().map_err(|_| CoreError::RateLimited)?.saved = Some(saved);
                 return Ok(saved);
             }
@@ -444,7 +598,7 @@ impl Editor {
             recipient_rows.apply(clear, &changes)?;
         }
         let mut value = if let Some(source) = source {
-            interop::project(app, &mut tx, user.id, source, &json!({"properties":["mailboxIds","keywords","receivedAt","from","sender","replyTo","to","cc","bcc","messageId","inReplyTo","references","subject","sentAt","bodyStructure","attachments"]})).await?.ok_or(CoreError::NotFound)?
+            interop::project_held(app, &mut tx, user.id, source, &json!({"properties":["mailboxIds","keywords","receivedAt","from","sender","replyTo","to","cc","bcc","messageId","inReplyTo","references","subject","sentAt","bodyStructure","attachments"]}),hold.clone()).await?.ok_or(CoreError::NotFound)?
         } else {
             let domain = user
                 .email
@@ -461,17 +615,27 @@ impl Editor {
         }
         if values.contains_key(&0x1000) || values.contains_key(&0x1013) {
             value.as_object_mut().unwrap().remove("bodyStructure");
+            value.as_object_mut().unwrap().remove("textBody");
+            value.as_object_mut().unwrap().remove("htmlBody");
             value["bodyValues"] = json!({});
             if let Some(Value::Text(text)) = values.get(&0x1000) {
                 value["textBody"] = json!([{"partId":"text","type":"text/plain"}]);
                 value["bodyValues"]["text"] = json!({"value":text});
             }
             if let Some(Value::Binary(bytes)) = values.get(&0x1013) {
+                ensure!(!bytes.contains(&0), Failure(0x8004011b));
                 let cpid = match values.get(&0x3fde) {
                     Some(Value::Int(value)) => *value,
                     _ => 65001,
                 };
-                let html = properties::string8(bytes, cpid).map_err(|_| Failure(0x80070057))?;
+                let html = properties::string8_limited(bytes, cpid, app.config.max_message_bytes)
+                    .map_err(|error| {
+                    if core::is_quota(&error) {
+                        error
+                    } else {
+                        Failure(0x8004011b).into()
+                    }
+                })?;
                 value["htmlBody"] = json!([{"partId":"html","type":"text/html"}]);
                 value["bodyValues"]["html"] = json!({"value":html});
             }
@@ -509,11 +673,32 @@ impl Editor {
             .as_str()
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.with_timezone(&Utc));
-        let raw = interop::compose(app, &mut tx, user, &value).await?;
+        let raw = interop::compose_held(app, &mut tx, user, &value, hold.clone()).await?;
         let id = if let Some(source) = source {
-            interop::replace(app, &mut tx, user.id, source, raw, &boxes, &flags, received).await?
+            interop::replace_held(
+                app,
+                &mut tx,
+                user.id,
+                source,
+                raw,
+                &boxes,
+                &flags,
+                received,
+                Some(hold.clone()),
+            )
+            .await?
         } else {
-            let id = interop::insert(app, &mut tx, user.id, raw, &boxes, &flags, received).await?;
+            let id = interop::insert_held(
+                app,
+                &mut tx,
+                user.id,
+                raw,
+                &boxes,
+                &flags,
+                received,
+                hold.clone(),
+            )
+            .await?;
             sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4").bind(identifiers::counter(self.mid)?).bind(user.id).bind(mailbox).bind(id).execute(&mut *tx).await?;
             id
         };
@@ -541,6 +726,7 @@ impl Editor {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        connection.complete = true;
         let saved = Saved {
             mid: self.mid,
             blob,
@@ -552,7 +738,11 @@ impl Editor {
             state.values.clear();
             state.recipients.clear();
             state.clear_recipients = false;
-            state.memory.resize(0)?;
+            for data in state.streams.values() {
+                data.clean();
+            }
+            let bytes = 512 * state.streams.len();
+            state.memory.resize(bytes)?;
         }
         app.notify(user.id, seq, "Email");
         Ok(saved)

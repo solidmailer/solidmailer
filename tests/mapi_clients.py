@@ -490,8 +490,8 @@ def run(port, fixture, tls):
     assert get_properties(html_handles[1], [0x1000001f, 0x10160003])[0] == [streamed, 1], "best body did not fit requested formats"
     assert get_properties(html_handles[1], [0x3fde0003])[0] == [65001]
 
-    def open_stream(message_handle, tag, client=mail):
-        error, response, handles = client.rops(b"\x2b\0\0\1" + struct.pack("<IB", tag, 0), [message_handle, 0xffffffff])
+    def open_stream(message_handle, tag, client=mail, mode=0):
+        error, response, handles = client.rops(b"\x2b\0\0\1" + struct.pack("<IB", tag, mode), [message_handle, 0xffffffff])
         assert error == 0 and response[:6] == b"\x2b\1" + b"\0" * 4, (error, response)
         assert len(response) == 10
         return handles[1], struct.unpack_from("<I", response, 6)[0]
@@ -532,8 +532,11 @@ def run(port, fixture, tls):
     assert read_stream(body_stream) == decoded_body[-8:]
     assert seek_stream(body_stream, 0, 0) == 0 and read_stream(body_stream, 0) == b""
     _, invalid, _ = mail.rops(b"\x2e\0\0" + struct.pack("<Bq", 0, -1), [body_stream])
-    assert struct.unpack_from("<I", invalid, 2)[0] == 0x80070057
+    assert struct.unpack_from("<I", invalid, 2)[0] == 0x80030019
     assert read_stream(body_stream, 8) == decoded_body[:8], "a failed seek moved the stream"
+    for origin, offset, expected in [(0, 0x80000001, 0x80030019), (3, 0, 0x80030057)]:
+        _, invalid, _ = mail.rops(b"\x2e\0\0" + struct.pack("<Bq", origin, offset), [body_stream])
+        assert struct.unpack_from("<I", invalid, 2)[0] == expected
     assert seek_stream(body_stream, 2, 1000) == length + 1000 and read_stream(body_stream) == b""
     mail.rops(b"\1\0\0", [body_stream])
     _, released, _ = mail.rops(b"\x2c\0\0\1\0", [body_stream])
@@ -984,6 +987,173 @@ def run(port, fixture, tls):
     assert struct.unpack_from("<I", denied, 2)[0] == 0x80070005
     mail.rops(b"\1\0\0", [other_handle])
     assert jmap("Email/set", {"destroy": [final_saved_id]})["destroyed"] == [final_saved_id]
+
+    # Writable property files remain private until the parent message is saved.
+    # Exercise raw split code units, large bodies and aliases independently of
+    # the Rust codec and without going through SetProperties' small-value path.
+    def write_stream(handle, value, extended=False, maximum=262144, commit=False):
+        opcode = 0x90 if commit else 0xa3 if extended else 0x2d
+        return mail.rops(bytes([opcode, 0, 0]) + struct.pack("<H", len(value)) + value, [handle], maximum)
+
+    def resize_stream(handle, length):
+        return mail.rops(b"\x2f\0\0" + struct.pack("<Q", length), [handle])
+
+    def body_value(email_id, html=False):
+        result = jmap("Email/get", {"ids": [email_id], "properties": ["htmlBody" if html else "textBody", "bodyValues"], "fetchAllBodyValues": True})["list"][0]
+        return result["bodyValues"][result["htmlBody" if html else "textBody"][0]["partId"]]["value"]
+
+    # Merely opening a read/write stream must preserve an earlier inline edit.
+    # Switching an unsaved stream's wire encoding must preserve its dirty state.
+    _, _, inline_handles = mail.rops(create_request, [store, 0xffffffff])
+    inline_draft = inline_handles[1]
+    inline_text = "Unsaved inline café."
+    set_properties(inline_draft, [unicode_property(0x0037, "Native inline stream draft"), unicode_property(0x1000, inline_text)])
+    inline_writer, length = open_stream(inline_draft, 0x1000001f, mode=1)
+    assert get_properties(inline_draft, [0x1000001f])[0] == [inline_text]
+    assert all_stream(inline_writer, length).decode("utf-16le") == inline_text
+    inline_saved = save_draft(inline_draft)[1]
+    inline_email, = jmap("Email/query", {"filter": {"subject": "Native inline stream draft"}})["ids"]
+    assert body_value(inline_email).rstrip("\r\n") == inline_text
+    inline_text = "Reopened unsaved café."
+    set_properties(inline_draft, [unicode_property(0x1000, inline_text)])
+    unicode_writer, _ = open_stream(inline_draft, 0x1000001f, mode=1)
+    ansi_writer, length = open_stream(inline_draft, 0x1000001e, mode=1)
+    assert all_stream(ansi_writer, length) == inline_text.encode("cp1252")
+    assert get_properties(inline_draft, [0x1000001f])[0] == [inline_text]
+    assert save_draft(inline_draft)[1] == inline_saved
+    inline_email, = jmap("Email/query", {"filter": {"subject": "Native inline stream draft"}})["ids"]
+    assert body_value(inline_email).rstrip("\r\n") == inline_text
+    for handle in [inline_writer, unicode_writer, ansi_writer, inline_draft]:
+        mail.rops(b"\1\0\0", [handle])
+    jmap("Email/set", {"destroy": [inline_email]})
+
+    _, _, stream_draft_handles = mail.rops(create_request, [store, 0xffffffff])
+    stream_draft = stream_draft_handles[1]
+    set_properties(stream_draft, [unicode_property(0x0037, "Native streaming draft")])
+    writer, length = open_stream(stream_draft, 0x1000001f, mode=1)
+    assert length == 0
+    assert write_stream(writer, b"A")[1] == b"\x2d\0" + b"\0" * 4 + b"\1\0"
+    assert get_properties(stream_draft, [0x1000001f])[0] == [{"error": 0x8004011b}]
+    assert struct.unpack_from("<I", save_draft(stream_draft)[1], 2)[0] == 0x8004011b
+    assert not jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"]
+    assert resize_stream(writer, 0)[1] == b"\x2f\0" + b"\0" * 4
+    assert seek_stream(writer, 1, 0) == 1, "truncating a stream moved its cursor"
+    assert seek_stream(writer, 0, 0) == 0
+    assert write_stream(writer, b"wrong", maximum=21)[0] == 0x47d
+    assert seek_stream(writer, 1, 0) == 0, "short reply admission allowed a write"
+    text = "Stream café 📨.\r\n" * 9000
+    raw_text = text.encode("utf-16le")
+    for offset in range(0, len(raw_text), 32749):
+        chunk = raw_text[offset:offset + 32749]
+        extended = offset % 2 == 1
+        response = write_stream(writer, chunk, extended)[1]
+        assert response == bytes([0xa3 if extended else 0x2d, 0]) + b"\0" * 4 + struct.pack("<I" if extended else "<H", len(chunk))
+    assert get_properties(stream_draft, [0x1000001f])[0] == [{"error": 0x8007000e}]
+    _, cloned, clone_handles = mail.rops(b"\x3b\0\0\1", [writer, 0xffffffff])
+    assert cloned == b"\x3b\1" + b"\0" * 4
+    clone = clone_handles[1]
+    assert seek_stream(clone, 1, 0) == len(raw_text)
+    assert seek_stream(clone, 0, 0) == 0 and read_stream(clone, 7) == raw_text[:7]
+    assert seek_stream(writer, 1, 0) == len(raw_text), "a clone shared its seek pointer"
+    alias, length = open_stream(stream_draft, 0x1000001f)
+    assert length == len(raw_text) and all_stream(alias, length) == raw_text
+    assert struct.unpack_from("<I", write_stream(alias, b"bad")[1], 2)[0] == 0x80030005
+    # Read/write errors retain their count field, including in a mixed batch.
+    # A parser must reach the following ROP without mistaking it for that count.
+    for opcode, count_format in [(0x2d, "<H"), (0xa3, "<I"), (0x90, "<H")]:
+        request = bytes([opcode, 0, 0]) + struct.pack("<H", 3) + b"bad" + b"\x5e\0\0"
+        _, response, _ = mail.rops(request, [alias])
+        assert response == bytes([opcode, 0]) + struct.pack("<I", 0x80030005) + struct.pack(count_format, 0) + b"\x5e\0" + b"\0" * 4 + struct.pack("<I", len(raw_text))
+    _, response, _ = mail.rops(b"\x2c\0\0\1\0\x5e\0\1", [body_stream, alias])
+    assert response == b"\x2c\0" + struct.pack("<I", 0x80040108) + b"\0\0\x5e\1" + b"\0" * 4 + struct.pack("<I", len(raw_text))
+    assert mail.rops(b"\x5d\0\0", [writer])[1] == b"\x5d\0" + b"\0" * 4
+    assert not jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"], "CommitStream persisted its parent"
+    saved_stream = save_draft(stream_draft)[1]
+    assert saved_stream[:7] == b"\x0c\0" + b"\0" * 4 + b"\1"
+    stream_email, = jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"]
+    assert body_value(stream_email).replace("\r\n", "\n").rstrip("\n") == text.replace("\r\n", "\n").rstrip("\n")
+    suffix = "After save.\r\n"
+    seek_stream(clone, 2, 0)
+    assert write_stream(clone, suffix.encode("utf-16le"), commit=True)[1] == b"\x90\0" + b"\0" * 4 + struct.pack("<H", len(suffix.encode("utf-16le")))
+    assert read_stream(writer) == suffix.encode("utf-16le"), "a clone did not share written bytes"
+    assert save_draft(stream_draft)[1] == saved_stream
+    next_email, = jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"]
+    assert next_email != stream_email and jmap("Email/get", {"ids": [stream_email]})["notFound"] == [stream_email]
+    assert body_value(next_email).replace("\r\n", "\n").rstrip("\n") == (text + suffix).replace("\r\n", "\n").rstrip("\n")
+    scalar_body = "Scalar body after a stream"
+    assert set_properties(stream_draft, [unicode_property(0x1000, scalar_body)])[1] == b"\x0a\0" + b"\0" * 6
+    assert struct.unpack_from("<I", write_stream(writer, b"bad")[1], 2)[0] == 0x80040109
+    assert get_properties(stream_draft, [0x1000001f])[0] == [scalar_body]
+    assert save_draft(stream_draft)[1] == saved_stream
+    scalar_email, = jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"]
+    clean_writer, length = open_stream(stream_draft, 0x1000001f, mode=1)
+    assert all_stream(clean_writer, length).decode("utf-16le").rstrip("\r\n") == scalar_body
+    before_clean = get_properties(stream_draft, [0x65e20102])[0]
+    assert save_draft(stream_draft)[1] == saved_stream
+    assert jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"] == [scalar_email]
+    assert get_properties(stream_draft, [0x65e20102])[0] == before_clean
+    assert struct.unpack_from("<I", resize_stream(clean_writer, 0x80000001)[1], 2)[0] == 0x80040305
+    _, bad_seek, _ = mail.rops(b"\x2e\0\0" + struct.pack("<Bq", 0, -1), [clean_writer])
+    assert struct.unpack_from("<I", bad_seek, 2)[0] == 0x80030019
+    assert seek_stream(clean_writer, 2, 4) == length + 4
+    assert seek_stream(clean_writer, 0, length) == length and read_stream(clean_writer) == b"\0" * 4
+    resize_stream(clean_writer, length)
+    # Restore a valid body after the zero-fill test, then revoke all write aliases.
+    seek_stream(clean_writer, 0, 0)
+    write_stream(clean_writer, (scalar_body + "\r\n").encode("utf-16le"))
+    assert save_draft(stream_draft, 1)[1] == saved_stream
+    assert get_properties(stream_draft, [0x0ff40003, 0x0ff70003])[0] == [2, 0]
+    for denied in [write_stream(clean_writer, b"bad")[1], resize_stream(clean_writer, 0)[1], mail.rops(b"\x5d\0\0", [clean_writer])[1]]:
+        assert struct.unpack_from("<I", denied, 2)[0] == 0x80030005
+    _, denied_open, _ = mail.rops(b"\x2b\0\0\1" + struct.pack("<IB", 0x1000001f, 1), [stream_draft, 0xffffffff])
+    assert struct.unpack_from("<I", denied_open, 2)[0] == 0x80030005
+    for handle in [writer, clone, alias, clean_writer, stream_draft]:
+        mail.rops(b"\1\0\0", [handle])
+    stream_email, = jmap("Email/query", {"filter": {"subject": "Native streaming draft"}})["ids"]
+    jmap("Email/set", {"destroy": [stream_email]})
+
+    _, _, html_stream_handles = mail.rops(create_request, [store, 0xffffffff])
+    html_stream_draft = html_stream_handles[1]
+    set_properties(html_stream_draft, [unicode_property(0x0037, "Native HTML streaming draft"), (0x3fde0003, struct.pack("<I", 1252))])
+    html_writer, length = open_stream(html_stream_draft, 0x10130102, mode=2)
+    assert length == 0
+    html_text = "<p>HTML café body.</p>\r\n" * 3000
+    raw_html = html_text.encode("cp1252")
+    for offset in range(0, len(raw_html), 32749):
+        assert write_stream(html_writer, raw_html[offset:offset + 32749])[0] == 0
+    assert get_properties(html_stream_draft, [0x1000001f])[0] == [{"error": 0x8007000e}]
+    html_alias, length = open_stream(html_stream_draft, 0x10130102)
+    assert all_stream(html_alias, length) == raw_html
+    plain_alias, length = open_stream(html_stream_draft, 0x1000001f)
+    assert all_stream(plain_alias, length).decode("utf-16le").count("HTML café body.") == 3000
+    assert save_draft(html_stream_draft)[1][:7] == b"\x0c\0" + b"\0" * 4 + b"\1"
+    assert get_properties(html_stream_draft, [0x3fde0003])[0] == [65001]
+    html_email, = jmap("Email/query", {"filter": {"subject": "Native HTML streaming draft"}})["ids"]
+    assert body_value(html_email, html=True).count("HTML café body.") == 3000
+    # The file keeps its original encoding across native MIME normalization.
+    write_stream(html_writer, "<p>Append café.</p>\r\n".encode("cp1252"))
+    assert get_properties(html_stream_draft, [0x3fde0003])[0] == [1252]
+    save_draft(html_stream_draft)
+    html_email, = jmap("Email/query", {"filter": {"subject": "Native HTML streaming draft"}})["ids"]
+    assert "Append café." in body_value(html_email, html=True)
+    set_properties(html_stream_draft, [unicode_property(0x1000, "Switch to plain text.")])
+    save_draft(html_stream_draft)
+    assert get_properties(html_stream_draft, [0x10160003, 0x10130102])[0] == [1, {"error": 0x8004010f}]
+    html_email, = jmap("Email/query", {"filter": {"subject": "Native HTML streaming draft"}})["ids"]
+    assert body_value(html_email).rstrip("\r\n") == "Switch to plain text."
+    resize_stream(html_writer, 0)
+    seek_stream(html_writer, 0, 0)
+    write_stream(html_writer, "<p>Switch back to café HTML.</p>".encode("cp1252"))
+    save_draft(html_stream_draft)
+    html_email, = jmap("Email/query", {"filter": {"subject": "Native HTML streaming draft"}})["ids"]
+    assert get_properties(html_stream_draft, [0x10160003])[0] == [3]
+    body_alias, length = open_stream(html_stream_draft, 0x1000001f)
+    assert "Switch back to café HTML." in all_stream(body_alias, length).decode("utf-16le")
+    mail.rops(b"\1\0\0", [body_alias])
+    assert "Switch back to café HTML." in body_value(html_email, html=True)
+    for handle in [html_writer, html_alias, plain_alias, html_stream_draft]:
+        mail.rops(b"\1\0\0", [handle])
+    jmap("Email/set", {"destroy": [html_email]})
 
     # Editing admission is per account across contexts, not reset by reconnect.
     held_editors = []

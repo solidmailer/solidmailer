@@ -46,6 +46,11 @@ deadlines are configurable with `database_statement_timeout_secs` and
 `database_lock_timeout_secs`. Statement and lock timeouts abort the transaction
 and return a retryable busy response. New pool connections receive the same limits. Schema
 migrations use a separate connection so runtime deadlines do not interrupt them.
+Runtime connections also enable PostgreSQL's one-second
+[`client_connection_check_interval`](https://www.postgresql.org/docs/19/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL).
+Native MAPI saves hard-close canceled SQL connections so abandoned work releases
+both the runtime pool slot and a backend blocked on an account lock. MIME
+workers retain the save's allocation reservation until their work finishes.
 
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or

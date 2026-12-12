@@ -575,6 +575,16 @@ pub async fn message(
     value: &Value,
     context: &Context,
 ) -> Result<Vec<u8>> {
+    message_held(app, tx, user, value, context, None).await
+}
+pub(super) async fn message_held(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &User,
+    value: &Value,
+    context: &Context,
+    hold: Option<super::interop::Hold>,
+) -> Result<Vec<u8>> {
     let map = object(value)?;
     const ALLOWED: &[&str] = &[
         "mailboxIds",
@@ -648,7 +658,7 @@ pub async fn message(
             work <= app.config.max_message_bytes.saturating_mul(8),
             fail("tooLarge")
         );
-        match mime::load_blob_tx(app, tx, user.id, &id).await {
+        match mime::load_blob_tx_held(app, tx, user.id, &id, hold.clone()).await {
             Ok(bytes) => {
                 used = used.saturating_add(bytes.len());
                 ensure!(used <= app.config.max_message_bytes, fail("tooLarge"));
@@ -773,6 +783,7 @@ pub async fn message(
     let permit = app.cpu_permit()?;
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
+        let _hold = hold;
         let mut output = Writer {
             bytes: Vec::new(),
             maximum,

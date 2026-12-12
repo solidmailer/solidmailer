@@ -80,7 +80,14 @@ requests a force save; an unrelated read-state update does not cause a conflict.
 The current writable properties include subject, plain/HTML bodies, message
 class, body codepage and read/draft flags. Saved HTML is normalized to UTF-8.
 A clean save advances LocalCommitTime without changing the content version or
-last modification time. Draft attachment and recipient data can be read before
+last modification time. Subject and plain/HTML body streams support read/write
+and create/truncate modes, ordinary and extended writes, resizing and commit.
+Cloned streams share bytes and preserve independent cursors. Writes remain
+private until SaveChangesMessage; incomplete text encodings can be repaired
+across writes but cannot be saved. Read-only saves revoke existing write
+aliases. Replacing a streamed property through SetProperties invalidates its
+older writers. Changing body format discards the obsolete body representation.
+Draft attachment and recipient data can be read before
 the first save. Native recipient operations add, replace, delete and remove all
 recipients, with handle-private changes and stable row IDs through saves and
 reconnections. Cached-information reloads expose the negotiated additional
@@ -94,7 +101,7 @@ columns. Fixed editing limits apply across contexts: 16 editors per account and
 64 server-wide, with 128 KiB of scalar property changes per editor. Retained
 editing data shares an 8 MiB server budget and a 2 MiB account budget. Persisted
 Exchange metadata is limited to 1 MiB per object and 64 MiB per account. Clean
-saved handles release their editing admission.
+saved handles release their editing admission when no retained stream needs it.
 Independent TLS checks cover account and credential isolation, native JMAP
 messages, Unicode recipients, typed property errors, response limits, live read
 flags, forward/backward paging and deletion between pages. Contents projections
@@ -122,8 +129,8 @@ and transfer permits through cancellation. Body-format hints live outside the
 large search index; legacy metadata is rebuilt without changing message IDs,
 UIDs or synchronization state.
 
-Attachment editing, embedded-message writes, write streams, distribution-list
-recipient forms, additional property types, native delivery, address-book queries,
+Attachment editing, embedded-message writes, additional stream operations,
+distribution-list recipient forms, additional property types, native delivery, address-book queries,
 notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.

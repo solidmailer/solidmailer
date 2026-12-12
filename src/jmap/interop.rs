@@ -11,6 +11,8 @@ use serde_json::{Map, Value};
 use sqlx::{Postgres, Transaction};
 use std::collections::BTreeSet;
 use uuid::Uuid;
+/// A caller-owned allocation reservation follows every blocking MIME worker.
+pub(crate) type Hold = std::sync::Arc<dyn Send + Sync>;
 
 fn context(app: &App) -> Context {
     Context {
@@ -34,6 +36,51 @@ pub(crate) async fn compose(
     value: &Value,
 ) -> Result<Vec<u8>> {
     compose::message(app, tx, user, value, &context(app)).await
+}
+pub(crate) async fn compose_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    user: &User,
+    value: &Value,
+    hold: Hold,
+) -> Result<Vec<u8>> {
+    compose::message_held(app, tx, user, value, &context(app), Some(hold)).await
+}
+pub(crate) async fn project_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+    args: &Value,
+    hold: Hold,
+) -> Result<Option<Value>> {
+    emails::projection_held(app, tx, owner, id, args, Some(hold)).await
+}
+pub(crate) async fn insert_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    raw: Vec<u8>,
+    boxes: &BTreeSet<Uuid>,
+    flags: &[String],
+    received: Option<DateTime<Utc>>,
+    hold: Hold,
+) -> Result<Uuid> {
+    let value = email_store::insert_held(
+        app,
+        tx,
+        owner,
+        raw,
+        boxes,
+        flags,
+        received,
+        app.config.max_message_bytes,
+        Some(hold),
+    )
+    .await?;
+    Ok(Uuid::parse_str(
+        value["id"].as_str().expect("inserted Email has an id"),
+    )?)
 }
 pub(crate) async fn project(
     app: &App,
@@ -80,6 +127,19 @@ pub(crate) async fn replace(
     flags: &[String],
     received: Option<DateTime<Utc>>,
 ) -> Result<Uuid> {
+    replace_held(app, tx, owner, source, raw, boxes, flags, received, None).await
+}
+pub(crate) async fn replace_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    source: Uuid,
+    raw: Vec<u8>,
+    boxes: &BTreeSet<Uuid>,
+    flags: &[String],
+    received: Option<DateTime<Utc>>,
+    hold: Option<Hold>,
+) -> Result<Uuid> {
     let instances: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT mailbox_id,mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2",
     )
@@ -97,7 +157,11 @@ pub(crate) async fn replace(
         .bind(owner).bind(source).fetch_optional(&mut **tx).await?;
     let (public, properties) = mapping.unwrap_or((source, serde_json::json!({})));
     remove(tx, owner, source).await?;
-    let saved = insert(app, tx, owner, raw, boxes, flags, received).await?;
+    let saved = if let Some(hold) = hold {
+        insert_held(app, tx, owner, raw, boxes, flags, received, hold).await?
+    } else {
+        insert(app, tx, owner, raw, boxes, flags, received).await?
+    };
     for (mailbox, instance) in instances {
         sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4")
             .bind(instance).bind(owner).bind(mailbox).bind(saved).execute(&mut **tx).await?;

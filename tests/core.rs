@@ -1061,6 +1061,200 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
     tokio::time::timeout(Duration::from_secs(3), bounded.pool.close())
         .await
         .unwrap();
+
+    // A canceled native save must close its in-flight SQL socket immediately.
+    // Keep the owner lock held while probing a one-connection runtime pool:
+    // returning the socket to SQLx's asynchronous drainer would stall the only
+    // connection until the fifteen-second database lock timeout expires.
+    let mut solo_config = app.config.clone();
+    solo_config.database_connections = 1;
+    solo_config.database_lock_timeout_secs = 15;
+    let solo = App::open(solo_config).await.unwrap();
+    let solo_tls = TlsManager::open(&solo.config).await.unwrap();
+    let solo_router = solidmailer::http::router(HttpState {
+        app: solo.clone(),
+        tls: solo_tls.clone(),
+    });
+    let (solo_port, solo_server) = start(solo_router, solo_tls).await;
+    let solo_url = format!("https://127.0.0.1:{solo_port}/mapi/emsmdb/");
+    let solo_client = Uuid::new_v4();
+    let (headers, _) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Connect",
+        None,
+        connect.clone(),
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    let solo_cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Execute",
+        Some(&solo_cookie),
+        execute(&logon, &[u32::MAX]),
+    )
+    .await;
+    let solo_store = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut folder_rop = vec![2, 0, 0, 1];
+    folder_rop.extend_from_slice(&inbox.to_le_bytes());
+    folder_rop.push(0);
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Execute",
+        Some(&solo_cookie),
+        execute(&folder_rop, &[solo_store, u32::MAX]),
+    )
+    .await;
+    let solo_folder = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut create = vec![6, 0, 0, 1];
+    create.extend_from_slice(&0x0fffu16.to_le_bytes());
+    create.extend_from_slice(&inbox.to_le_bytes());
+    create.push(0);
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Execute",
+        Some(&solo_cookie),
+        execute(&create, &[solo_store, u32::MAX]),
+    )
+    .await;
+    let solo_message = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut open_stream = vec![0x2b, 0, 0, 1];
+    open_stream.extend_from_slice(&0x1000001fu32.to_le_bytes());
+    open_stream.push(2);
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Execute",
+        Some(&solo_cookie),
+        execute(&open_stream, &[solo_message, u32::MAX]),
+    )
+    .await;
+    let solo_stream = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let write = vec![0x2d, 0, 0, 2, 0, b'A', 0];
+    let (_, written) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Execute",
+        Some(&solo_cookie),
+        execute(&write, &[solo_stream]),
+    )
+    .await;
+    assert_eq!(&written[26..34], &[0x2d, 0, 0, 0, 0, 0, 2, 0]);
+    let available = solo.transfer_slots.available_permits();
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    solidmailer::core::lock_owner(&mut lock, admin.id)
+        .await
+        .unwrap();
+    let mut response = open_request(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "Execute",
+        Some(&solo_cookie),
+        execute(&[0x0c, 0, 0, 1, 2], &[solo_folder, solo_message]),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.chunk().await.unwrap().unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    let abandoned_backend = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0 LIMIT 1").fetch_optional(&fixture.app.pool).await.unwrap();
+            if let Some(pid) = waiting { break pid; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("native save never reached its owner fence");
+    assert_eq!(solo.transfer_slots.available_permits(), available - 1);
+    drop(response);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query("SELECT 1").execute(&solo.pool),
+    )
+    .await
+    .expect("canceled save retained the only runtime SQL connection")
+    .unwrap();
+    assert_eq!(
+        solo.transfer_slots.available_permits(),
+        available,
+        "canceled save retained its MIME admission"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(abandoned_backend)
+                    .fetch_one(&fixture.app.pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled save left a blocked PostgreSQL backend behind");
+    let (headers, _) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        solo_client,
+        "PING",
+        Some(&solo_cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        headers["X-ResponseCode"], "0",
+        "canceled save kept its context live"
+    );
+    lock.rollback().await.unwrap();
+    solo_server.abort();
+    let _ = solo_server.await;
+    tokio::time::timeout(Duration::from_secs(3), solo.pool.close())
+        .await
+        .unwrap();
     short_server.abort();
     server.abort();
     let _ = short_server.await;

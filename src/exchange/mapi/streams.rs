@@ -191,6 +191,7 @@ impl Staging {
             _owner: self.owner,
             _global_file: self._global_file,
             _owner_file: self._owner_file,
+            global_bytes: self.global_bytes,
         }
     }
 }
@@ -202,6 +203,320 @@ pub(super) struct Buffer {
     _owner: Arc<Owner>,
     _global_file: OwnedSemaphorePermit,
     _owner_file: OwnedSemaphorePermit,
+    global_bytes: Arc<Semaphore>,
+}
+
+/// Mutable property buffers share the existing disk and file admissions. Every
+/// operation owns the buffer through its blocking I/O, including cancellation.
+pub(super) struct Editable {
+    state: Mutex<Staging>,
+    pub tag: u32,
+    pub codepage: u32,
+    html_codepage: std::sync::atomic::AtomicU32,
+    changed: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
+    maximum: usize,
+}
+impl Editable {
+    pub fn from_buffer(
+        data: Arc<Buffer>,
+        tag: u32,
+        codepage: u32,
+        html_codepage: u32,
+        maximum: usize,
+        changed: bool,
+    ) -> Result<Arc<Self>> {
+        let data = Arc::try_unwrap(data).map_err(|_| CoreError::RateLimited)?;
+        ensure!(data.length <= maximum as u64, Failure(0x80040305));
+        Ok(Arc::new(Self {
+            state: Mutex::new(Staging {
+                file: data.file,
+                length: data.length as usize,
+                checked: 0,
+                global: data._global,
+                own: data._own,
+                global_bytes: data.global_bytes,
+                owner: data._owner,
+                _global_file: data._global_file,
+                _owner_file: data._owner_file,
+            }),
+            tag,
+            codepage,
+            html_codepage: std::sync::atomic::AtomicU32::new(html_codepage),
+            changed: std::sync::atomic::AtomicBool::new(changed),
+            failed: std::sync::atomic::AtomicBool::new(false),
+            maximum,
+        }))
+    }
+    pub fn changed(&self) -> bool {
+        self.changed.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn mark_changed(&self) {
+        self.changed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn clean(&self) {
+        self.changed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub fn html_codepage(&self) -> u32 {
+        self.html_codepage
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn set_html_codepage(&self, codepage: u32) {
+        self.html_codepage
+            .store(codepage, std::sync::atomic::Ordering::Release);
+    }
+    pub fn length(&self) -> Result<u64> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| CoreError::RateLimited)?
+            .length as u64)
+    }
+    fn resize_locked(&self, state: &mut Staging, length: usize) -> Result<()> {
+        ensure!(length <= self.maximum, Failure(0x80040305));
+        let old = state.length;
+        if length > old {
+            let free = rustix::fs::fstatvfs(&state.file)?;
+            ensure!(
+                u128::from(free.f_bavail) * u128::from(free.f_frsize)
+                    >= (length - old) as u128 + 128 * 1024 * 1024,
+                CoreError::RateLimited
+            );
+            let count =
+                u32::try_from(length - state.global.num_permits()).map_err(|_| CoreError::Quota)?;
+            let global = state
+                .global_bytes
+                .clone()
+                .try_acquire_many_owned(count)
+                .map_err(|_| CoreError::RateLimited)?;
+            let own = state
+                .owner
+                .bytes
+                .clone()
+                .try_acquire_many_owned(count)
+                .map_err(|_| CoreError::Quota)?;
+            state.file.set_len(length as u64)?;
+            state.global.merge(global);
+            state.own.merge(own);
+        } else {
+            state.file.set_len(length as u64)?;
+            let excess = state.global.num_permits() - length;
+            drop(state.global.split(excess));
+            drop(state.own.split(excess));
+        }
+        state.length = length;
+        Ok(())
+    }
+    pub async fn resize(
+        self: &Arc<Self>,
+        app: &App,
+        length: u64,
+        editor: Arc<super::editors::Editor>,
+    ) -> Result<()> {
+        let length = usize::try_from(length).map_err(|_| Failure(0x80040305))?;
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _cpu = cpu;
+            let _editor = editor;
+            let mut state = data.state.lock().map_err(|_| CoreError::RateLimited)?;
+            data.resize_locked(&mut state, length)?;
+            data.changed
+                .store(true, std::sync::atomic::Ordering::Release);
+            data.failed
+                .store(false, std::sync::atomic::Ordering::Release);
+            Ok(())
+        })
+        .await?
+    }
+    pub async fn write(
+        self: &Arc<Self>,
+        app: &App,
+        offset: u64,
+        bytes: Vec<u8>,
+        editor: Arc<super::editors::Editor>,
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or(Failure(0x80040305))?;
+        ensure!(end <= self.maximum as u64, Failure(0x80040305));
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _cpu = cpu;
+            let _editor = editor;
+            let mut state = data.state.lock().map_err(|_| CoreError::RateLimited)?;
+            if end > state.length as u64 {
+                data.resize_locked(&mut state, end as usize)?;
+            }
+            data.changed
+                .store(true, std::sync::atomic::Ordering::Release);
+            data.failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            state.file.write_all_at(&bytes, offset)?;
+            data.failed
+                .store(false, std::sync::atomic::Ordering::Release);
+            Ok(())
+        })
+        .await?
+    }
+    pub async fn read(
+        self: &Arc<Self>,
+        app: &App,
+        offset: u64,
+        count: usize,
+        editor: Arc<super::editors::Editor>,
+    ) -> Result<Vec<u8>> {
+        ensure!(count <= super::properties::ROW_LIMIT, CoreError::Quota);
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let _cpu = cpu;
+            let _editor = editor;
+            let state = data.state.lock().map_err(|_| CoreError::RateLimited)?;
+            let count = (state.length as u64)
+                .saturating_sub(offset)
+                .min(count as u64) as usize;
+            let mut bytes = vec![0; count];
+            state.file.read_exact_at(&mut bytes, offset)?;
+            Ok(bytes)
+        })
+        .await?
+    }
+    fn decode(&self, mut bytes: Vec<u8>) -> Value {
+        let kind = self.tag as u16;
+        if self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            return Value::Error(if kind == 0x102 { kind } else { 0x1f }, 0x8004011b);
+        }
+        if kind == 0x102 {
+            return Value::Binary(bytes);
+        }
+        let text = if kind == 0x1f {
+            if bytes.len() % 2 != 0 {
+                return Value::Error(0x1f, 0x8004011b);
+            }
+            if bytes.ends_with(&[0, 0]) {
+                bytes.truncate(bytes.len() - 2);
+            }
+            let maximum = self.maximum / 2;
+            let mut text = String::with_capacity(bytes.len().min(maximum));
+            for character in char::decode_utf16(
+                bytes
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]])),
+            ) {
+                let Ok(character) = character else {
+                    return Value::Error(0x1f, 0x8004011b);
+                };
+                if text.len().saturating_add(character.len_utf8()) > maximum {
+                    return Value::Error(0x1f, 0x80040305);
+                }
+                text.push(character);
+            }
+            Some(text)
+        } else {
+            if bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            match super::properties::string8_limited(&bytes, self.codepage, self.maximum) {
+                Ok(text) => Some(text),
+                Err(error) if crate::core::is_quota(&error) => {
+                    return Value::Error(0x1f, 0x80040305);
+                }
+                Err(_) => None,
+            }
+        };
+        match text {
+            Some(text) if !text.contains('\0') => Value::Text(text),
+            _ => Value::Error(0x1f, 0x8004011b),
+        }
+    }
+    pub async fn value(
+        self: &Arc<Self>,
+        app: &App,
+        maximum: usize,
+        editor: Arc<super::editors::Editor>,
+        hold: Option<crate::jmap::interop::Hold>,
+    ) -> Result<Value> {
+        if self.length()? > maximum as u64 {
+            return Ok(Value::TooLarge(if self.tag as u16 == 0x102 {
+                0x102
+            } else {
+                0x1f
+            }));
+        }
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let _cpu = cpu;
+            let _editor = editor;
+            let _hold = hold;
+            let state = data.state.lock().map_err(|_| CoreError::RateLimited)?;
+            let mut bytes = vec![0; state.length];
+            state.file.read_exact_at(&mut bytes, 0)?;
+            Ok(data.decode(bytes))
+        })
+        .await?
+    }
+    pub async fn converted(
+        self: &Arc<Self>,
+        app: &App,
+        user: &User,
+        tag: u32,
+        codepage: u32,
+        editor: Arc<super::editors::Editor>,
+    ) -> Result<Arc<Buffer>> {
+        let html_to_plain = self.tag >> 16 == 0x1013 && tag >> 16 == 0x1000;
+        ensure!(
+            (tag >> 16 == self.tag >> 16 || html_to_plain) && matches!(tag as u16, 0x1e | 0x1f),
+            Failure(0x80040102)
+        );
+        let transfer = app
+            .transfer_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::RateLimited)?;
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        let admission = app.mapi_sessions.streams.admit(user.id)?;
+        let directory = app.config.data_dir.clone();
+        let maximum = app.config.max_message_bytes;
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let _transfer = transfer;
+            let _cpu = cpu;
+            let _editor = editor;
+            let state = data.state.lock().map_err(|_| CoreError::RateLimited)?;
+            let mut bytes = vec![0; state.length];
+            state.file.read_exact_at(&mut bytes, 0)?;
+            let value = if html_to_plain {
+                let html =
+                    super::properties::string8_limited(&bytes, data.html_codepage(), maximum)?;
+                ensure!(!html.contains('\0'), Failure(0x8004011b));
+                Value::Text(mail_parser::html_to_text(&html))
+            } else {
+                data.decode(bytes)
+            };
+            let mut props = Properties::default();
+            if let Value::Error(_, code) = &value {
+                return Err(Failure(*code).into());
+            }
+            props.put((tag >> 16) as u16, value);
+            let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);
+            render(&mut out, &props, None, tag, codepage)?;
+            out.flush().map_err(stream_error)?;
+            Ok(Arc::new(
+                out.into_inner()
+                    .map_err(|e| stream_error(e.into_error()))?
+                    .finish(),
+            ))
+        })
+        .await?
+    }
 }
 impl Buffer {
     pub async fn read(self: &Arc<Self>, app: &App, offset: u64, count: usize) -> Result<Vec<u8>> {
@@ -481,6 +796,127 @@ pub(super) async fn embedded(
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    #[test]
+    fn editable_growth_zero_fills_and_failed_admission_preserves_bytes_and_quota() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let global = Arc::new(Semaphore::new(32));
+        let owner = Arc::new(Owner {
+            bytes: Arc::new(Semaphore::new(16)),
+            files: Arc::new(Semaphore::new(32)),
+        });
+        let budgets = Budgets {
+            bytes: global.clone(),
+            files: Arc::new(Semaphore::new(256)),
+            owners: Mutex::new(HashMap::from([(id, Arc::downgrade(&owner))])),
+        };
+        let mut staging = budgets.writer(id, directory.path()).unwrap();
+        staging.write_all(b"abcd").unwrap();
+        let data = Editable::from_buffer(
+            Arc::new(staging.finish()),
+            0x10130102,
+            1252,
+            1252,
+            16,
+            false,
+        )
+        .unwrap();
+        let mut state = data.state.lock().unwrap();
+        data.resize_locked(&mut state, 8).unwrap();
+        let mut bytes = [0; 8];
+        state.file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"abcd\0\0\0\0");
+        assert_eq!(
+            (global.available_permits(), owner.bytes.available_permits()),
+            (24, 8)
+        );
+        let held = owner.bytes.clone().try_acquire_many_owned(8).unwrap();
+        assert!(data.resize_locked(&mut state, 12).is_err());
+        assert_eq!((state.length, state.file.metadata().unwrap().len()), (8, 8));
+        assert_eq!(
+            global.available_permits(),
+            24,
+            "owner refusal leaked global admission"
+        );
+        drop(held);
+        assert!(data.resize_locked(&mut state, 17).is_err());
+        data.resize_locked(&mut state, 2).unwrap();
+        assert_eq!(
+            (global.available_permits(), owner.bytes.available_permits()),
+            (30, 14)
+        );
+        data.resize_locked(&mut state, 8).unwrap();
+        state.file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(
+            &bytes, b"ab\0\0\0\0\0\0",
+            "regrowth exposed truncated bytes"
+        );
+        drop(state);
+        drop(data);
+        assert_eq!(
+            (global.available_permits(), owner.bytes.available_permits()),
+            (32, 16)
+        );
+        assert_eq!(budgets.files.available_permits(), 256);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn editable_text_reports_partial_or_invalid_encoding_and_bounds_expansion() {
+        let directory = tempfile::tempdir().unwrap();
+        let budgets = Budgets::default();
+        let file = |tag, codepage, maximum| {
+            Editable::from_buffer(
+                Arc::new(
+                    budgets
+                        .writer(Uuid::new_v4(), directory.path())
+                        .unwrap()
+                        .finish(),
+                ),
+                tag,
+                codepage,
+                codepage,
+                maximum,
+                false,
+            )
+            .unwrap()
+        };
+        let unicode = file(0x1000001f, 1252, 64);
+        assert!(matches!(
+            unicode.decode(vec![65]),
+            Value::Error(0x1f, 0x8004011b)
+        ));
+        assert!(matches!(
+            unicode.decode(vec![0, 0xd8]),
+            Value::Error(0x1f, 0x8004011b)
+        ));
+        assert!(matches!(
+            unicode.decode(vec![65, 0, 0, 0, 66, 0]),
+            Value::Error(0x1f, 0x8004011b)
+        ));
+        let encoded = "A 📨\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(matches!(unicode.decode(encoded), Value::Text(value) if value == "A 📨"));
+        let utf8 = file(0x1000001e, 65001, 64);
+        assert!(matches!(
+            utf8.decode(vec![0xf0, 0x9f]),
+            Value::Error(0x1f, 0x8004011b)
+        ));
+        assert!(
+            matches!(utf8.decode(b"caf\xc3\xa9\0".to_vec()), Value::Text(value) if value == "café")
+        );
+        let ansi = file(0x1000001e, 1252, 2);
+        assert!(matches!(ansi.decode(vec![0xe9]), Value::Text(value) if value == "é"));
+        assert!(matches!(
+            ansi.decode(vec![0xe9, 0xe9]),
+            Value::Error(0x1f, 0x80040305)
+        ));
+        unicode
+            .failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            unicode.decode(vec![65, 0]),
+            Value::Error(0x1f, 0x8004011b)
+        ));
+    }
     #[test]
     fn files_are_anonymous_and_limits_follow_account_and_shared_file_lifetimes() {
         let directory = tempfile::tempdir().unwrap();

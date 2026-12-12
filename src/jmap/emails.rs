@@ -229,6 +229,16 @@ async fn stored(
     id: Uuid,
     options: &Options,
 ) -> Result<Option<Value>> {
+    stored_held(app, tx, owner, id, options, None).await
+}
+async fn stored_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+    options: &Options,
+    hold: Option<super::interop::Hold>,
+) -> Result<Option<Value>> {
     let email: Option<Email> = sqlx::query_as(
         "SELECT id,blob_id,thread_id,size,received_at FROM messages WHERE owner_id=$1 AND id=$2",
     )
@@ -264,6 +274,7 @@ async fn stored(
     Ok(Some(
         tokio::task::spawn_blocking(move || -> Result<Value> {
             let _permit = permit;
+            let _hold = hold;
             let mut value = render(&raw, &BlobId::whole(email.blob_id), &options)?;
             value["id"] = email.id.to_string().into();
             value["threadId"] = email.thread_id.to_string().into();
@@ -398,6 +409,16 @@ pub(super) async fn projection(
     args: &Value,
 ) -> Result<Option<Value>> {
     stored(app, tx, owner, id, &Options::new(args, false)?).await
+}
+pub(super) async fn projection_held(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+    args: &Value,
+    hold: Option<super::interop::Hold>,
+) -> Result<Option<Value>> {
+    stored_held(app, tx, owner, id, &Options::new(args, false)?, hold).await
 }
 
 #[cfg(test)]

@@ -73,6 +73,13 @@ pub(super) enum Object {
         position: u64,
         editor: Option<Arc<super::editors::Editor>>,
     },
+    EditableStream {
+        logon: u8,
+        editor: Arc<super::editors::Editor>,
+        data: Arc<super::streams::Editable>,
+        position: u64,
+        writable: bool,
+    },
     Attachment {
         logon: u8,
         source: super::attachments::Source,
@@ -97,12 +104,24 @@ impl Object {
             | Self::Draft { logon, .. }
             | Self::Embedded { logon, .. }
             | Self::Stream { logon, .. }
+            | Self::EditableStream { logon, .. }
             | Self::Attachment { logon, .. }
             | Self::Table { logon, .. } => *logon,
         }
     }
 }
 impl Context {
+    pub fn can_allocate(&self) -> Result<()> {
+        ensure!(
+            self.handles.len() < 256
+                && self
+                    .next_handle
+                    .checked_add(1)
+                    .is_some_and(|id| id != u32::MAX),
+            crate::core::CoreError::Quota
+        );
+        Ok(())
+    }
     pub fn allocate(&mut self, object: Object) -> Result<u32> {
         ensure!(self.handles.len() < 256, crate::core::CoreError::Quota);
         if matches!(object, Object::Table { .. }) {

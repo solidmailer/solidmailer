@@ -17,6 +17,7 @@ pub(super) enum Value {
     /// The persisted value exceeds this projection's allocation limit. Keep
     /// its real type so callers receive NotEnoughMemory and can open a stream.
     TooLarge(u16),
+    Error(u16, u32),
 }
 impl Value {
     pub fn kind(&self) -> u16 {
@@ -27,12 +28,12 @@ impl Value {
             Self::Text(_) => 0x1f,
             Self::Binary(_) => 0x102,
             Self::Time(_) => 0x40,
-            Self::TooLarge(kind) => *kind,
+            Self::TooLarge(kind) | Self::Error(kind, _) => *kind,
         }
     }
     fn write(&self, out: &mut Writer, kind: u16, codepage: u32) -> Result<()> {
         match self {
-            Self::TooLarge(_) => Err(malformed()),
+            Self::TooLarge(_) | Self::Error(..) => Err(malformed()),
             Self::Int(value) => out.u32(*value),
             Self::Long(value) | Self::Time(value) => out.u64(*value),
             Self::Bool(value) => out.byte(u8::from(*value)),
@@ -61,17 +62,27 @@ const CP1252: &[char; 32] = &[
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 pub(super) fn string8(bytes: &[u8], codepage: u32) -> Result<String> {
+    string8_limited(bytes, codepage, usize::MAX)
+}
+pub(super) fn string8_limited(bytes: &[u8], codepage: u32, maximum: usize) -> Result<String> {
     if codepage == 65001 {
+        ensure!(bytes.len() <= maximum, crate::core::CoreError::Quota);
         return Ok(std::str::from_utf8(bytes)?.to_owned());
     }
     ensure!(codepage == 1252, malformed());
-    Ok(bytes
-        .iter()
-        .map(|byte| match *byte {
+    let mut result = String::with_capacity(bytes.len().min(maximum));
+    for byte in bytes {
+        let character = match *byte {
             128..=159 => CP1252[usize::from(*byte - 128)],
             byte => char::from(byte),
-        })
-        .collect())
+        };
+        ensure!(
+            result.len().saturating_add(character.len_utf8()) <= maximum,
+            crate::core::CoreError::Quota
+        );
+        result.push(character);
+    }
+    Ok(result)
 }
 #[derive(Clone)]
 pub(super) enum Input {
@@ -150,7 +161,11 @@ impl Properties {
         if kind == 0 {
             self.0.range(id..=id | 0xffff).next().map(|(_, value)| {
                 (
-                    if matches!(value, Value::Text(_) | Value::TooLarge(0x1f)) && !unicode {
+                    if matches!(
+                        value,
+                        Value::Text(_) | Value::TooLarge(0x1f) | Value::Error(0x1f, _)
+                    ) && !unicode
+                    {
                         0x1e
                     } else {
                         value.kind()
@@ -168,7 +183,12 @@ impl Properties {
         self.0
             .iter()
             .map(|(tag, value)| {
-                if !unicode && matches!(value, Value::Text(_) | Value::TooLarge(0x1f)) {
+                if !unicode
+                    && matches!(
+                        value,
+                        Value::Text(_) | Value::TooLarge(0x1f) | Value::Error(0x1f, _)
+                    )
+                {
                     tag & 0xffff0000 | 0x1e
                 } else {
                     *tag
@@ -206,6 +226,7 @@ impl Properties {
             let overhead = if unspecified { 3 } else { 1 };
             tail -= overhead + 4;
             let (kind, cell) = match self.value(*tag, unicode) {
+                Some((kind, Value::Error(_, code))) => (kind, Err(*code)),
                 Some((kind, value)) => {
                     let allowed = (maximum - used - tail - overhead).min(if size == 0 {
                         ROW_LIMIT
@@ -267,7 +288,11 @@ impl Properties {
                 out.raw(&field.finish())?;
             } else {
                 out.u32(tag & 0xffff0000 | 0xa)?;
-                out.u32(TOO_LARGE)?;
+                out.u32(if let Value::Error(_, code) = value {
+                    *code
+                } else {
+                    TOO_LARGE
+                })?;
             }
         }
         Ok(out.finish())
@@ -277,6 +302,21 @@ impl Properties {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn property_errors_keep_the_real_type_and_original_failure_code() {
+        let mut props = Properties::default();
+        props.put(0x1000, Value::Error(0x1f, 0x8004011b));
+        assert_eq!(props.tags(true), [0x1000001f]);
+        assert_eq!(props.tags(false), [0x1000001e]);
+        assert_eq!(
+            props.row(&[0x1000001f], true, 1252, 0, 100).unwrap(),
+            b"\x01\x0a\x1b\x01\x04\x80"
+        );
+        assert_eq!(
+            props.all(true, 1252, 0, 100).unwrap(),
+            b"\x01\0\x0a\0\0\x10\x1b\x01\x04\x80"
+        );
+    }
     #[test]
     fn rows_preserve_types_errors_unicode_and_limits() {
         let mut props = Properties::default();

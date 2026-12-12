@@ -45,7 +45,9 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
         .after_connect(move |connection,_| {
             let statement=statement.clone();let lock=lock.clone();
             Box::pin(async move {
-                sqlx::query("SELECT pg_catalog.set_config('statement_timeout',$1,false),pg_catalog.set_config('lock_timeout',$2,false),pg_catalog.set_config('idle_in_transaction_session_timeout','60s',false)")
+                // A hard-dropped request socket must also interrupt a blocked
+                // backend, rather than occupying PostgreSQL until its deadline.
+                sqlx::query("SELECT pg_catalog.set_config('statement_timeout',$1,false),pg_catalog.set_config('lock_timeout',$2,false),pg_catalog.set_config('idle_in_transaction_session_timeout','60s',false),pg_catalog.set_config('client_connection_check_interval','1s',false)")
                     .bind(statement).bind(lock).execute(connection).await?;
                 Ok(())
             })

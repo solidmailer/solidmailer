@@ -77,9 +77,20 @@ enum Operation {
         tag: u32,
         mode: u8,
     },
+    CloneStream {
+        output: u8,
+    },
     ReadStream {
         count: u32,
     },
+    WriteStream {
+        bytes: Vec<u8>,
+        extended: bool,
+    },
+    SetStreamSize {
+        length: u64,
+    },
+    CommitStream,
     SeekStream {
         origin: u8,
         offset: i64,
@@ -157,6 +168,7 @@ impl Request {
         | Operation::OpenMessage { output, .. }
         | Operation::CreateMessage { output, .. }
         | Operation::OpenStream { output, .. }
+        | Operation::CloneStream { output }
         | Operation::OpenAttachment { output, .. }
         | Operation::OpenEmbedded { output, .. }
         | Operation::AttachmentTable { output, .. } = self.op
@@ -180,6 +192,15 @@ impl Request {
             Operation::Recipients { .. } => 7,
             Operation::ReadMessage { .. } | Operation::ReadMessages { .. } => 7,
             Operation::OpenStream { .. } | Operation::StreamSize => 10,
+            Operation::WriteStream { extended, .. } => {
+                if *extended {
+                    10
+                } else {
+                    8
+                }
+            }
+            Operation::SetStreamSize { .. } | Operation::CommitStream => 6,
+            Operation::CloneStream { .. } => 6,
             // A nonempty read needs at least one data byte. Reserving only
             // DataSize could otherwise turn buffer exhaustion into false EOF.
             Operation::ReadStream { count } => {
@@ -333,7 +354,18 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 origin: rops.byte()?,
                 offset: rops.u64()? as i64,
             },
+            0x2d | 0x90 | 0xa3 => Operation::WriteStream {
+                bytes: rops.binary16(65535)?.to_vec(),
+                extended: tag == 0xa3,
+            },
+            0x2f => Operation::SetStreamSize {
+                length: rops.u64()?,
+            },
+            0x5d => Operation::CommitStream,
             0x5e => Operation::StreamSize,
+            0x3b => Operation::CloneStream {
+                output: rops.byte()?,
+            },
             0x21 => Operation::AttachmentTable {
                 output: rops.byte()?,
                 flags: rops.byte()?,
@@ -533,8 +565,33 @@ impl Prepared {
                     .is_some_and(|object| object.logon() == request.logon)
                 {
                     if let Some(object) = context.handles.remove(&handle) {
-                        if matches!(object, Object::Store { .. }) {
-                            context.release_logon(object.logon());
+                        let editor = match object {
+                            Object::Store { logon } => {
+                                context.release_logon(logon);
+                                None
+                            }
+                            Object::EditableStream { editor, data, .. } => {
+                                drop(data);
+                                Some(editor)
+                            }
+                            Object::Stream { editor, .. } => editor,
+                            _ => None,
+                        };
+                        if let Some(editor) = editor {
+                            if !editor.retained()? {
+                                for object in context.handles.values_mut() {
+                                    if let Object::Message {
+                                        editor: pending, ..
+                                    } = object
+                                    {
+                                        if pending.as_ref().is_some_and(|active| {
+                                            std::sync::Arc::ptr_eq(active, &editor)
+                                        }) {
+                                            *pending = None;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -570,6 +627,16 @@ impl Prepared {
                         }
                     };
                     output.u32(code)?;
+                    // MS-OXCROPS 2.2.9.2–4 includes the byte count even on
+                    // failure. Omitting it would misframe the next ROP.
+                    match &request.op {
+                        Operation::ReadStream { .. }
+                        | Operation::WriteStream {
+                            extended: false, ..
+                        } => output.u16(0)?,
+                        Operation::WriteStream { extended: true, .. } => output.u32(0)?,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -601,6 +668,38 @@ fn object_at<'a>(
         Failure(0x80040108)
     );
     Ok(object)
+}
+async fn editor_buffer(
+    app: &App,
+    user: &User,
+    editor: &std::sync::Arc<editors::Editor>,
+    props: Properties,
+    tag: u32,
+) -> Result<std::sync::Arc<streams::Buffer>> {
+    if let Some(data) = editor.active_stream(tag)? {
+        return data
+            .converted(app, user, tag, editor.codepage, editor.clone())
+            .await;
+    }
+    if let Some((_, properties::Value::Error(_, code))) = props.value(tag, true) {
+        return Err(Failure(*code).into());
+    }
+    if props
+        .value(tag, true)
+        .is_some_and(|(_, value)| matches!(value, properties::Value::TooLarge(_)))
+    {
+        if tag >> 16 == 0x1000 {
+            if let Some(data) = editor.active_stream(0x10130102)? {
+                return data
+                    .converted(app, user, tag, editor.codepage, editor.clone())
+                    .await;
+            }
+        }
+        let saved = editor.saved()?.ok_or(CoreError::NotFound)?;
+        streams::open(app, user, editor.folder, saved.mid, tag, editor.codepage).await
+    } else {
+        streams::projected(app, user, props, tag, editor.codepage, editor.clone()).await
+    }
 }
 async fn projected(
     app: &App,
@@ -962,7 +1061,11 @@ async fn single(
                 editor: pending, ..
             }) = context.handles.get_mut(&handles[request.index as usize])
             {
-                *pending = if editor.dirty()? { Some(editor) } else { None };
+                *pending = if editor.retained()? {
+                    Some(editor)
+                } else {
+                    None
+                };
             }
             out.u16(problems.len() as u16)?;
             for (index, tag, error) in problems {
@@ -1024,6 +1127,12 @@ async fn single(
             ensure!(*parent == editor.folder, Failure(0x80070057));
             let saved = editor.save(app, user, flags == 4).await?;
             let writable = matches!(flags, 2 | 4);
+            editor.set_writable(writable)?;
+            let retained = if writable && editor.retained()? {
+                Some(editor.clone())
+            } else {
+                None
+            };
             let object = Object::Message {
                 logon: request.logon,
                 folder: editor.folder,
@@ -1032,7 +1141,7 @@ async fn single(
                 codepage: editor.codepage,
                 writable,
                 version: saved.version,
-                editor: None,
+                editor: retained,
                 recipient_columns,
             };
             context
@@ -1082,7 +1191,11 @@ async fn single(
                 editor: pending, ..
             }) = context.handles.get_mut(&handles[request.index as usize])
             {
-                *pending = if editor.dirty()? { Some(editor) } else { None };
+                *pending = if editor.retained()? {
+                    Some(editor)
+                } else {
+                    None
+                };
             }
         }
         Operation::Reload => {
@@ -1223,9 +1336,132 @@ async fn single(
                 read_flags::set(app, user, *id, ids, *flags).await?,
             ))?;
         }
+        Operation::CloneStream { output } => {
+            context.can_allocate()?;
+            let source = object(context, handles, request)?.clone();
+            match &source {
+                Object::EditableStream { editor, .. }
+                | Object::Stream {
+                    editor: Some(editor),
+                    ..
+                } => {
+                    editor.validate(app, user).await?;
+                }
+                Object::Stream {
+                    folder,
+                    message,
+                    version,
+                    ..
+                } => {
+                    let mut tx = app.pool.begin().await?;
+                    messages::check(&mut tx, user.id, *folder, *message, *version).await?;
+                    tx.commit().await?;
+                }
+                _ => return Err(Failure(0x80040102).into()),
+            }
+            handles[*output as usize] = context.allocate(source)?;
+        }
         Operation::OpenStream { output, tag, mode } => {
-            ensure!(*mode == 0, Failure(0x80040102));
+            ensure!(*mode <= 2, Failure(0x80030057));
+            context.can_allocate()?;
             let selected = object(context, handles, request)?.clone();
+            if *mode != 0 {
+                ensure!(
+                    matches!(
+                        (tag >> 16, *tag as u16),
+                        (0x0037 | 0x1000, 0x1e | 0x1f) | (0x1013, 0x102)
+                    ),
+                    Failure(0x80040102)
+                );
+                let editor = match &selected {
+                    Object::Draft { editor, .. }
+                    | Object::Message {
+                        editor: Some(editor),
+                        writable: true,
+                        ..
+                    } => editor.clone(),
+                    Object::Message {
+                        folder,
+                        id,
+                        blob,
+                        codepage,
+                        writable: true,
+                        version,
+                        ..
+                    } => editors::Editor::new(
+                        app,
+                        user,
+                        *folder,
+                        *codepage,
+                        *id,
+                        Some(editors::Saved {
+                            mid: *id,
+                            blob: *blob,
+                            version: *version,
+                        }),
+                    )?,
+                    Object::Message {
+                        writable: false, ..
+                    } => return Err(Failure(0x80030005).into()),
+                    _ => return Err(Failure(0x80040102).into()),
+                };
+                ensure!(editor.writable()?, Failure(0x80030005));
+                editor.validate(app, user).await?;
+                let active = editor.active_stream(*tag)?;
+                let data = if *mode == 1 && active.as_ref().is_some_and(|data| data.tag == *tag) {
+                    active.expect("matching editable stream")
+                } else {
+                    let mut props = editor.properties(app, user).await?;
+                    let html_codepage = match props.value(0x3fde0003, true) {
+                        Some((_, properties::Value::Int(cpid))) => *cpid,
+                        _ => 65001,
+                    };
+                    let buffer = if *mode == 2 {
+                        props = Properties::default();
+                        props.put(
+                            (tag >> 16) as u16,
+                            if *tag as u16 == 0x102 {
+                                properties::Value::Binary(Vec::new())
+                            } else {
+                                properties::Value::Text(String::new())
+                            },
+                        );
+                        streams::projected(app, user, props, *tag, editor.codepage, editor.clone())
+                            .await?
+                    } else {
+                        editor_buffer(app, user, &editor, props, *tag).await?
+                    };
+                    let maximum = app
+                        .config
+                        .max_message_bytes
+                        .saturating_mul(if *tag as u16 == 0x1f { 2 } else { 1 });
+                    streams::Editable::from_buffer(
+                        buffer,
+                        *tag,
+                        editor.codepage,
+                        html_codepage,
+                        maximum,
+                        *mode == 2,
+                    )?
+                };
+                editor.attach_stream(data.clone())?;
+                let parent = handles[request.index as usize];
+                if let Some(Object::Message {
+                    editor: pending, ..
+                }) = context.handles.get_mut(&parent)
+                {
+                    *pending = Some(editor.clone());
+                }
+                out.u32(u32::try_from(data.length()?).map_err(|_| CoreError::Quota)?)?;
+                handles[*output as usize] = context.allocate(Object::EditableStream {
+                    logon: request.logon,
+                    editor,
+                    data,
+                    position: 0,
+                    writable: true,
+                })?;
+                return Ok(());
+            }
             let editing = match &selected {
                 Object::Draft { editor, .. }
                 | Object::Message {
@@ -1235,18 +1471,19 @@ async fn single(
                 _ => None,
             };
             let (folder, id, version, data) = if let Some(editor) = &editing {
+                if let Some(data) = editor.active_stream(*tag)?.filter(|data| data.tag == *tag) {
+                    out.u32(u32::try_from(data.length()?).map_err(|_| CoreError::Quota)?)?;
+                    handles[*output as usize] = context.allocate(Object::EditableStream {
+                        logon: request.logon,
+                        editor: editor.clone(),
+                        data,
+                        position: 0,
+                        writable: false,
+                    })?;
+                    return Ok(());
+                }
                 let props = editor.properties(app, user).await?;
-                let data = if props
-                    .value(*tag, true)
-                    .is_some_and(|(_, value)| matches!(value, properties::Value::TooLarge(_)))
-                {
-                    let saved = editor.saved()?.ok_or(CoreError::NotFound)?;
-                    streams::open(app, user, editor.folder, saved.mid, *tag, editor.codepage)
-                        .await?
-                } else {
-                    streams::projected(app, user, props, *tag, editor.codepage, editor.clone())
-                        .await?
-                };
+                let data = editor_buffer(app, user, editor, props, *tag).await?;
                 (editor.folder, editor.mid, None, data)
             } else {
                 match selected {
@@ -1300,7 +1537,83 @@ async fn single(
                 editor: editing,
             })?;
         }
-        Operation::ReadStream { .. } | Operation::SeekStream { .. } | Operation::StreamSize => {
+        Operation::ReadStream { .. }
+        | Operation::SeekStream { .. }
+        | Operation::StreamSize
+        | Operation::WriteStream { .. }
+        | Operation::SetStreamSize { .. }
+        | Operation::CommitStream => {
+            if let Object::EditableStream {
+                editor,
+                data,
+                position,
+                writable,
+                ..
+            } = object(context, handles, request)?.clone()
+            {
+                editor.validate(app, user).await?;
+                let mut next = position;
+                match &request.op {
+                    Operation::ReadStream { count } => {
+                        ensure!(*count <= 0x80000000, Failure(0x80070057));
+                        let count = (*count as usize)
+                            .min(out.remaining().saturating_sub(2))
+                            .min(properties::ROW_LIMIT);
+                        let bytes = data.read(app, position, count, editor.clone()).await?;
+                        out.u16(bytes.len() as u16)?;
+                        out.raw(&bytes)?;
+                        next = position + bytes.len() as u64;
+                    }
+                    Operation::StreamSize => out.u32(data.length()? as u32)?,
+                    Operation::SeekStream { origin, offset } => {
+                        let base = match origin {
+                            0 => 0,
+                            1 => position,
+                            2 => data.length()?,
+                            _ => return Err(Failure(0x80030057).into()),
+                        };
+                        let wanted = i128::from(base) + i128::from(*offset);
+                        ensure!((0..=0x80000000).contains(&wanted), Failure(0x80030019));
+                        next = wanted as u64;
+                        if next > data.length()? && writable {
+                            editor.check_stream(&data)?;
+                            data.resize(app, next, editor.clone()).await?;
+                        }
+                        out.u64(next)?;
+                    }
+                    Operation::WriteStream { bytes, extended } => {
+                        ensure!(writable, Failure(0x80030005));
+                        editor.check_stream(&data)?;
+                        data.write(app, position, bytes.clone(), editor.clone())
+                            .await?;
+                        next = position + bytes.len() as u64;
+                        if *extended {
+                            out.u32(bytes.len() as u32)?;
+                        } else {
+                            out.u16(bytes.len() as u16)?;
+                        }
+                    }
+                    Operation::SetStreamSize { length } => {
+                        ensure!(writable, Failure(0x80030005));
+                        editor.check_stream(&data)?;
+                        data.resize(app, *length, editor.clone()).await?;
+                    }
+                    Operation::CommitStream => {
+                        ensure!(writable, Failure(0x80030005));
+                        editor.check_stream(&data)?;
+                    }
+                    _ => unreachable!(),
+                }
+                let Object::EditableStream { position, .. } = context
+                    .handles
+                    .get_mut(&handles[request.index as usize])
+                    .expect("existing stream")
+                else {
+                    unreachable!()
+                };
+                *position = next;
+                return Ok(());
+            }
             let Object::Stream {
                 folder,
                 message,
@@ -1341,10 +1654,11 @@ async fn single(
                         0 => 0,
                         1 => position,
                         2 => data.length,
-                        _ => return Err(Failure(0x80070057).into()),
+                        _ => return Err(Failure(0x80030057).into()),
                     };
                     let desired = i128::from(base) + i128::from(*offset);
-                    let next = u64::try_from(desired).map_err(|_| Failure(0x80070057))?;
+                    ensure!((0..=0x80000000).contains(&desired), Failure(0x80030019));
+                    let next = desired as u64;
                     out.u64(next)?;
                     next
                 }
@@ -1352,6 +1666,9 @@ async fn single(
                     out.u32(data.length as u32)?;
                     position
                 }
+                Operation::WriteStream { .. }
+                | Operation::SetStreamSize { .. }
+                | Operation::CommitStream => return Err(Failure(0x80030005).into()),
                 _ => unreachable!(),
             };
             let Some(Object::Stream { position, .. }) =
