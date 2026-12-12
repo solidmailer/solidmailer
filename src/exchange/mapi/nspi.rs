@@ -3,7 +3,7 @@
 use super::{
     editors::SavingConnection,
     identifiers,
-    properties::Value,
+    properties::{Input, Value},
     session::Fault,
     wire::{Reader, Writer, malformed},
 };
@@ -80,6 +80,13 @@ enum Op {
     Columns,
     PropList(u32),
     Update(bool),
+    Compare(u32, u32),
+    Seek {
+        target: Option<(u32, Input)>,
+        ids: Option<Vec<u32>>,
+        columns: Option<Vec<u32>>,
+    },
+    Resort(Option<Vec<u32>>),
 }
 pub(super) struct Request {
     flags: u32,
@@ -100,6 +107,53 @@ fn optional_columns(input: &mut Reader<'_>) -> Result<Option<Vec<u32>>> {
 }
 fn columns(input: &mut Reader<'_>) -> Result<Vec<u32>> {
     Ok(optional_columns(input)?.unwrap_or_else(|| DEFAULT_COLUMNS.to_vec()))
+}
+fn optional_ids(input: &mut Reader<'_>) -> Result<Option<Vec<u32>>> {
+    if input.byte()? == 0 {
+        return Ok(None);
+    }
+    let count = input.u32()? as usize;
+    ensure!(count <= 4096, malformed());
+    Ok(Some(
+        (0..count).map(|_| input.u32()).collect::<Result<_>>()?,
+    ))
+}
+// Address-book values have presence bytes and 32-bit binary lengths. They
+// cannot be decoded by the mailbox ROP property decoder without adaptation.
+fn input_value(input: &mut Reader<'_>, kind: u16) -> Result<Input> {
+    if matches!(kind, 0x1e | 0x1f | 0x102) || kind & 0x1000 != 0 {
+        match input.byte()? {
+            0 => return Ok(Input::Other),
+            0xff => {}
+            _ => return Err(malformed()),
+        }
+    }
+    if kind & 0x1000 != 0 {
+        let scalar = kind & !0x1000;
+        ensure!(
+            matches!(
+                scalar,
+                2 | 3 | 4 | 5 | 6 | 7 | 0x14 | 0x1e | 0x1f | 0x40 | 0x48 | 0x102
+            ),
+            malformed()
+        );
+        let count = input.u32()? as usize;
+        ensure!(count <= 4096, malformed());
+        for _ in 0..count {
+            input_value(input, scalar)?;
+        }
+        return Ok(Input::Other);
+    }
+    Ok(match kind {
+        0x1f => Input::Value(Value::Text(input.unicode(1024)?)),
+        0x1e => Input::String8(input.string8(4096)?.to_vec()),
+        0x102 => {
+            let len = input.u32()? as usize;
+            ensure!(len <= 65536, malformed());
+            Input::Value(Value::Binary(input.take(len)?.to_vec()))
+        }
+        _ => super::properties::input(input, kind)?,
+    })
 }
 fn names(input: &mut Reader<'_>, unicode: bool) -> Result<Vec<String>> {
     if input.byte()? == 0 {
@@ -128,6 +182,9 @@ pub(super) fn supports(kind: &str) -> bool {
             | "QueryColumns"
             | "GetPropList"
             | "UpdateStat"
+            | "CompareMIds"
+            | "SeekEntries"
+            | "ResortRestriction"
     )
 }
 pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
@@ -136,7 +193,14 @@ pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
         let mut flags = input.u32()?;
         let state = if matches!(
             kind,
-            "GetProps" | "QueryRows" | "ResolveNames" | "GetSpecialTable" | "UpdateStat"
+            "GetProps"
+                | "QueryRows"
+                | "ResolveNames"
+                | "GetSpecialTable"
+                | "UpdateStat"
+                | "CompareMIds"
+                | "SeekEntries"
+                | "ResortRestriction"
         ) {
             Stat::read(&mut input)?
         } else {
@@ -185,6 +249,21 @@ pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
                 });
             }
             "UpdateStat" => Op::Update(input.byte()? != 0),
+            "CompareMIds" => Op::Compare(input.u32()?, input.u32()?),
+            "SeekEntries" => {
+                let target = if input.byte()? == 0 {
+                    None
+                } else {
+                    let tag = input.u32()?;
+                    Some((tag, input_value(&mut input, tag as u16)?))
+                };
+                Op::Seek {
+                    target,
+                    ids: optional_ids(&mut input)?,
+                    columns: optional_columns(&mut input)?,
+                }
+            }
+            "ResortRestriction" => Op::Resort(optional_ids(&mut input)?),
             _ => return Err(Fault(5).into()),
         };
         super::transport::auxiliary(&mut input)?;
@@ -503,6 +582,100 @@ async fn resolve(tx: &mut Transaction<'_, Postgres>, name: &str) -> Result<Vec<u
     }
     Ok(ids.into_iter().map(|id| id as u32).collect())
 }
+// Restrict before sorting, without materializing unrelated directory entries
+// or comparing UTF-8 bytes in Rust. Keep duplicate explicit rows in input order.
+async fn ordered_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    ids: &[u32],
+    target: &str,
+) -> Result<Vec<(u32, bool)>> {
+    let query = format!(
+        "SELECT u.nspi_id,lower(u.display_name) COLLATE sm_nspi_display_name >= lower($2::text) COLLATE sm_nspi_display_name fits FROM unnest($1::bigint[]) WITH ORDINALITY e(id,ordinality) JOIN users u ON u.nspi_id=e.id JOIN domains d ON d.name=u.domain WHERE u.active AND d.active ORDER BY {ORDER},e.ordinality"
+    );
+    let rows: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(ids.iter().map(|id| i64::from(*id)).collect::<Vec<_>>())
+        .bind(target)
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, fits)| (id as u32, fits))
+        .collect())
+}
+async fn seek(
+    tx: &mut Transaction<'_, Postgres>,
+    mut stat: Stat,
+    guid: Uuid,
+    target: &Option<(u32, Input)>,
+    ids: &Option<Vec<u32>>,
+    columns: &Option<Vec<u32>>,
+) -> Result<Data> {
+    ensure!(stat.0[0] == 0, Error(0x80004005));
+    stat.validate()?;
+    let Some((tag, value)) = target else {
+        return Err(Error(0x80004005).into());
+    };
+    ensure!(matches!(*tag, 0x3001001e | 0x3001001f), Error(0x80004005));
+    let text = match value {
+        Input::Value(Value::Text(s)) => s.clone(),
+        Input::String8(bytes) => super::properties::string8(bytes, stat.codepage())?,
+        _ => return Err(Error(0x80004005).into()),
+    };
+    let mut rows = None;
+    if let Some(ids) = ids {
+        let sorted = ordered_ids(tx, ids, &text).await?;
+        ensure!(
+            sorted.iter().map(|v| v.0).eq(ids.iter().copied()),
+            Error(0x80004005)
+        );
+        let pos = sorted.iter().position(|v| v.1).ok_or(Error(NOT_FOUND))?;
+        stat.0[2] = ids[pos];
+        stat.0[4] = pos as u32;
+        stat.0[5] = ids.len() as u32;
+        if let Some(columns) = columns {
+            // Explicit-table seeks must return the entire remaining table,
+            // rather than silently truncating it to an ordinary page.
+            ensure!(ids.len() - pos <= 128, Error(0x80040403));
+            let mut props = Vec::new();
+            for id in &ids[pos..] {
+                props.push(
+                    person(tx, *id, proxy_columns(columns))
+                        .await?
+                        .properties(guid, true)?,
+                );
+            }
+            rows = Some(props);
+        }
+    } else {
+        let query = format!(
+            "SELECT count(*) FILTER(WHERE lower(u.display_name) COLLATE sm_nspi_display_name < lower($1::text) COLLATE sm_nspi_display_name),count(*) {VISIBLE}"
+        );
+        let (pos, total): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(&text)
+            .fetch_one(&mut **tx)
+            .await?;
+        ensure!(pos < total, Error(NOT_FOUND));
+        let total = u32::try_from(total).map_err(|_| Error(0x8007000e))?;
+        let delta = stat.0[3];
+        stat = stat_at(tx, stat, pos as u32, total).await?;
+        stat.0[3] = delta;
+        if let Some(columns) = columns {
+            let query = format!("{PERSON} ORDER BY {ORDER} LIMIT 128 OFFSET $2");
+            let people: Vec<Person> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .bind(proxy_columns(columns))
+                .bind(pos)
+                .fetch_all(&mut **tx)
+                .await?;
+            rows = Some(
+                people
+                    .into_iter()
+                    .map(|p| p.properties(guid, true))
+                    .collect::<Result<_>>()?,
+            );
+        }
+    }
+    Ok(Data::Seek(stat, rows))
+}
 enum Data {
     Props(Props),
     Rows(Stat, Vec<Props>),
@@ -511,6 +684,9 @@ enum Data {
     Ids(Vec<u32>),
     Columns(Vec<u32>),
     Update(Stat, i32),
+    Comparison(i32),
+    Seek(Stat, Option<Vec<Props>>),
+    Resorted(Stat, Vec<u32>),
 }
 impl Request {
     async fn read(
@@ -647,6 +823,45 @@ impl Request {
                     (i64::from(pos) - i64::from(old))
                         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                 ))
+            }
+            Op::Compare(first, second) => {
+                stat.validate()?;
+                let rows = ordered_ids(tx, &[*first, *second], "").await?;
+                let a = rows
+                    .iter()
+                    .position(|v| v.0 == *first)
+                    .ok_or(Error(0x80004005))?;
+                let b = rows
+                    .iter()
+                    .position(|v| v.0 == *second)
+                    .ok_or(Error(0x80004005))?;
+                Ok(Data::Comparison(match a.cmp(&b) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }))
+            }
+            Op::Seek {
+                target,
+                ids,
+                columns,
+            } => seek(tx, stat, guid, target, ids, columns).await,
+            Op::Resort(ids) => {
+                ensure!(stat.0[0] == 0, Error(0x80004005));
+                stat.validate()?;
+                let ids = ids.as_ref().ok_or(Error(0x80070057))?;
+                let ids: Vec<u32> = ordered_ids(tx, ids, "")
+                    .await?
+                    .into_iter()
+                    .map(|v| v.0)
+                    .collect();
+                let mut next = stat;
+                next.0[5] = ids.len() as u32;
+                if !ids.contains(&stat.0[2]) {
+                    next.0[2] = 0;
+                    next.0[4] = 0;
+                }
+                Ok(Data::Resorted(next, ids))
             }
         }
     }
@@ -807,6 +1022,45 @@ impl Request {
                     }
                 } else {
                     out.byte(0)?;
+                    out.byte(0)?;
+                }
+            }
+            (Op::Compare(..), data) => {
+                out.u32(if let Ok(Data::Comparison(value)) = data {
+                    value as u32
+                } else {
+                    0
+                })?;
+            }
+            (Op::Seek { columns, .. }, data) => {
+                let (next, rows) = if let Ok(Data::Seek(next, rows)) = data {
+                    (next, rows)
+                } else {
+                    (stat, None)
+                };
+                out.byte(1)?;
+                next.write(&mut out)?;
+                if let Some(rows) = rows {
+                    let columns = columns.as_ref().expect("requested seek columns");
+                    out.byte(1)?;
+                    tag_array(&mut out, columns)?;
+                    out.u32(rows.len() as u32)?;
+                    for props in rows {
+                        out.raw(&row(&props, columns, stat.codepage())?)?;
+                    }
+                } else {
+                    out.byte(0)?;
+                }
+            }
+            (Op::Resort(_), data) => {
+                if let Ok(Data::Resorted(next, ids)) = data {
+                    out.byte(1)?;
+                    next.write(&mut out)?;
+                    out.byte(1)?;
+                    tag_array(&mut out, &ids)?;
+                } else {
+                    out.byte(1)?;
+                    stat.write(&mut out)?;
                     out.byte(0)?;
                 }
             }

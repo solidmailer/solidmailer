@@ -121,7 +121,7 @@ def run(port, fixture, tls):
     assert book_guid.int != 0
     assert address_book.call("PING", cookie=mail.cookie)[0] == 11
     import nspi_clients
-    nspi_clients.run(address_book, fixture, book_guid)
+    directory = nspi_clients.run(address_book, fixture, book_guid)
     assert address_book.call("Unbind", b"\0" * 8)[0] == 0
     assert address_book.call("PING")[0] == 10
     logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(dn) + 1) + dn.encode("ascii") + b"\0"
@@ -1479,6 +1479,69 @@ def run(port, fixture, tls):
         connection.close()
         return BytesParser(policy=SMTP).parsebytes(result)
 
+    def binary_property(identifier, value):
+        return identifier << 16 | 0x102, struct.pack("<H", len(value)) + value
+
+    def one_off_sender(name, email):
+        # Microsoft MAPIDefS.h: 16-bit Intel-order Unicode=8000, no TNEF=1.
+        return b"\0" * 4 + bytes.fromhex("812b1fa4bea310199d6e00dd010f5402") + struct.pack("<HH", 0, 0x8001) + (name + "\0SMTP\0" + email + "\0").encode("utf-16le")
+
+    identity_handle, identity_mid = send_draft("Native directory sender identity")
+    assert set_properties(identity_handle, [binary_property(0x0041, directory["owner_entry"]),
+        binary_property(0x003b, b"EX:" + dn.upper().encode("ascii") + b"\0"),
+        unicode_property(0x0042, "Represented primary name"), unicode_property(0x0064, "EX"), unicode_property(0x0065, dn),
+        binary_property(0x0c19, directory["alice_entry"]), unicode_property(0x0c1a, "Forged actual name"),
+        unicode_property(0x0c1e, "SMTP"), unicode_property(0x0c1f, "alice@example.test"), unicode_property(0x5d01, "alice@example.test")])[1] == b"\x0a\0" + b"\0" * 6
+    sender_tags = [0x00410102, 0x003b0102, 0x0042001f, 0x0064001f, 0x0065001f, 0x5d02001f,
+                   0x0c190102, 0x0c1a001f, 0x0c1e001f, 0x0c1f001f, 0x5d01001f]
+    expected_sender = [directory["owner_entry"], b"EX:" + dn.upper().encode("ascii") + b"\0", "Represented primary name", "EX", dn, fixture["email"],
+                       directory["owner_entry"], "Administrator", "EX", dn, fixture["email"]]
+    assert get_properties(identity_handle, sender_tags)[0] == expected_sender, "unsaved sender identities were inconsistent or accepted forged actual-sender fields"
+    save_draft(identity_handle)
+    assert get_properties(identity_handle, sender_tags)[0] == expected_sender
+    mail.rops(b"\1\0\0", [identity_handle])
+    _, _, identity_reopened = open_message(mail, store, drafts_fid, identity_mid, mode=1)
+    identity_handle = identity_reopened[1]
+    assert get_properties(identity_handle, sender_tags)[0] == expected_sender, "native directory links were lost after reopening"
+    assert native_submit(identity_handle)[1] == b"\x32\0" + b"\0" * 4
+    identity_ids = jmap("Email/query", {"filter": {"subject": "Native directory sender identity"}})["ids"]
+    assert len(identity_ids) == 2
+    for identity_email in identity_ids:
+        mime = native_mime(identity_email)
+        assert getaddresses(mime.get_all("From")) == [("Represented primary name", fixture["email"])]
+        assert getaddresses(mime.get_all("Sender")) == [("Administrator", fixture["email"])]
+    assert get_properties(identity_handle, sender_tags)[0] == expected_sender
+    mail.rops(b"\1\0\0", [identity_handle])
+    jmap("Email/set", {"destroy": identity_ids})
+
+    foreign_identity, _ = send_draft("Native foreign directory sender")
+    set_properties(foreign_identity, [binary_property(0x0041, directory["alice_entry"]), unicode_property(0x5d02, fixture["email"])])
+    assert struct.unpack_from("<I", native_submit(foreign_identity)[1], 2)[0] == 0x80070057
+    assert jmap("Email/query", {"filter": {"subject": "Native foreign directory sender"}})["ids"] == [], "conflicting sender identities committed a new draft"
+    set_properties(foreign_identity, [unicode_property(0x5d02, "alice@example.test")])
+    assert struct.unpack_from("<I", native_submit(foreign_identity)[1], 2)[0] == 0x80070005
+    assert len(jmap("Email/query", {"filter": {"subject": "Native foreign directory sender"}})["ids"]) == 1
+    set_properties(foreign_identity, [binary_property(0x0041, directory["owner_entry"])])
+    assert native_submit(foreign_identity)[1] == b"\x32\0" + b"\0" * 4
+    foreign_ids = jmap("Email/query", {"filter": {"subject": "Native foreign directory sender"}})["ids"]
+    assert len(foreign_ids) == 2
+    mail.rops(b"\1\0\0", [foreign_identity])
+    jmap("Email/set", {"destroy": foreign_ids})
+
+    ephemeral_handle, _ = send_draft("Native ephemeral sender")
+    ephemeral_entry = b"\x87\0\0\0" + book_guid.bytes_le + struct.pack("<III", 1, 0, directory["owner_mid"])
+    forged_ephemeral = ephemeral_entry[:4] + uuid.uuid4().bytes_le + ephemeral_entry[20:]
+    set_properties(ephemeral_handle, [binary_property(0x0041, forged_ephemeral)])
+    assert struct.unpack_from("<I", native_submit(ephemeral_handle)[1], 2)[0] == 0x8004010f
+    assert jmap("Email/query", {"filter": {"subject": "Native ephemeral sender"}})["ids"] == [], "foreign server identity committed a new draft"
+    set_properties(ephemeral_handle, [binary_property(0x0041, ephemeral_entry)])
+    assert get_properties(ephemeral_handle, [0x00410102, 0x5d02001f])[0] == [directory["owner_entry"], fixture["email"]]
+    assert native_submit(ephemeral_handle)[1] == b"\x32\0" + b"\0" * 4
+    ephemeral_ids = jmap("Email/query", {"filter": {"subject": "Native ephemeral sender"}})["ids"]
+    assert len(ephemeral_ids) == 2
+    mail.rops(b"\1\0\0", [ephemeral_handle])
+    jmap("Email/set", {"destroy": ephemeral_ids})
+
     send_handle, send_mid = send_draft("Native submitted mail")
     send_child, _ = create_attachment(send_handle)
     send_payload = b"native delivery\0\xff\xfeattachment"
@@ -1530,6 +1593,10 @@ def run(port, fixture, tls):
     # An authorized alias is the represented sender. The real submitting
     # account stays the actual Sender, and Bcc is private to the sender's copy.
     alias_handle, _ = send_draft("Native alias Bcc mail", sender="native-alias@example.test")
+    alias_eid = one_off_sender("Alias 📨", "native-alias@example.test")
+    assert set_properties(alias_handle, [binary_property(0x0041, alias_eid),
+        binary_property(0x003b, b"SMTP:NATIVE-ALIAS@EXAMPLE.TEST\0")])[1] == b"\x0a\0" + b"\0" * 6
+    assert get_properties(alias_handle, [0x00410102, 0x0064001f, 0x0042001f])[0] == [alias_eid, "SMTP", "Alias 📨"]
     modify_recipients(alias_handle, [(0, 1, smtp_recipient(fixture["email"], "Native self")),
                                     (1, 3, smtp_recipient("native-alias@example.test", "Hidden alias"))])
     sent_entry, = get_properties(store, [0x35e40102])[0]

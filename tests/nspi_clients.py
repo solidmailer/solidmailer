@@ -205,9 +205,99 @@ def run(client, fixture, server_guid):
     assert reader.number() == 1252 and not reader.present()
     reader.finish()
 
+    # Position comparisons and seeks must share the directory's linguistic
+    # ordering, including accented Unicode, rather than compare UTF-8 bytes.
+    for first, second, result in [(alice[0], admin[0], -1), (admin[0], alice[0], 1), (admin[0], admin[0], 0)]:
+        reader = call("CompareMIds", b"\0" * 4 + state() + struct.pack("<II", first, second))
+        assert int.from_bytes(reader.take(4), "little", signed=True) == result
+        reader.finish()
+    reader = call("CompareMIds", b"\0" * 4 + state() + struct.pack("<II", admin[0], 0xffffffff), error=0x80004005)
+    assert reader.number() == 0
+    reader.finish()
+
+    def seek_request(text, requested=columns, explicit=None, current=None, tag=0x3001001f, raw=None):
+        value = (text + "\0").encode("utf-16le") if raw is None else raw
+        target = b"\xff" + struct.pack("<I", tag) + (b"\xff" if tag & 0xffff in (0x1e, 0x1f) else b"") + value
+        table = b"\0" if explicit is None else tags(explicit)
+        return b"\0" * 4 + state(current) + target + table + (b"\0" if requested is None else tags(requested))
+
+    def seek_response(body, current=None, error=0, expected=None, row_ids=None, requested=columns):
+        reader = call("SeekEntries", body, error=error)
+        assert reader.present()
+        updated = [reader.number() for _ in range(9)]
+        assert updated == (expected if expected is not None else current)
+        if row_ids is None:
+            assert not reader.present()
+        else:
+            assert reader.present() and reader.tags() == requested and reader.number() == len(row_ids)
+            for mid in row_ids:
+                values = reader.row(requested)
+                assert values[0] == mid
+                if 0x0fff0102 in requested:
+                    entry = values[requested.index(0x0fff0102)]
+                    assert entry == b"\x87\0\0\0" + server_guid.bytes_le + struct.pack("<III", 1, 0, mid)
+        reader.finish()
+
+    initial = [0, 0, 0xffffffff, 7, 99, 999, 1252, 1033, 1033]
+    sought = list(initial)
+    sought[2], sought[4], sought[5] = admin[0], 1, 2
+    seek_response(seek_request("ad", current=initial), expected=sought, row_ids=[admin[0]])
+    seek_response(seek_request("Ad", current=initial, requested=None), expected=sought)
+    seek_response(seek_request("zzzzzz", current=initial), current=initial, error=0x8004010f)
+    seek_response(seek_request("Ad", current=initial, explicit=[]), current=initial, error=0x8004010f)
+    seek_response(seek_request("Ad", current=initial, explicit=[admin[0], alice[0]]), current=initial, error=0x80004005)
+    seek_response(seek_request("Ad", current=initial, explicit=[0xffffffff]), current=initial, error=0x80004005)
+    seek_response(seek_request("Ad", current=initial, tag=0x39fe001f), current=initial, error=0x80004005)
+    seek_response(seek_request("", current=initial, tag=0x30010003, raw=struct.pack("<I", 1)), current=initial, error=0x80004005)
+    seek_response(b"\0" * 4 + state(initial) + b"\0\0\0", current=initial, error=0x80004005)
+    seek_response(b"\0" * 4 + state(initial) + b"\xff" + struct.pack("<I", 0x3001001f) + b"\0\0\0", current=initial, error=0x80004005)
+    sought[2], sought[4], sought[5] = admin[0], 0, 1
+    seek_response(seek_request("Ad", current=initial, explicit=[admin[0]]), expected=sought, row_ids=[admin[0]])
+    sought[2], sought[4], sought[5] = admin[0], 1, 2
+    seek_response(seek_request("Ad", current=initial, explicit=[alice[0], admin[0]]), expected=sought, row_ids=[admin[0]])
+    sought[2], sought[4], sought[5] = alice[0], 0, 2
+    for tag, raw in [(0x3001001f, None), (0x3001001e, b"\xc1\0")]:
+        seek_response(seek_request("Á", current=initial, tag=tag, raw=raw), expected=sought, row_ids=[alice[0], admin[0]])
+    utf8 = list(initial)
+    utf8[6] = 65001
+    utf8_result = list(sought)
+    utf8_result[6] = 65001
+    seek_response(seek_request("", current=utf8, tag=0x3001001e, raw="Á\0".encode("utf-8")), expected=utf8_result, row_ids=[alice[0], admin[0]])
+    for field, value, error in [(0, 1, 0x80004005), (1, 500, 0x80040405), (6, 1200, 0x8004011e), (8, 1043, 0x8004011f)]:
+        invalid = list(initial)
+        invalid[field] = value
+        seek_response(seek_request("Ad", current=invalid), current=invalid, error=error)
+    # Explicit-table rows are all-or-error; no successful truncated table.
+    seek_response(seek_request("", current=initial, explicit=[admin[0]] * 129), current=initial, error=0x80040403)
+    sought[2], sought[4], sought[5] = admin[0], 0, 129
+    seek_response(seek_request("", current=initial, explicit=[admin[0]] * 129, requested=None), expected=sought)
+
+    for selected, explicit, expected_ids in [(admin[0], [admin[0], 0xffffffff, alice[0]], [alice[0], admin[0]]), (0xffffffff, [admin[0], alice[0]], [alice[0], admin[0]]), (admin[0], [], [])]:
+        current = list(initial)
+        current[2] = selected
+        reader = call("ResortRestriction", b"\0" * 4 + state(current) + tags(explicit))
+        expected = list(current)
+        expected[5] = len(expected_ids)
+        if selected not in expected_ids:
+            expected[2], expected[4] = 0, 0
+        assert reader.present() and [reader.number() for _ in range(9)] == expected
+        assert reader.present() and reader.tags() == expected_ids
+        reader.finish()
+    reader = call("ResortRestriction", b"\0" * 4 + state(initial) + b"\0", error=0x80070057)
+    assert reader.present() and [reader.number() for _ in range(9)] == initial and not reader.present()
+    reader.finish()
+
+    huge_table = seek_request("Ad", current=initial, requested=None)[:-2] + b"\xff" + struct.pack("<I", 0xffffffff)
+    assert client.call("SeekEntries", huge_table + b"\0" * 4)[0] == 12
+    assert client.call("PING")[0] != 0
+    code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
+    assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
+
+
     # Rebinding reuses persistent IDs and the same server namespace.
     code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
     assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
     reader = call("DNToMId", b"\0" * 4 + names([owner_dn], wide=False))
     assert reader.present() and reader.tags() == [admin[0]]
     reader.finish()
+    return {"owner_entry": admin[3], "owner_mid": admin[0], "alice_entry": alice[3]}

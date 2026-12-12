@@ -1561,6 +1561,146 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         "abandoned address-book read retained its context"
     );
     lock.rollback().await.unwrap();
+    // Unsaved sender projection resolves a directory EntryID/address too. Its
+    // short read transaction must have the same cancellation behavior as NSPI.
+    let preview_client = Uuid::new_v4();
+    let (headers, _) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        preview_client,
+        "Connect",
+        None,
+        connect,
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    let preview_cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        preview_client,
+        "Execute",
+        Some(&preview_cookie),
+        execute(&logon, &[u32::MAX]),
+    )
+    .await;
+    let preview_store = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        preview_client,
+        "Execute",
+        Some(&preview_cookie),
+        execute(&create, &[preview_store, u32::MAX]),
+    )
+    .await;
+    let preview_message = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut values = 2u16.to_le_bytes().to_vec();
+    for (tag, text) in [(0x0064001fu32, "EX"), (0x0065001fu32, dn.as_str())] {
+        values.extend_from_slice(&tag.to_le_bytes());
+        for unit in text.encode_utf16().chain(std::iter::once(0)) {
+            values.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let mut set = vec![0x0a, 0, 0];
+    set.extend_from_slice(&(values.len() as u16).to_le_bytes());
+    set.extend(values);
+    let (_, result) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        preview_client,
+        "Execute",
+        Some(&preview_cookie),
+        execute(&set, &[preview_message]),
+    )
+    .await;
+    assert_eq!(&result[26..34], &[0x0a, 0, 0, 0, 0, 0, 0, 0]);
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE domains IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut get = vec![7, 0, 0, 0, 0, 1, 0, 1, 0];
+    get.extend_from_slice(&0x5d02001fu32.to_le_bytes());
+    let mut response = open_request(
+        &http,
+        &solo_url,
+        &authorization,
+        preview_client,
+        "Execute",
+        Some(&preview_cookie),
+        execute(&get, &[preview_message]),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.chunk().await.unwrap().unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    let abandoned_backend=tokio::time::timeout(Duration::from_secs(3),async {
+        loop {
+            let waiting:Option<i32>=sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT u.id,u.email,u.display_name FROM users u JOIN domains%' AND cardinality(pg_blocking_pids(pid))>0 LIMIT 1").fetch_optional(&fixture.app.pool).await.unwrap();
+            if let Some(pid)=waiting {break pid;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("sender preview never reached its directory query");
+    drop(response);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query("SELECT 1").execute(&solo.pool),
+    )
+    .await
+    .expect("canceled sender preview retained the only connection")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(abandoned_backend)
+                    .fetch_one(&fixture.app.pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled sender preview left a blocked backend behind");
+    let (headers, _) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        preview_client,
+        "PING",
+        Some(&preview_cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        headers["X-ResponseCode"], "0",
+        "abandoned sender preview retained its context"
+    );
+    lock.rollback().await.unwrap();
     solo_server.abort();
     let _ = solo_server.await;
     tokio::time::timeout(Duration::from_secs(3), solo.pool.close())

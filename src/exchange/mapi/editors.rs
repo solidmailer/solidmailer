@@ -337,6 +337,7 @@ impl Editor {
                 (0x0e07, 3, Some(Value::Int(value))) => value & !0x3ff == 0,
                 _ => normalized.as_ref().is_some_and(|value| {
                     super::submission::valid(self.owner, id, *tag as u16, value)
+                        || super::senders::valid(id, *tag as u16, value, self.codepage)
                 }),
             };
             if accepted {
@@ -518,7 +519,19 @@ impl Editor {
                 }
             }
         }
+        super::senders::preview(
+            app,
+            user,
+            &mut props,
+            &values,
+            self.codepage,
+            saved.is_none(),
+        )
+        .await?;
         for (id, value) in values {
+            if super::senders::field(id) {
+                continue;
+            }
             if id == 0x0037 {
                 if let Value::Text(text) = &value {
                     let (prefix, normalized) = messages::split_subject(text);
@@ -678,7 +691,15 @@ impl Editor {
         if let Some(Value::Text(subject)) = values.get(&0x0037) {
             value["subject"] = subject.clone().into();
         }
-        super::submission::from(&mut tx, user, &mut value, &values).await?;
+        let sender_links = super::senders::change(
+            &mut tx,
+            user,
+            &mut value,
+            &values,
+            self.codepage,
+            source.is_none(),
+        )
+        .await?;
         if values.contains_key(&0x1000) || values.contains_key(&0x1013) {
             value.as_object_mut().unwrap().remove("bodyStructure");
             value.as_object_mut().unwrap().remove("textBody");
@@ -797,6 +818,9 @@ impl Editor {
             recipient_rows.save(&mut tx, user.id, id).await?;
         }
         super::submission::persist(&mut tx, user.id, id, &values).await?;
+        if let Some(links) = sender_links {
+            super::senders::persist(&mut tx, user.id, id, links).await?;
+        }
         if let Some(ready) = &ready {
             ready.persist(&mut tx, user.id, id, blob).await?;
         }

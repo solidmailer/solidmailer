@@ -23,9 +23,6 @@ use uuid::Uuid;
 pub(super) fn option(id: u16) -> bool {
     matches!(id, 0x0e01 | 0x0e0a | 0x6740)
 }
-pub(super) fn sender(id: u16) -> bool {
-    matches!(id, 0x0042 | 0x0064 | 0x0065 | 0x5d02)
-}
 pub(super) fn valid(owner: Uuid, id: u16, kind: u16, value: &Value) -> bool {
     match (id, kind, value) {
         (0x0e01, 0xb, Value::Bool(_)) => true,
@@ -33,14 +30,6 @@ pub(super) fn valid(owner: Uuid, id: u16, kind: u16, value: &Value) -> bool {
             identifiers::folder_from_entry(owner, bytes).is_ok()
         }
         (0x6740, 0xfb, Value::ServerId(bytes)) => server_folder(bytes).is_ok(),
-        (0x0042 | 0x0064 | 0x0065 | 0x5d02, 0x1e | 0x1f, Value::Text(text)) => {
-            !text.chars().any(char::is_control)
-                && text.len() <= if id == 0x0042 { 256 } else { 512 }
-                && (id != 0x0064
-                    || text.eq_ignore_ascii_case("SMTP")
-                    || text.eq_ignore_ascii_case("EX"))
-                && (id != 0x5d02 || crate::config::email(text).is_ok())
-        }
         _ => false,
     }
 }
@@ -106,57 +95,6 @@ pub(super) async fn persist(
     );
     let options = serde_json::to_value(options)?;
     sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT owner_id,'message',id,id,change_seq,jsonb_build_object('mapiTransport',$3::jsonb) FROM messages WHERE owner_id=$1 AND id=$2 ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=exchange_objects.properties||EXCLUDED.properties").bind(owner).bind(id).bind(options).execute(&mut **tx).await?;
-    Ok(())
-}
-pub(super) async fn from(
-    tx: &mut Transaction<'_, Postgres>,
-    user: &User,
-    value: &mut Json,
-    changes: &BTreeMap<u16, Value>,
-) -> Result<()> {
-    if !changes.keys().any(|id| sender(*id)) {
-        return Ok(());
-    }
-    let text = |id| match changes.get(&id) {
-        Some(Value::Text(s)) => Some(s.as_str()),
-        _ => None,
-    };
-    let base = value["from"]
-        .as_array()
-        .and_then(|v| v.first())
-        .cloned()
-        .unwrap_or(json!({}));
-    let mut address = text(0x5d02)
-        .or_else(|| text(0x0065))
-        .or_else(|| base["email"].as_str())
-        .ok_or(Failure(0x80070057))?
-        .to_owned();
-    if text(0x5d02).is_none() && text(0x0064).is_some_and(|s| s.eq_ignore_ascii_case("EX")) {
-        let prefix = crate::exchange::discovery::legacy_dn(Uuid::nil());
-        let prefix = &prefix[..prefix.len() - 32];
-        ensure!(
-            address
-                .get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix)),
-            Failure(0x8004010f)
-        );
-        let owner = Uuid::parse_str(&address[prefix.len()..]).map_err(|_| Failure(0x8004010f))?;
-        address = sqlx::query_scalar("SELECT email FROM users WHERE id=$1 AND active")
-            .bind(owner)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(Failure(0x8004010f))?;
-    }
-    address = crate::config::email(&address).map_err(|_| Failure(0x80070057))?;
-    value["from"] = json!([{"email":address,"name":text(0x0042).or_else(||base["name"].as_str()).unwrap_or("")}]);
-    if address != user.email {
-        value["sender"] = json!([{"email":user.email,"name":user.display_name}]);
-    } else {
-        value
-            .as_object_mut()
-            .expect("message composition")
-            .remove("sender");
-    }
     Ok(())
 }
 struct Hold {

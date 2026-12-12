@@ -119,9 +119,22 @@ content edits and reopening; distinct message copies receive independent state.
 Pending flags reflect retained outbound jobs. Sending admits 100 distinct
 destination addresses. `TransportSend` returns `ecNotSupported` when it cannot
 accept a message; it does not report a successful delivery without acceptance.
+Sender properties accept permanent directory EntryIDs, entries from this
+server's directory session, and Unicode or legacy SMTP one-off EntryIDs. Native
+messages retain fingerprint-bound directory links through saves, reopening and
+unrelated MIME edits. Changes to the MIME sender address invalidate an old link.
+The represented sender and actual submitting account have separate names,
+addresses, EntryIDs and search keys. Client-supplied actual-sender properties
+cannot override the authenticated account. Conflicting address hints and foreign
+server entries fail before a new draft is committed. A syntactically valid
+directory identity still needs send-as permission when submitting the message.
 The address book supports live NSPI hierarchy discovery, directory paging,
 property reads and lists, column discovery, distinguished-name lookup, ambiguous
-name resolution and cursor updates. It lists active users in active hosted
+name resolution, cursor updates, entry seeking, position comparisons and
+restricted-table sorting. Seeks retain the requested cursor fields, distinguish
+an empty explicit table from the default table, and return ephemeral directory
+identities. Explicit-table seeks return every remaining row or an error; they
+do not silently truncate the result. It lists active users in active hosted
 domains; requested proxy addresses include their active aliases. It exposes
 directory properties without mailbox contents, roles or credentials. Persistent
 directory IDs and a database-owned server GUID survive reconnects and restarts.

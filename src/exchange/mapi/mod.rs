@@ -13,6 +13,7 @@ mod read_flags;
 mod recipients;
 mod rop;
 mod rpc;
+mod senders;
 mod session;
 mod store;
 mod streams;
