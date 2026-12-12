@@ -14,6 +14,7 @@ pub struct Metadata {
     pub references: Vec<String>,
     pub sent_at: Option<DateTime<Utc>>,
     pub has_attachment: bool,
+    pub has_html: bool,
     pub search_text: String,
     pub search_fields: Value,
     pub sort_subject: Vec<u8>,
@@ -196,6 +197,10 @@ pub fn metadata(raw: &[u8]) -> Result<Metadata> {
             .date()
             .and_then(|date| DateTime::from_timestamp(date.to_timestamp(), 0)),
         has_attachment: parsed.attachments().next().is_some(),
+        has_html: parsed
+            .root()
+            .html_body()
+            .any(|part| matches!(part.kind(), mail_parser::PartKind::Html)),
         search_text,
         search_fields,
         subject,

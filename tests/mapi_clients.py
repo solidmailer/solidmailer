@@ -283,6 +283,8 @@ def run(port, fixture, tls):
     # mailbox views through independent MAPI encoders and property decoders.
     inbox_id = next(box["id"] for box in jmap("Mailbox/get", {})["list"] if box["role"] == "inbox")
     long_subject = "L" * 9000
+    plain_body = "Shared MAPI message body.\n" + "café 📨 & text.\n" * 6000
+    html_body = "<html><body><p>HTML café 📨 &amp; text.</p></body></html>"
     created = jmap("Email/set", {"create": {
         "a": {"mailboxIds": {inbox_id: True}, "keywords": {"$draft": True},
               "from": [{"email": fixture["email"], "name": "Admin café"}],
@@ -291,8 +293,10 @@ def run(port, fixture, tls):
               "bcc": [{"email": "hidden@example.test", "name": "Hidden"}],
               "subject": "Re: Native café 📨", "sentAt": "2026-01-02T03:04:05Z",
               "textBody": [{"partId": "text", "type": "text/plain"}],
-              "bodyValues": {"text": {"value": "Shared MAPI message body.\n"}}},
-        "b": {"mailboxIds": {inbox_id: True}, "subject": "Second native message"},
+              "bodyValues": {"text": {"value": plain_body}}},
+        "b": {"mailboxIds": {inbox_id: True}, "subject": "Second native message",
+              "htmlBody": [{"partId": "html", "type": "text/html"}],
+              "bodyValues": {"html": {"value": html_body}}},
         "large": {"mailboxIds": {inbox_id: True}, "subject": long_subject},
     }})
     assert set(created["created"]) == {"a", "b", "large"}, created
@@ -364,6 +368,135 @@ def run(port, fixture, tls):
     _, _, large_handles = open_message(mail, store, folders[4], large_mid)
     assert get_properties(large_handles[1], [0x0037001f])[0] == [long_subject]
     assert get_properties(large_handles[1], [0x0037001f], size=64)[0] == [{"error": 0x8007000e}]
+
+    # Best-body discovery must identify real MIME formats while large body
+    # values use property streams instead of expanding a property/table row.
+    best_body = [0x1000001f, 0x10090102, 0x10130102, 0x0e1f000b, 0x10160003]
+    missing, streamed = {"error": 0x8004010f}, {"error": 0x8007000e}
+    assert get_properties(message_handle, best_body)[0] == [streamed, missing, missing, False, 1]
+    html_mid = next(row[0] for row in messages if row[2] == "Second native message")
+    _, _, html_handles = open_message(mail, store, folders[4], html_mid)
+    assert get_properties(html_handles[1], best_body)[0] == [streamed, missing, streamed, False, 3]
+    assert get_properties(html_handles[1], [0x1000001f, 0x10160003])[0] == [streamed, 1], "best body did not fit requested formats"
+    assert get_properties(html_handles[1], [0x3fde0003])[0] == [65001]
+
+    def open_stream(message_handle, tag, client=mail):
+        error, response, handles = client.rops(b"\x2b\0\0\1" + struct.pack("<IB", tag, 0), [message_handle, 0xffffffff])
+        assert error == 0 and response[:6] == b"\x2b\1" + b"\0" * 4, (error, response)
+        assert len(response) == 10
+        return handles[1], struct.unpack_from("<I", response, 6)[0]
+
+    def read_stream(handle, count=65535, extended=False, client=mail):
+        body = struct.pack("<HI", 0xbabe, count) if extended else struct.pack("<H", count)
+        error, response, _ = client.rops(b"\x2c\0\0" + body, [handle])
+        assert error == 0 and response[:6] == b"\x2c\0" + b"\0" * 4, (error, response)
+        length = struct.unpack_from("<H", response, 6)[0]
+        assert len(response) == 8 + length and length <= count
+        return response[8:]
+
+    def seek_stream(handle, origin, offset):
+        error, response, _ = mail.rops(b"\x2e\0\0" + struct.pack("<Bq", origin, offset), [handle])
+        assert error == 0 and response[:6] == b"\x2e\0" + b"\0" * 4, (error, response)
+        return struct.unpack_from("<Q", response, 6)[0]
+
+    def all_stream(handle, length):
+        # Split UTF-16 code units deliberately, then use extended and bounded
+        # ordinary reads; byte streams must preserve every original byte.
+        chunks = [read_stream(handle, 7), read_stream(handle, 7)]
+        while sum(map(len, chunks)) < length:
+            part = read_stream(handle, 2000000, extended=True)
+            assert part
+            chunks.append(part)
+        assert read_stream(handle) == b""
+        assert sum(map(len, chunks)) == length
+        _, response, _ = mail.rops(b"\x5e\0\0", [handle])
+        assert response == b"\x5e\0" + b"\0" * 4 + struct.pack("<I", length)
+        return b"".join(chunks)
+
+    body_stream, length = open_stream(message_handle, 0x1000001f)
+    _, undersized, same_handles = mail.rops(b"\x2c\0\0" + struct.pack("<H", 16), [body_stream], maximum=22)
+    assert undersized[:1] == b"\xff" and same_handles == [body_stream], "a short response buffer was reported as stream EOF"
+    decoded_body = all_stream(body_stream, length)
+    assert decoded_body.decode("utf-16le").replace("\r\n", "\n") == plain_body
+    assert seek_stream(body_stream, 2, -8) == length - 8
+    assert read_stream(body_stream) == decoded_body[-8:]
+    assert seek_stream(body_stream, 0, 0) == 0 and read_stream(body_stream, 0) == b""
+    _, invalid, _ = mail.rops(b"\x2e\0\0" + struct.pack("<Bq", 0, -1), [body_stream])
+    assert struct.unpack_from("<I", invalid, 2)[0] == 0x80070057
+    assert read_stream(body_stream, 8) == decoded_body[:8], "a failed seek moved the stream"
+    assert seek_stream(body_stream, 2, 1000) == length + 1000 and read_stream(body_stream) == b""
+    mail.rops(b"\1\0\0", [body_stream])
+    _, released, _ = mail.rops(b"\x2c\0\0\1\0", [body_stream])
+    assert struct.unpack_from("<I", released, 2)[0] == 0x80040108
+    for handle, tag, expected, encoding in [
+        (large_handles[1], 0x0037001f, long_subject, "utf-16le"),
+        # Native MIME canonicalization retains its required final CRLF.
+        (html_handles[1], 0x10130102, html_body + "\n", "utf-8"),
+    ]:
+        stream, length = open_stream(handle, tag)
+        actual = all_stream(stream, length).decode(encoding).replace("\r\n", "\n")
+        assert actual == expected, (hex(tag), len(actual), len(expected), repr(actual[-100:]))
+        mail.rops(b"\1\0\0", [stream])
+    stream, length = open_stream(html_handles[1], 0x1000001e)
+    assert "HTML café ? & text." in all_stream(stream, length).decode("cp1252")
+    mail.rops(b"\1\0\0", [stream])
+    stream, length = open_stream(message_handle, 0x65e00102)
+    assert length == 24 and all_stream(stream, length)[:16] == uuid.UUID(fixture["owner"]).bytes_le
+    mail.rops(b"\1\0\0", [stream])
+    stream, length = open_stream(html_handles[1], 0x007d001f)
+    assert "Subject: Second native message" in all_stream(stream, length).decode("utf-16le")
+    mail.rops(b"\1\0\0", [stream])
+
+    # Valid short RFC 2047 words can expand a 253-KiB Latin-1 header to a
+    # 300-KiB Unicode subject. Reopening its bounded metadata cell as a stream
+    # must recover the full native value rather than a table-sized prefix.
+    word = b"=?latin1?b?" + base64.b64encode(b"\xff" * 45) + b"?="
+    tail = b"=?latin1?b?" + base64.b64encode(b"\xff" * 15) + b"?="
+    legacy_raw = (b"From: admin@example.test\r\nTo: admin@example.test\r\nSubject:\r\n " +
+                  b"\r\n ".join([word] * 3333 + [tail]) + b"\r\nContent-Type: text/plain\r\n\r\nLegacy body.\r\n")
+    upload = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+    upload.request("POST", f'/jmap/upload/{fixture["owner"]}', legacy_raw,
+                   {"Authorization": authorization, "Content-Type": "message/rfc822"})
+    response = upload.getresponse()
+    uploaded = json.loads(response.read())
+    assert response.status == 201, uploaded
+    upload.close()
+    imported = jmap("Email/import", {"emails": {"legacy": {"blobId": uploaded["blobId"], "mailboxIds": {inbox_id: True}}}})
+    legacy_id = imported["created"]["legacy"]["id"]
+    native_ids.append(legacy_id)
+    native_subject = jmap("Email/get", {"ids": [legacy_id], "properties": ["subject"]})["list"][0]["subject"]
+    assert native_subject == "ÿ" * 150000 and len(native_subject.encode()) > 262144
+    _, _, fresh_contents = mail.rops(b"\5\0\0\1\x40", [inbox_handle, 0xffffffff])
+    fresh_table = fresh_contents[1]
+    mail.rops(b"\x12\0\0\0" + struct.pack("<HI", 1, 0x674a0014), [fresh_table])
+    _, fresh_rows, _ = mail.rops(b"\x15\0\0\0\1" + struct.pack("<H", 16), [fresh_table])
+    reader = PropertyReader(fresh_rows[6:])
+    reader.integer(1)
+    ids = {reader.row([0x674a0014])[0] for _ in range(reader.integer(2))}
+    legacy_mid, = ids - {row[0] for row in messages}
+    _, _, legacy_message = open_message(mail, store, folders[4], legacy_mid)
+    assert get_properties(legacy_message[1], [0x0037001f])[0] == [streamed]
+    stream, length = open_stream(legacy_message[1], 0x0037001f)
+    assert all_stream(stream, length).decode("utf-16le") == native_subject
+    mail.rops(b"\1\0\0", [stream])
+    mail.rops(b"\1\0\0", [fresh_table])
+
+    # Retention is bounded across all contexts belonging to an account. A
+    # second connection cannot reset its owner's file budget via a new cookie.
+    second_client = Client(paths[0])
+    assert second_client.call("Connect", connect)[0] == 0
+    _, _, second_store = second_client.rops(logon, [0xffffffff])
+    _, _, second_message = open_message(second_client, second_store[0], folders[4], large_mid)
+    held_streams = [open_stream(large_handles[1], 0x0037001f)[0] for _ in range(32)]
+    _, busy, _ = second_client.rops(b"\x2b\0\0\1" + struct.pack("<IB", 0x0037001f, 0), [second_message[1], 0xffffffff])
+    assert struct.unpack_from("<I", busy, 2)[0] == 0x8004010b
+    mail.rops(b"\1\0\0", [held_streams.pop()])
+    recovered, _ = open_stream(second_message[1], 0x0037001f, client=second_client)
+    assert recovered != 0xffffffff
+    for stream in held_streams:
+        mail.rops(b"\1\0\0", [stream])
+    assert second_client.call("Disconnect", b"\0" * 4)[0] == 0
+    retained_stream, _ = open_stream(message_handle, 0x1000001f)
     assert native_ids[0] in jmap("Email/set", {"update": {native_ids[0]: {"keywords/$seen": True}}})["updated"]
     assert get_properties(message_handle, [0x0e070003, 0x0e69000b])[0] == [9, True]
     assert open_message(mail, store, folders[6], mid)[1][2:6] == struct.pack("<I", 0x8004010f), "MID opened in a different folder"
@@ -391,11 +524,15 @@ def run(port, fixture, tls):
     assert struct.unpack_from("<I", foreign, 2)[0] == 0x8004010f
     _, foreign, _ = open_message(alice_client, alice_handles[0], folders[4], mid)
     assert struct.unpack_from("<I", foreign, 2)[0] == 0x8004010f, "cross-account MID opened"
+    _, foreign, _ = alice_client.rops(b"\x2c\0\0\1\0", [retained_stream])
+    assert struct.unpack_from("<I", foreign, 2)[0] == 0x80040108, "a stream crossed account contexts"
     assert alice_client.call("Disconnect", b"\0" * 4)[0] == 0
     assert native_ids[0] in jmap("Email/set", {"update": {native_ids[0]: {"mailboxIds": {parent: True}}}})["updated"]
     _, vanished, _ = mail.rops(b"\7\0\0" + struct.pack("<HHHI", 0, 1, 1, 0x0037001f), [message_handle])
     assert vanished == b"\7\0" + struct.pack("<I", 0x8004010f), "deleted folder view remained readable"
-    assert set(jmap("Email/set", {"destroy": [native_ids[0], native_ids[2]]})["destroyed"]) == {native_ids[0], native_ids[2]}
+    _, vanished, _ = mail.rops(b"\x2c\0\0\1\0", [retained_stream])
+    assert struct.unpack_from("<I", vanished, 2)[0] == 0x8004010f, "stream bypassed a removed folder view"
+    assert set(jmap("Email/set", {"destroy": [native_ids[0], native_ids[2], native_ids[3]]})["destroyed"]) == {native_ids[0], native_ids[2], native_ids[3]}
     assert jmap("Mailbox/set", {"destroy": [parent]})["destroyed"] == [parent]
     mail.rops(b"\1\0\0", [store])
     _, closed, _ = mail.rops(b"\x7b\0\0", [store])

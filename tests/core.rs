@@ -275,6 +275,54 @@ async fn certificate_coordination_does_not_hold_the_runtime_pool_during_network_
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; upgrades legacy derived MIME metadata"]
+async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let raw=b"From: sender@example.test\r\nTo: admin@example.test\r\nSubject: Legacy HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>Legacy &amp; HTML.</body></html>\r\n".to_vec();
+    let (id, _) = fixture
+        .app
+        .append(admin.id, inbox.id, raw.clone(), vec![], None)
+        .await
+        .unwrap();
+    let before:(Uuid,i64,i64,i64,i64)=sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1 AND mm.mailbox_id=$2")
+        .bind(id).bind(inbox.id).fetch_one(&fixture.app.pool).await.unwrap();
+    sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=$1")
+        .bind(before.0)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let reopened = App::open(fixture.app.config.clone()).await.unwrap();
+    let indexed: (i16, bool) = sqlx::query_as(
+        "SELECT version,COALESCE(has_html,false) FROM blob_mail_index WHERE blob_id=$1",
+    )
+    .bind(before.0)
+    .fetch_one(&reopened.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexed,
+        (4, true),
+        "legacy messages did not acquire their real best-body format"
+    );
+    let after:(Uuid,i64,i64,i64,i64)=sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1 AND mm.mailbox_id=$2")
+        .bind(id).bind(inbox.id).fetch_one(&reopened.pool).await.unwrap();
+    assert_eq!(
+        after, before,
+        "derived metadata changed native mail identities or synchronization state"
+    );
+    let retained: Vec<u8> = sqlx::query_scalar("SELECT raw FROM blobs WHERE id=$1")
+        .bind(before.0)
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, raw);
+    reopened.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies aggregate MAPI cancellation and context recovery"]
 async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidated() {
     use axum::http::HeaderMap;
@@ -590,6 +638,16 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the independent Python NTLM client"]
 async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
+    exchange_clients(4).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and the independent Python Exchange clients"]
+async fn exchange_reads_and_sync_work_with_one_runtime_connection() {
+    exchange_clients(1).await;
+}
+
+async fn exchange_clients(connections: u32) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
         .with_test_writer()
@@ -619,9 +677,12 @@ async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
         .create_app_password(admin.id, "NTLM test")
         .await
         .unwrap();
-    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let mut config = fixture.app.config.clone();
+    config.database_connections = connections;
+    let app = App::open(config).await.unwrap();
+    let tls = TlsManager::open(&app.config).await.unwrap();
     let router = solidmailer::http::router(HttpState {
-        app: fixture.app.clone(),
+        app: app.clone(),
         tls: tls.clone(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -680,6 +741,7 @@ async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
         remaining, 0,
         "revoking the application credential must remove its device state"
     );
+    app.pool.close().await;
     fixture.close().await;
 }
 

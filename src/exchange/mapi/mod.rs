@@ -6,6 +6,7 @@ mod rop;
 mod rpc;
 mod session;
 mod store;
+mod streams;
 mod tables;
 mod transport;
 mod wire;

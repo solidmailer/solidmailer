@@ -5,7 +5,7 @@ use super::{
     properties::{self, Properties},
     rpc,
     session::{Context, Fault, Object},
-    store, tables, transport,
+    store, streams, tables, transport,
     wire::{Reader, Writer},
 };
 use crate::{
@@ -47,6 +47,19 @@ enum Operation {
     Recipients {
         start: u32,
     },
+    OpenStream {
+        output: u8,
+        tag: u32,
+        mode: u8,
+    },
+    ReadStream {
+        count: u32,
+    },
+    SeekStream {
+        origin: u8,
+        offset: i64,
+    },
+    StreamSize,
     Properties {
         size: u16,
         unicode: bool,
@@ -97,7 +110,8 @@ impl Request {
         if let Operation::Open { output, .. }
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
-        | Operation::OpenMessage { output, .. } = self.op
+        | Operation::OpenMessage { output, .. }
+        | Operation::OpenStream { output, .. } = self.op
         {
             output
         } else {
@@ -113,6 +127,17 @@ impl Request {
             Operation::Open { .. } => 8,
             Operation::OpenMessage { .. } => 14,
             Operation::Recipients { .. } => 7,
+            Operation::OpenStream { .. } | Operation::StreamSize => 10,
+            // A nonempty read needs at least one data byte. Reserving only
+            // DataSize could otherwise turn buffer exhaustion into false EOF.
+            Operation::ReadStream { count } => {
+                if *count == 0 {
+                    8
+                } else {
+                    9
+                }
+            }
+            Operation::SeekStream { .. } => 14,
             Operation::Properties { tags, .. } => 6 + Properties::minimum(tags),
             Operation::AllProperties { .. } => 6 + 2 + 128 * 8,
             Operation::PropertyList => 6 + 2 + 128 * 4,
@@ -177,6 +202,26 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 ensure!(rops.u16()? == 0, Fault(12));
                 Operation::Recipients { start }
             }
+            0x2b => Operation::OpenStream {
+                output: rops.byte()?,
+                tag: rops.u32()?,
+                mode: rops.byte()?,
+            },
+            0x2c => {
+                let count = rops.u16()?;
+                Operation::ReadStream {
+                    count: if count == 0xbabe {
+                        rops.u32()?
+                    } else {
+                        u32::from(count)
+                    },
+                }
+            }
+            0x2e => Operation::SeekStream {
+                origin: rops.byte()?,
+                offset: rops.u64()? as i64,
+            },
+            0x5e => Operation::StreamSize,
             7 => {
                 let size = rops.u16()?;
                 let unicode = rops.u16()? != 0;
@@ -497,7 +542,7 @@ async fn single(
         | Operation::AllProperties { size, unicode } => {
             let selected = object(context, handles, request)?.clone();
             let mut tx = app.pool.begin().await?;
-            let props = store::properties(
+            let mut props = store::properties(
                 &mut tx,
                 user,
                 &selected,
@@ -505,6 +550,16 @@ async fn single(
                 app.config.max_message_bytes,
             )
             .await?;
+            if matches!(selected, Object::Message { .. }) {
+                if let Operation::Properties { tags, .. } = &request.op {
+                    // Best body must fit a body type the client requested.
+                    if tags.iter().any(|tag| tag >> 16 == 0x1000)
+                        && !tags.iter().any(|tag| tag >> 16 == 0x1013)
+                    {
+                        props.put(0x1016, properties::Value::Int(1));
+                    }
+                }
+            }
             let codepage = if let Object::Message { codepage, .. } = selected {
                 codepage
             } else {
@@ -635,6 +690,85 @@ async fn single(
             out.byte(count)?;
             out.raw(&rows.finish())?;
             tx.commit().await?;
+        }
+        Operation::OpenStream { output, tag, mode } => {
+            let Object::Message {
+                folder,
+                id,
+                codepage,
+                ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            ensure!(*mode == 0, Failure(0x80040102));
+            let data = streams::open(app, user, folder, id, *tag, codepage).await?;
+            out.u32(u32::try_from(data.length).map_err(|_| CoreError::Quota)?)?;
+            handles[*output as usize] = context.allocate(Object::Stream {
+                logon: request.logon,
+                folder,
+                message: id,
+                data,
+                position: 0,
+            })?;
+        }
+        Operation::ReadStream { .. } | Operation::SeekStream { .. } | Operation::StreamSize => {
+            let Object::Stream {
+                folder,
+                message,
+                data,
+                position,
+                ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            let mut tx = app.pool.begin().await?;
+            ensure!(
+                messages::exists(&mut tx, user.id, folder, message).await?,
+                CoreError::NotFound
+            );
+            tx.commit().await?;
+            let next = match &request.op {
+                Operation::ReadStream { count } => {
+                    ensure!(*count <= 0x80000000, Failure(0x80070057));
+                    let bytes = data
+                        .read(
+                            app,
+                            position,
+                            (*count as usize).min(out.remaining().saturating_sub(2)),
+                        )
+                        .await?;
+                    out.u16(bytes.len() as u16)?;
+                    out.raw(&bytes)?;
+                    position
+                        .checked_add(bytes.len() as u64)
+                        .ok_or(Failure(0x80070057))?
+                }
+                Operation::SeekStream { origin, offset } => {
+                    let base = match origin {
+                        0 => 0,
+                        1 => position,
+                        2 => data.length,
+                        _ => return Err(Failure(0x80070057).into()),
+                    };
+                    let desired = i128::from(base) + i128::from(*offset);
+                    let next = u64::try_from(desired).map_err(|_| Failure(0x80070057))?;
+                    out.u64(next)?;
+                    next
+                }
+                Operation::StreamSize => {
+                    out.u32(data.length as u32)?;
+                    position
+                }
+                _ => unreachable!(),
+            };
+            let Some(Object::Stream { position, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            else {
+                unreachable!();
+            };
+            *position = next;
         }
         Operation::Columns { flags, tags } => {
             ensure!(*flags & !1 == 0, Failure(0x80070057));

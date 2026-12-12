@@ -60,6 +60,9 @@ The MAPI/HTTP development adapter has native binary framing, DIRECT2 decoding,
 authenticated mailbox and address-book context lifecycles, private mailbox logon,
 stable folder IDs, receive-folder lookup, store/folder/message property reads,
 hierarchy and mail contents tables, message opening and recipient reads.
+Read-only property streams support plain/HTML bodies, transport headers and
+large metadata, with byte reads, size queries and signed-offset seeking. Body
+format discovery follows the best-body properties; decoded HTML uses UTF-8.
 Independent TLS checks cover account and credential isolation, native JMAP
 messages, Unicode recipients, typed property errors, response limits, live read
 flags, forward/backward paging and deletion between pages. Contents projections
@@ -71,8 +74,16 @@ An Execute batch has a 30-second deadline in addition to the database deadlines.
 Canceled or incomplete operations invalidate their context, including when an
 outer HTTP timeout interrupts a batch after some handles have been allocated.
 A client must establish a fresh context after such a failure.
+Retained stream data uses anonymous files created with mode `0600`, reclaimed
+when handles or contexts are released. Limits apply across all contexts: 32 files
+and 256 MiB per account, 256 files and 512 MiB server-wide. Admission precedes
+writes; a shared reader retains the same quota until its file is closed. Reads
+also verify that the source mailbox view still exists. MIME work keeps its CPU
+and transfer permits through cancellation. Body-format hints live outside the
+large search index; legacy metadata is rebuilt without changing message IDs,
+UIDs or synchronization state.
 
-Message bodies and attachments, mail mutations and delivery, address-book queries,
+Attachments, write streams, mail mutations and delivery, address-book queries,
 notifications and synchronization are still unfinished.
 EWS calendar/contact operations also remain unfinished. The original v0.0.1 scope
 still includes these paths.

@@ -60,7 +60,7 @@ const CP1252: &[char; 32] = &[
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
-fn windows_1252(character: char) -> u8 {
+pub(super) fn windows_1252(character: char) -> u8 {
     match character as u32 {
         value @ (0..=127 | 160..=255) => value as u8,
         _ => CP1252
@@ -77,7 +77,7 @@ impl Properties {
         self.0
             .insert(((id as u32) << 16) | value.kind() as u32, value);
     }
-    fn value(&self, tag: u32, unicode: bool) -> Option<(u16, &Value)> {
+    pub fn value(&self, tag: u32, unicode: bool) -> Option<(u16, &Value)> {
         let kind = tag as u16;
         let id = tag & 0xffff0000;
         if kind == 0 {

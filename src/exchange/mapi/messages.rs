@@ -26,13 +26,14 @@ pub(super) struct Message {
     modified_at: DateTime<Utc>,
     message_id: Option<String>,
     has_attachment: bool,
+    pub has_html: bool,
     flags: Vec<String>,
     modseq: i64,
 }
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,COALESCE(c.created_at,m.received_at) modified_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,mm.flags,mm.modseq FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id LEFT JOIN changes c ON c.seq=m.change_seq AND c.owner_id=m.owner_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,COALESCE(c.created_at,m.received_at) modified_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,mm.modseq FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id LEFT JOIN changes c ON c.seq=m.change_seq AND c.owner_id=m.owner_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -42,6 +43,18 @@ pub(super) async fn mailbox(
     let counter = identifiers::counter(folder).map_err(|_| CoreError::NotFound)?;
     Ok(sqlx::query_scalar("SELECT x.source_id FROM exchange_objects x JOIN mailboxes m ON m.owner_id=x.owner_id AND m.id=x.source_id WHERE x.owner_id=$1 AND x.id=$2 AND x.kind='folder' AND NOT x.deleted")
         .bind(owner).bind(counter).fetch_optional(&mut **tx).await?)
+}
+pub(super) async fn exists(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    folder: u64,
+    mid: u64,
+) -> Result<bool> {
+    let (Ok(folder), Ok(mid)) = (identifiers::counter(folder), identifiers::counter(mid)) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailbox_messages mm JOIN exchange_objects x ON x.owner_id=mm.owner_id AND x.source_id=mm.mailbox_id AND x.kind='folder' WHERE mm.owner_id=$1 AND x.id=$2 AND mm.mapi_id=$3 AND NOT x.deleted)")
+        .bind(owner).bind(folder).bind(mid).fetch_one(&mut **tx).await?)
 }
 pub(super) async fn batch(
     tx: &mut Transaction<'_, Postgres>,
@@ -124,6 +137,18 @@ fn text(props: &mut Properties, id: u16, value: &Option<String>) {
     );
 }
 impl Message {
+    /// Full metadata is loaded only for a property reopened as a stream. The
+    /// bounded table/read projection must never become silent truncation.
+    pub async fn expand(&mut self, tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<()> {
+        let (subject,from,headers,preview,id):(String,String,Json,String,String)=sqlx::query_as("SELECT subject,from_address,headers,preview,message_id FROM messages WHERE owner_id=$1 AND id=$2")
+            .bind(owner).bind(self.id).fetch_optional(&mut **tx).await?.ok_or(CoreError::NotFound)?;
+        self.subject = Some(subject);
+        self.from_address = Some(from);
+        self.headers = Some(headers);
+        self.preview = Some(preview);
+        self.message_id = Some(id);
+        Ok(())
+    }
     pub fn subjects(&self) -> Option<(String, &str)> {
         self.subject.as_deref().map(split_subject)
     }
@@ -175,6 +200,16 @@ impl Message {
         );
         props.put(0x0e08, Value::Long(self.size.max(0) as u64));
         props.put(0x0e1b, Value::Bool(self.has_attachment));
+        // Large bodies are read through bounded streams, not materialized in
+        // every property row or mailbox table projection.
+        props.put(0x1000, Value::TooLarge(0x1f));
+        props.put(0x007d, Value::TooLarge(0x1f));
+        if self.has_html {
+            props.put(0x1013, Value::TooLarge(0x102));
+        }
+        props.put(0x0e1f, Value::Bool(false));
+        props.put(0x1016, Value::Int(if self.has_html { 3 } else { 1 }));
+        props.put(0x3fde, Value::Int(65001));
         props.put(0x0e06, Value::Time(filetime(self.received_at)));
         props.put(
             0x0039,
@@ -305,7 +340,7 @@ impl Message {
 
 /// MS-OXCMAIL 2.2.3.2.6.1 recognizes one short prefix, rather than the
 /// more aggressive list/forward markers used by mail threading algorithms.
-fn split_subject(subject: &str) -> (String, &str) {
+pub(super) fn split_subject(subject: &str) -> (String, &str) {
     for (count, (index, character)) in subject.char_indices().take(4).enumerate() {
         if character == ':' {
             if count > 0 {

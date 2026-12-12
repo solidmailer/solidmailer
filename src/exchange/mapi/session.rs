@@ -48,6 +48,13 @@ pub(super) enum Object {
         codepage: u32,
         writable: bool,
     },
+    Stream {
+        logon: u8,
+        folder: u64,
+        message: u64,
+        data: Arc<super::streams::Buffer>,
+        position: u64,
+    },
     Table {
         logon: u8,
         rows: Arc<super::tables::Snapshot>,
@@ -62,6 +69,7 @@ impl Object {
             Self::Store { logon }
             | Self::Folder { logon, .. }
             | Self::Message { logon, .. }
+            | Self::Stream { logon, .. }
             | Self::Table { logon, .. } => *logon,
         }
     }
@@ -143,12 +151,14 @@ impl Drop for Operation {
 pub(crate) struct Registry {
     started: Instant,
     sessions: Mutex<HashMap<[u8; 32], Arc<Session>>>,
+    pub streams: super::streams::Budgets,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
             started: Instant::now(),
             sessions: Mutex::new(HashMap::new()),
+            streams: super::streams::Budgets::default(),
         }
     }
 }
@@ -162,6 +172,18 @@ fn digest(token: &str) -> Result<[u8; 32]> {
     Ok(Sha256::digest(token.as_bytes()).into())
 }
 impl Registry {
+    pub fn collect(&self) -> Result<()> {
+        let now = self.started.elapsed().as_secs();
+        self.sessions
+            .lock()
+            .map_err(|_| Fault(1))?
+            .retain(|_, session| {
+                session.expires.load(Ordering::Acquire) > now
+                    && now.saturating_sub(session.created) < LIFETIME
+                    && !session.invalid.load(Ordering::Acquire)
+            });
+        Ok(())
+    }
     pub(super) fn create(
         &self,
         owner: Uuid,
