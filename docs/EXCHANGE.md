@@ -133,8 +133,8 @@ captured message's read flag takes precedence over an older queued read change.
 Only delivered content versions advance Seen state; compaction stays below the
 captured ceiling so a later body cannot hide an earlier post-capture append.
 NoDeletions and IgnoreNoLonger retain the corresponding Given IDs. Associated
-message storage, typed calendar/contact contents and conflict-preserving resolution
-remain release work; a populated DAV folder is not reported as an empty mail
+message storage and typed calendar/contact contents remain release work; a
+populated DAV folder is not reported as an empty mail
 folder. The existing empty associated-message set retains uploaded FAI state.
 
 Native upload collectors accept chunked Seen/FAI/Read state and retain independent
@@ -145,9 +145,16 @@ neither live MIME nor its reserved ID. Save rechecks predecessor history, preser
 folder memberships, clears old client properties and subobjects, and commits the
 message, foreign change key and collector acknowledgement together. Duplicate
 changes are ignored; FailOnConflict rejects incompatible history without losing
-the private edit. The path that retains both conflicting versions remains unfinished
-and explicitly refuses Save. Hierarchy uploads, import moves/deletes, associated
-messages and destination FastTransfer uploads also remain release work.
+the private edit. With FailOnConflict clear, a conflict note retains each original
+as an embedded message and copies the temporary winner's contents and subobjects.
+Exact modification time determines the winner, followed by wire GUID bytes and
+the incoming version on an exact tie. The note merges all predecessor history;
+ICS transfers each original version with its own history instead of the wrapper.
+The collector leaves that result unseen so the client can download the alternates.
+Repeated conflicts flatten the originals and discard only dominated versions.
+A direct message edit resolves the note and preserves the merged lineage.
+Hierarchy uploads, import moves/deletes, associated messages and destination
+FastTransfer uploads also remain release work.
 
 Offline ID reservations publish contiguous ranges from the shared allocator only
 after committing their sequence boundary and account/replica-bound free ledger.

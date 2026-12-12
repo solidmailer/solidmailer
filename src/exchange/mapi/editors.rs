@@ -300,6 +300,9 @@ impl Editor {
     pub fn record_id(&self) -> Uuid {
         self.id
     }
+    pub fn identity(&self) -> identifiers::Identity {
+        self.identity
+    }
     pub fn active_stream(&self, tag: u32) -> Result<Option<Arc<streams::Editable>>> {
         let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
         Ok(state
@@ -634,6 +637,12 @@ impl Editor {
                 state.streams.clone(),
             )
         };
+        if import
+            .as_ref()
+            .is_some_and(|import| import.flags & 0x40 == 0)
+        {
+            super::attachment_state::Set::initialize(self, app, user).await?;
+        }
         let transfer = app
             .transfer_slots
             .clone()
@@ -693,6 +702,7 @@ impl Editor {
         } else {
             None
         };
+        let mut conflict = None;
         if let Some(import) = &import {
             if let Some(current) = &current {
                 let props = current.properties(user.into())?;
@@ -707,12 +717,10 @@ impl Editor {
                 {
                     super::origin::Relation::Ignore => return Err(Failure(0x80040801).into()),
                     super::origin::Relation::Conflict => {
-                        return Err(Failure(if import.flags & 0x40 != 0 {
-                            0x80040802
-                        } else {
-                            0x80040102
-                        })
-                        .into());
+                        ensure!(import.flags & 0x40 == 0, Failure(0x80040802));
+                        conflict = Some(
+                            super::conflicts::capture(app, &mut tx, user, self, current).await?,
+                        );
                     }
                     super::origin::Relation::Supersedes => {}
                 }
@@ -881,7 +889,7 @@ impl Editor {
             .keys()
             .map(|id| Uuid::parse_str(id))
             .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        let flags = interop::flags(&value["keywords"])?;
+        let mut flags = interop::flags(&value["keywords"])?;
         let received = value["receivedAt"]
             .as_str()
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
@@ -892,11 +900,32 @@ impl Editor {
         } else {
             interop::compose_held(app, &mut tx, user, &value, hold.clone()).await?
         };
-        let (raw, ready) = if let Some(plan) = &attachment_plan {
+        let (raw, mut ready) = if let Some(plan) = &attachment_plan {
             let (raw, ready) = plan
                 .inspect(self, app, raw, attachment_order, hold.clone())
                 .await?;
             (raw, Some(ready))
+        } else {
+            (raw, None)
+        };
+        let (raw, resolution) = if let Some(captured) = conflict {
+            let incoming = super::conflicts::Incoming {
+                raw,
+                import: import.as_ref().expect("conflicting import").clone(),
+                ready: ready.take(),
+                recipients: recipient_rows.clone(),
+                senders: sender_links,
+                values: values.clone(),
+                flags: flags.clone(),
+            };
+            let mut resolution =
+                super::conflicts::prepare(app, self, captured, incoming, hold.clone()).await?;
+            flags = resolution.flags.clone();
+            ready = resolution.ready.take();
+            (
+                resolution.raw.take().expect("prepared conflict MIME"),
+                Some(resolution),
+            )
         } else {
             (raw, None)
         };
@@ -938,22 +967,34 @@ impl Editor {
         .fetch_one(&mut *tx)
         .await?;
         if let Some(import) = &import {
-            let origin = import.header.stored(user.sync_id, version)?;
-            sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties,modified_at) SELECT owner_id,'message',id,id,change_seq,jsonb_build_object('mapiSync',$3::jsonb),$4 FROM messages WHERE owner_id=$1 AND id=$2 ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=(exchange_objects.properties-ARRAY['mapiRecipients','mapiAttachments','mapiSenders','mapiTransport','mapiProperties'])||EXCLUDED.properties,modified_at=EXCLUDED.modified_at,change_seq=EXCLUDED.change_seq,deleted=false").bind(user.id).bind(id).bind(origin).bind(import.header.modified).execute(&mut *tx).await?;
+            let (metadata, modified) = if let Some(resolution) = &resolution {
+                (
+                    resolution.stored(version, blob)?,
+                    resolution.winner.modified_at()?,
+                )
+            } else {
+                (
+                    json!({"mapiSync":import.header.stored(user.sync_id, version)?}),
+                    import.header.modified,
+                )
+            };
+            sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties,modified_at) SELECT owner_id,'message',id,id,change_seq,$3::jsonb,$4 FROM messages WHERE owner_id=$1 AND id=$2 ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=(exchange_objects.properties-ARRAY['mapiRecipients','mapiAttachments','mapiSenders','mapiTransport','mapiProperties','mapiConflicts'])||EXCLUDED.properties,modified_at=EXCLUDED.modified_at,change_seq=EXCLUDED.change_seq,deleted=false").bind(user.id).bind(id).bind(metadata).bind(modified).execute(&mut *tx).await?;
             sqlx::query("UPDATE messages SET mapi_modified_at=$3,mapi_modified_ticks=$4 WHERE owner_id=$1 AND id=$2")
                 .bind(user.id)
                 .bind(id)
-                .bind(import.header.modified)
-                .bind(messages::filetime(import.header.modified) as i64)
+                .bind(modified)
+                .bind(messages::filetime(modified) as i64)
                 .execute(&mut *tx)
                 .await?;
         }
-        if recipient_changed {
+        if recipient_changed && resolution.is_none() {
             recipient_rows.save(&mut tx, user.id, id).await?;
         }
-        super::submission::persist(&mut tx, user.into(), id, &values).await?;
-        if let Some(links) = sender_links {
-            super::senders::persist(&mut tx, user.id, id, links).await?;
+        if resolution.is_none() {
+            super::submission::persist(&mut tx, user.into(), id, &values).await?;
+            if let Some(links) = sender_links {
+                super::senders::persist(&mut tx, user.id, id, links).await?;
+            }
         }
         if let Some(ready) = &ready {
             ready.persist(&mut tx, user.id, id, blob).await?;
@@ -976,7 +1017,7 @@ impl Editor {
             Some(
                 import
                     .collector
-                    .acknowledge(app, user, version, read)
+                    .acknowledge(app, user, resolution.is_none().then_some(version), read)
                     .await?,
             )
         } else {
@@ -988,7 +1029,11 @@ impl Editor {
             import.collector.commit(uploaded);
         }
         if let Some(ready) = ready {
-            self.attachments.commit(ready, blob)?;
+            if resolution.is_some() {
+                self.attachments.commit_conflict(ready, blob)?;
+            } else {
+                self.attachments.commit(ready, blob)?;
+            }
         }
         let saved = Saved {
             mid: self.mid,

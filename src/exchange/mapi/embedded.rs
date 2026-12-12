@@ -32,7 +32,7 @@ pub(super) async fn open(
                 message: nested.id(),
                 ..source
             };
-            Ok((source, root.embedded(nested, 0)))
+            Ok((source, root.embedded(nested, 0)?))
         })
         .await?;
     // Serialize resource admission with account writes, then recheck the root
@@ -56,7 +56,9 @@ pub(super) async fn open(
         sqlx::query_scalar("INSERT INTO mapi_embedded_messages(owner_id,root_mid,blob_id,message_index) VALUES($1,$2,$3,$4) RETURNING mapi_id")
             .bind(user.id).bind(root).bind(source.blob).bind(source.message as i32).fetch_one(&mut *tx).await?
     };
-    item.change_number = item.counter;
+    if !item.is_conflict_version() {
+        item.change_number = item.counter;
+    }
     tx.commit().await?;
     Ok((source, item))
 }
@@ -75,7 +77,7 @@ pub(super) async fn properties(
             root.embedded(
                 attachments::message(&parsed, source)?,
                 identifiers::counter(mid)?,
-            )
+            )?
             .embedded_properties(identity, writable)
         })
         .await
@@ -96,7 +98,7 @@ pub(super) async fn recipients(
             let item = root.embedded(
                 attachments::message(&parsed, source)?,
                 identifiers::counter(mid)?,
-            );
+            )?;
             let mut rows = Writer::new(maximum.saturating_sub(1));
             let count = item.recipient_rows(start as usize, true, codepage, &mut rows)?;
             ensure!(
@@ -123,7 +125,7 @@ pub(super) async fn reload(
             let item = root.embedded(
                 attachments::message(&parsed, source)?,
                 identifiers::counter(mid)?,
-            );
+            )?;
             let mut writer = Writer::new(maximum);
             let columns = item.opening(codepage, &mut writer)?;
             Ok((columns, writer.finish()))

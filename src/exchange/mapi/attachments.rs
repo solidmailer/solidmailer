@@ -333,6 +333,42 @@ pub(super) async fn properties(
 ) -> Result<Properties> {
     properties_number(app, user, source, number, number, writable).await
 }
+pub(super) fn decorate(
+    props: &mut Properties,
+    root: &messages::Message,
+    source: Source,
+    number: u32,
+    ordinal: u32,
+    part: MessagePart<'_>,
+    record_root: Uuid,
+    metadata: Option<&serde_json::Value>,
+) -> Result<()> {
+    let version = root.attachment_metadata(source.message)?;
+    let (record_root, metadata, modified) = match &version {
+        Some((record, metadata, modified)) => (*record, Some(metadata), *modified),
+        None => (
+            record_root,
+            metadata.filter(|_| source.message == 0),
+            messages::filetime(root.modified_at),
+        ),
+    };
+    props.put(
+        0x0ff9,
+        Value::Binary(record_key(
+            record_root,
+            if version.is_some() { 0 } else { source.message },
+            number,
+        )),
+    );
+    props.put(0x3007, Value::Time(messages::filetime(root.received_at)));
+    props.put(0x3008, Value::Time(modified));
+    super::attachment_state::apply_stored(props, metadata, ordinal, part, source.blob)?;
+    props.put(
+        0x666c,
+        Value::Bool(root.conflict_attachment(source.message, ordinal)?),
+    );
+    Ok(())
+}
 pub(super) async fn properties_number(
     app: &App,
     user: &User,
@@ -348,18 +384,15 @@ pub(super) async fn properties_number(
             let parsed = crate::mail::parsed(raw)?;
             let part = part(message(&parsed, source)?, ordinal)?;
             let mut props = project(source, number, part, writable)?;
-            props.put(
-                0x0ff9,
-                Value::Binary(record_key(record_root, source.message, number)),
-            );
-            props.put(0x3007, Value::Time(messages::filetime(root.received_at)));
-            props.put(0x3008, Value::Time(messages::filetime(root.modified_at)));
-            super::attachment_state::apply_stored(
+            decorate(
                 &mut props,
-                metadata.as_ref().filter(|_| source.message == 0),
+                root,
+                source,
+                number,
                 ordinal,
                 part,
-                source.blob,
+                record_root,
+                metadata.as_ref(),
             )?;
             Ok(props)
         })
@@ -407,18 +440,15 @@ pub(super) async fn query(
                     cursor
                 };
                 let mut props = project(source, index as u32, parts[index], writable)?;
-                props.put(0x3007, Value::Time(messages::filetime(root.received_at)));
-                props.put(0x3008, Value::Time(messages::filetime(root.modified_at)));
-                props.put(
-                    0x0ff9,
-                    Value::Binary(record_key(record_root, source.message, index as u32)),
-                );
-                super::attachment_state::apply_stored(
+                decorate(
                     &mut props,
-                    metadata.as_ref().filter(|_| source.message == 0),
+                    root,
+                    source,
+                    index as u32,
                     index as u32,
                     parts[index],
-                    source.blob,
+                    record_root,
+                    metadata.as_ref(),
                 )?;
                 let bytes = props.row(&columns, unicode, codepage, 0, rows.remaining())?;
                 sizes.push(bytes.len());

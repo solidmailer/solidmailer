@@ -18,7 +18,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use uuid::Uuid;
@@ -62,10 +62,21 @@ struct State {
 pub(super) struct Set {
     state: Mutex<State>,
     leases: AtomicUsize,
+    epoch: AtomicU64,
 }
 pub(super) struct Lease {
     pub root: Arc<Editor>,
     _token: Arc<Token>,
+    epoch: u64,
+}
+impl Lease {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.epoch == self.root.attachments.epoch.load(Ordering::Acquire),
+            Failure(0x80040109)
+        );
+        Ok(())
+    }
 }
 struct Token {
     created: u64,
@@ -111,10 +122,28 @@ impl Set {
             .resize(size)?;
         Ok(())
     }
+    pub fn commit_conflict(&self, ready: Ready, blob: Uuid) -> Result<()> {
+        // The temporary winning message can have a completely different
+        // attachment layout. Old child editors must never retarget by ordinal.
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.commit(ready, blob)?;
+        let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        state.next = state.base.len() as u32;
+        state.reserved.clear();
+        state.revisions.clear();
+        let bytes = state_bytes(&state);
+        state
+            .memory
+            .as_mut()
+            .expect("initialized attachments")
+            .resize(bytes)?;
+        Ok(())
+    }
     pub fn lease(root: &Arc<Editor>) -> Lease {
         root.attachments.leases.fetch_add(1, Ordering::AcqRel);
         Lease {
             root: root.clone(),
+            epoch: root.attachments.epoch.load(Ordering::Acquire),
             _token: Arc::new(Token {
                 created: super::messages::filetime(chrono::Utc::now()),
             }),
@@ -354,6 +383,10 @@ impl Set {
                         for (id, value) in extras {
                             props.put(id, value);
                         }
+                        props.put(
+                            0x666c,
+                            Value::Bool(item.conflict_attachment(source.message, ordinal)?),
+                        );
                         props
                     }
                 };
@@ -699,6 +732,26 @@ impl Plan {
     }
 }
 impl Ready {
+    pub fn stored(&self, blob: Uuid) -> Json {
+        let rows = self.base.iter().map(|base| json!({"hash":base.fingerprint,"record":hex::encode(&base.record),"values":base.extras})).collect::<Vec<_>>();
+        json!({"version":1,"blob":blob,"items":rows})
+    }
+    pub fn conflict(
+        root: &Arc<Editor>,
+        raw: &[u8],
+        record: Uuid,
+        stored: Option<&Json>,
+        records: &[(u32, Vec<u8>)],
+    ) -> Result<Self> {
+        let mut base = inspect(raw, Uuid::nil(), record, stored)?;
+        for (number, record) in records {
+            base.get_mut(*number as usize)
+                .ok_or(Failure(0x8004011b))?
+                .record = record.clone();
+        }
+        reserve_layout(root, &base)?;
+        Ok(Self { base })
+    }
     pub async fn persist(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -706,12 +759,7 @@ impl Ready {
         id: Uuid,
         blob: Uuid,
     ) -> Result<()> {
-        let rows = self
-            .base
-            .iter()
-            .map(|base| json!({"hash":base.fingerprint,"record":hex::encode(&base.record),"values":base.extras}))
-            .collect::<Vec<_>>();
-        let value = json!({"version":1,"blob":blob,"items":rows});
+        let value = self.stored(blob);
         sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT owner_id,'message',id,id,change_seq,jsonb_build_object('mapiAttachments',$3::jsonb) FROM messages WHERE owner_id=$1 AND id=$2 ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=exchange_objects.properties||EXCLUDED.properties").bind(owner).bind(id).bind(value).execute(&mut **tx).await?;
         Ok(())
     }
@@ -890,11 +938,13 @@ impl Attachment {
         }))
     }
     pub async fn validate(&self, app: &App, user: &User) -> Result<()> {
+        self.lease.validate()?;
         self.lease.root.validate(app, user).await?;
         Set::entry(&self.lease.root, self.number)?;
         Ok(())
     }
     pub fn writable(&self) -> Result<bool> {
+        self.lease.validate()?;
         Ok(self.lease.root.writable()?
             && self
                 .state

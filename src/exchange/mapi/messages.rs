@@ -7,7 +7,7 @@ use super::{
 };
 use crate::core::CoreError;
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value as Json;
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -40,7 +40,7 @@ pub(super) struct Message {
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,(SELECT jsonb_build_object('options',x.properties->'mapiTransport','senders',x.properties->'mapiSenders','sync',x.properties->'mapiSync','submission',(x.properties->'mapiSubmission')||jsonb_build_object('pending',EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(x.properties#>'{mapiSubmission,jobs}')='array' THEN x.properties#>'{mapiSubmission,jobs}' ELSE '[]'::jsonb END) j(id) JOIN queue q ON q.id=CASE WHEN j.id ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' THEN j.id::uuid ELSE NULL END WHERE q.owner_id=m.owner_id AND q.status='pending'))) FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) native_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_modified_ticks modified_ticks,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number,mm.mapi_read_number read_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,(SELECT jsonb_build_object('options',x.properties->'mapiTransport','senders',x.properties->'mapiSenders','sync',x.properties->'mapiSync','conflicts',CASE WHEN $6>=1048576 THEN x.properties->'mapiConflicts' ELSE jsonb_build_object('version',x.properties#>'{mapiConflicts,version}','counter',x.properties#>'{mapiConflicts,counter}') END,'submission',(x.properties->'mapiSubmission')||jsonb_build_object('pending',EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(x.properties#>'{mapiSubmission,jobs}')='array' THEN x.properties#>'{mapiSubmission,jobs}' ELSE '[]'::jsonb END) j(id) JOIN queue q ON q.id=CASE WHEN j.id ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' THEN j.id::uuid ELSE NULL END WHERE q.owner_id=m.owner_id AND q.status='pending'))) FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) native_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_modified_ticks modified_ticks,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number,mm.mapi_read_number read_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -187,8 +187,41 @@ fn text(props: &mut Properties, id: u16, value: &Option<String>) {
     );
 }
 impl Message {
-    pub fn embedded(&self, message: mail_parser::MessageRef<'_>, counter: i64) -> Self {
-        Self {
+    pub fn flags(&self) -> &[String] {
+        &self.flags
+    }
+    pub fn conflict_manifest(&self) -> Result<Option<super::conflicts::Manifest>> {
+        super::conflicts::Manifest::parse(
+            self.native_state.as_ref().and_then(|v| v.get("conflicts")),
+            self.change_number,
+        )
+    }
+    pub fn conflict_attachment(&self, parent: u32, number: u32) -> Result<bool> {
+        Ok(parent == 0
+            && self
+                .conflict_manifest()?
+                .is_some_and(|m| m.versions.iter().any(|v| v.attachment == number)))
+    }
+    pub fn attachment_metadata(&self, message: u32) -> Result<Option<(Uuid, Json, u64)>> {
+        let Some(manifest) = self.conflict_manifest()? else {
+            return Ok(None);
+        };
+        let Some(version) = manifest.versions.into_iter().find(|v| v.message == message) else {
+            return Ok(None);
+        };
+        let mut metadata = version.metadata["mapiAttachments"].clone();
+        if metadata.is_object() {
+            metadata["blob"] = self.blob_id.to_string().into();
+        }
+        Ok(Some((version.record, metadata, version.modified)))
+    }
+    pub fn is_conflict_version(&self) -> bool {
+        self.native_state
+            .as_ref()
+            .is_some_and(|v| v["variant"] == true)
+    }
+    pub fn embedded(&self, message: mail_parser::MessageRef<'_>, counter: i64) -> Result<Self> {
+        let mut item = Self {
             id: self.id,
             blob_id: self.blob_id,
             counter,
@@ -234,7 +267,31 @@ impl Message {
             flags: Vec::new(),
             change_number: counter,
             read_number: self.read_number,
+        };
+        if let Some(version) = self
+            .conflict_manifest()?
+            .and_then(|m| m.versions.into_iter().find(|v| v.message == message.id()))
+        {
+            item.recipient_state = Some(version.metadata["mapiRecipients"].clone());
+            item.native_state = Some(
+                serde_json::json!({"variant":true,"options":version.metadata["mapiTransport"],"senders":version.metadata["mapiSenders"],"sync":version.origin(version.change)}),
+            );
+            item.change_number = version.change;
+            item.modified_ticks = Some(i64::try_from(version.modified)?);
+            item.modified_at = Utc
+                .timestamp_opt(
+                    (version.modified / 10000000) as i64 - 11644473600,
+                    ((version.modified % 10000000) * 100) as u32,
+                )
+                .single()
+                .ok_or(CoreError::Invalid("invalid conflict timestamp".into()))?;
+            item.flags = version.flags;
+            item.flags.retain(|flag| flag != "\\Seen");
+            if self.flags.iter().any(|flag| flag == "\\Seen") {
+                item.flags.push("\\Seen".into());
+            }
         }
+        Ok(item)
     }
     pub fn embedded_properties(
         &self,
@@ -335,7 +392,19 @@ impl Message {
             ),
         );
         props.put(0x0e69, Value::Bool(seen));
-        props.put(0x0e17, Value::Int(0));
+        props.put(
+            0x0e17,
+            Value::Int(
+                if super::conflicts::Manifest::active(
+                    self.native_state.as_ref().and_then(|v| v.get("conflicts")),
+                    self.change_number,
+                ) {
+                    0x800
+                } else {
+                    0
+                },
+            ),
+        );
         props.put(
             0x0e08,
             Value::Int(self.size.clamp(0, u32::MAX as i64) as u32),

@@ -16,6 +16,8 @@ struct Record {
     received: DateTime<Utc>,
     modified: DateTime<Utc>,
     modified_ticks: Option<i64>,
+    transfer_count: i32,
+    transfer_size: i64,
 }
 impl Record {
     fn properties(&self) -> Properties {
@@ -120,8 +122,8 @@ impl Plan {
             .map(|index| initial[*index].value.storage_bytes())
             .sum::<usize>();
         let work =
-            account.reserve(8 * 1024 * 1024 + count as usize * 352 + states.saturating_mul(4))?;
-        let records:Vec<Record>=sqlx::query_as("SELECT mm.mapi_id id,m.mapi_change_number cn,mm.mapi_read_number rcn,m.size,'\\Seen'=ANY(mm.flags) seen,(CASE WHEN '\\Seen'=ANY(mm.flags) THEN 1 ELSE 0 END+CASE WHEN '\\Draft'=ANY(mm.flags) THEN 8 ELSE 0 END+CASE WHEN b.has_attachment THEN 16 ELSE 0 END)::bigint flags,m.received_at received,m.mapi_modified_at modified,m.mapi_modified_ticks modified_ticks FROM mailbox_messages mm JOIN messages m ON m.owner_id=mm.owner_id AND m.id=mm.message_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2 ORDER BY mm.mapi_id LIMIT 100001").bind(user.id).bind(mailbox).fetch_all(&mut *tx).await?;
+            account.reserve(8 * 1024 * 1024 + count as usize * 384 + states.saturating_mul(4))?;
+        let records:Vec<Record>=sqlx::query_as("SELECT mm.mapi_id id,m.mapi_change_number cn,mm.mapi_read_number rcn,m.size,'\\Seen'=ANY(mm.flags) seen,(CASE WHEN '\\Seen'=ANY(mm.flags) THEN 1 ELSE 0 END+CASE WHEN '\\Draft'=ANY(mm.flags) THEN 8 ELSE 0 END+CASE WHEN b.has_attachment THEN 16 ELSE 0 END)::bigint flags,m.received_at received,m.mapi_modified_at modified,m.mapi_modified_ticks modified_ticks,CASE WHEN x.properties#>>'{mapiConflicts,counter}'=m.mapi_change_number::text THEN (x.properties#>>'{mapiConflicts,normal_count}')::integer ELSE 1 END transfer_count,CASE WHEN x.properties#>>'{mapiConflicts,counter}'=m.mapi_change_number::text THEN (x.properties#>>'{mapiConflicts,normal_size}')::bigint ELSE m.size END transfer_size FROM mailbox_messages mm JOIN messages m ON m.owner_id=mm.owner_id AND m.id=mm.message_id JOIN blob_mail_index b ON b.blob_id=m.blob_id LEFT JOIN exchange_objects x ON x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted WHERE mm.owner_id=$1 AND mm.mailbox_id=$2 ORDER BY mm.mapi_id LIMIT 100001").bind(user.id).bind(mailbox).fetch_all(&mut *tx).await?;
         ensure!(records.len() <= 100000, CoreError::Quota);
         tx.commit().await?;
         connection.complete = true;
@@ -230,12 +232,17 @@ impl Plan {
             return Ok(portion(2, self.progress(), Vec::new()));
         }
         if !self.started && self.configuration.flags & 0x8000 != 0 {
-            let count = self.rows.iter().filter(|row| self.changed(row)).count() as u32;
+            let count = self
+                .rows
+                .iter()
+                .filter(|row| self.changed(row))
+                .map(|row| row.record.transfer_count.clamp(1, 8) as u32)
+                .sum::<u32>();
             let size = self
                 .rows
                 .iter()
                 .filter(|row| self.changed(row))
-                .map(|row| row.record.size.max(0) as u64)
+                .map(|row| row.record.transfer_size.max(0) as u64)
                 .sum::<u64>();
             if self.prefix.is_none() {
                 self.prefix = Some(self.small(app, user, move |out| {

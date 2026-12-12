@@ -65,8 +65,7 @@ pub(super) async fn synchronize(
     let directory = app.config.data_dir.clone();
     loaded
         .run(move |raw, root| {
-            let mut props = root.properties(identity)?;
-            if !super::sync::matches(&configuration.restriction, &props)? {
+            if !super::sync::matches(&configuration.restriction, &root.properties(identity)?)? {
                 return Ok(None);
             }
             let parsed = crate::mail::parsed(raw)?;
@@ -77,51 +76,43 @@ pub(super) async fn synchronize(
                 configuration.options & !0x10,
                 codepage,
             )?;
-            let size = props
-                .value(0x0e080003, true)
-                .ok_or(CoreError::NotFound)?
-                .1
-                .clone();
-            if configuration.flags & 0x8000 != 0 {
-                out.marker(0x4075000b)?;
-                out.property(3, &size)?;
-                out.property(0xb, &Value::Bool(false))?;
+            if let Some(manifest) = root.conflict_manifest()? {
+                for version in manifest.versions {
+                    let nested = parsed
+                        .messages()
+                        .nth(version.message as usize)
+                        .ok_or(Failure(0x8004011b))?;
+                    let item = root.embedded(nested, root.counter)?;
+                    let mut render = Render {
+                        out: &mut out,
+                        identity,
+                        root: &item,
+                        record_root: version.record,
+                        metadata: version.metadata.get("mapiAttachments"),
+                        change_metadata: true,
+                    };
+                    render.synchronized(
+                        Source {
+                            message: 0,
+                            ..source
+                        },
+                        &item,
+                        nested,
+                        &configuration,
+                        mid,
+                    )?;
+                }
+            } else {
+                let mut render = Render {
+                    out: &mut out,
+                    identity,
+                    root,
+                    record_root,
+                    metadata: metadata.as_ref(),
+                    change_metadata: true,
+                };
+                render.synchronized(source, root, message, &configuration, mid)?;
             }
-            out.marker(0x40120003)?;
-            for tag in [0x65e00102, 0x30080040, 0x65e20102, 0x65e30102] {
-                out.property(tag, props.value(tag, true).ok_or(CoreError::NotFound)?.1)?;
-            }
-            out.property(0x67aa000b, &Value::Bool(false))?;
-            if configuration.extra & 1 != 0 {
-                out.property(0x674a0014, &Value::Long(mid))?;
-            }
-            if configuration.extra & 2 != 0 {
-                out.property(0x0e080003, &size)?;
-            }
-            if configuration.extra & 4 != 0 {
-                out.property(
-                    0x67a40014,
-                    &Value::Long(identifiers::short(root.change_number)?),
-                )?;
-            }
-            out.marker(0x40150003)?;
-            for id in [0x65e0, 0x3008, 0x65e2, 0x65e3] {
-                props.remove(id);
-            }
-            let selection = Selection {
-                include: configuration.flags & 0x80 != 0,
-                tags: configuration.tags,
-                children: true,
-            };
-            let mut render = Render {
-                out: &mut out,
-                identity,
-                root,
-                record_root,
-                metadata: metadata.as_ref(),
-                change_metadata: true,
-            };
-            render.message_properties(source, root, message, &selection, 0, props)?;
             Ok(Some((
                 finish(out, None, None)?,
                 Synchronized {
@@ -554,7 +545,7 @@ pub(super) async fn open(
                     } else {
                         let embedded;
                         let item = if let Some(mid) = embedded_mid {
-                            embedded = root.embedded(message, identifiers::counter(mid)?);
+                            embedded = root.embedded(message, identifiers::counter(mid)?)?;
                             &embedded
                         } else {
                             root
@@ -699,6 +690,54 @@ struct Render<'a, W, I> {
     change_metadata: bool,
 }
 impl<W: Write, I: Write> Render<'_, W, I> {
+    fn synchronized(
+        &mut self,
+        source: Source,
+        item: &messages::Message,
+        message: MessageRef<'_>,
+        configuration: &super::sync::Configuration,
+        mid: u64,
+    ) -> Result<()> {
+        let mut props = item.properties(self.identity)?;
+        let size = props
+            .value(0x0e080003, true)
+            .ok_or(CoreError::NotFound)?
+            .1
+            .clone();
+        if configuration.flags & 0x8000 != 0 {
+            self.out.marker(0x4075000b)?;
+            self.out.property(3, &size)?;
+            self.out.property(0xb, &Value::Bool(false))?;
+        }
+        self.out.marker(0x40120003)?;
+        for tag in [0x65e00102, 0x30080040, 0x65e20102, 0x65e30102] {
+            self.out
+                .property(tag, props.value(tag, true).ok_or(CoreError::NotFound)?.1)?;
+        }
+        self.out.property(0x67aa000b, &Value::Bool(false))?;
+        if configuration.extra & 1 != 0 {
+            self.out.property(0x674a0014, &Value::Long(mid))?;
+        }
+        if configuration.extra & 2 != 0 {
+            self.out.property(0x0e080003, &size)?;
+        }
+        if configuration.extra & 4 != 0 {
+            self.out.property(
+                0x67a40014,
+                &Value::Long(identifiers::short(item.change_number)?),
+            )?;
+        }
+        self.out.marker(0x40150003)?;
+        for id in [0x65e0, 0x3008, 0x65e2, 0x65e3] {
+            props.remove(id);
+        }
+        let selection = Selection {
+            include: configuration.flags & 0x80 != 0,
+            tags: configuration.tags.clone(),
+            children: true,
+        };
+        self.message_properties(source, item, message, &selection, 0, props)
+    }
     fn message(
         &mut self,
         source: Source,
@@ -821,28 +860,15 @@ impl<W: Write, I: Write> Render<'_, W, I> {
         child: bool,
     ) -> Result<()> {
         let mut props = attachments::project(source, number, part, false)?;
-        props.put(
-            0x0ff9,
-            Value::Binary(attachments::record_key(
-                self.record_root,
-                source.message,
-                number,
-            )),
-        );
-        props.put(
-            0x3007,
-            Value::Time(messages::filetime(self.root.received_at)),
-        );
-        props.put(
-            0x3008,
-            Value::Time(messages::filetime(self.root.modified_at)),
-        );
-        super::attachment_state::apply_stored(
+        attachments::decorate(
             &mut props,
-            self.metadata.filter(|_| source.message == 0),
+            self.root,
+            source,
+            number,
             number,
             part,
-            source.blob,
+            self.record_root,
+            self.metadata,
         )?;
         if child {
             self.out.marker(0x40000003)?;
@@ -871,7 +897,7 @@ impl<W: Write, I: Write> Render<'_, W, I> {
         };
         // Embedded identity is not transmittable; downloading does not allocate
         // a persistent native MID for every nested MIME message.
-        let item = self.root.embedded(nested, 1);
+        let item = self.root.embedded(nested, 1)?;
         self.message(source, &item, nested, &Selection::all(), depth + 1)?;
         self.out.marker(0x40020003)
     }

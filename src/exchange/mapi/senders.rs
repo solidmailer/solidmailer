@@ -148,6 +148,11 @@ pub(super) struct Links {
     from: Option<Uuid>,
     actual: Option<Uuid>,
 }
+impl Links {
+    pub fn stored(self, headers: &Json) -> Json {
+        json!({"hash":fingerprint(headers),"from":self.from,"actual":self.actual})
+    }
+}
 fn address<'a>(headers: &'a Json, key: &str) -> Option<&'a str> {
     headers[key].as_array()?.first()?["email"].as_str()
 }
@@ -347,7 +352,7 @@ pub(super) async fn persist(
             .bind(id)
             .fetch_one(&mut **tx)
             .await?;
-    let stored = json!({"hash":fingerprint(&headers),"from":links.from,"actual":links.actual});
+    let stored = links.stored(&headers);
     sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT owner_id,'message',id,id,change_seq,jsonb_build_object('mapiSenders',$3::jsonb) FROM messages WHERE owner_id=$1 AND id=$2 ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=exchange_objects.properties||EXCLUDED.properties").bind(owner).bind(id).bind(stored).execute(&mut **tx).await?;
     Ok(())
 }

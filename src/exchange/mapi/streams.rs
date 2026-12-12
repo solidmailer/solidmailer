@@ -1099,7 +1099,7 @@ pub(super) async fn embedded(
         .run(move |raw, root| {
             let parsed = crate::mail::parsed(raw)?;
             let message = super::attachments::message(&parsed, source)?;
-            let item = root.embedded(message, super::identifiers::counter(mid)?);
+            let item = root.embedded(message, super::identifiers::counter(mid)?)?;
             let props = item.embedded_properties(identity, writable)?;
             ensure!(props.value(tag, true).is_some(), CoreError::NotFound);
             let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);

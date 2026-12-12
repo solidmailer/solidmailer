@@ -2,6 +2,7 @@
 mod attachment_edit;
 mod attachment_state;
 mod attachments;
+mod conflicts;
 mod editors;
 mod embedded;
 mod fast_transfer;

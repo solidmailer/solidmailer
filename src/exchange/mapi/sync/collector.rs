@@ -129,7 +129,7 @@ impl Collector {
         &self,
         app: &App,
         user: &User,
-        change: i64,
+        change: Option<i64>,
         read: i64,
     ) -> Result<Prepared> {
         let initial = self.snapshot();
@@ -144,7 +144,10 @@ impl Collector {
         tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
             let mut values = Vec::with_capacity(2);
-            for (index, number) in [(1, change), (3, read)] {
+            for (index, number) in [(1, change), (3, Some(read))]
+                .into_iter()
+                .filter_map(|(index, number)| number.map(|number| (index, number)))
+            {
                 let value = {
                     let previous = ranges(&initial[index].value, replica);
                     GuidSet::one(
