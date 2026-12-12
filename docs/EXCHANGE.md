@@ -242,6 +242,13 @@ counters cannot identify messages from the lost future. Mailbox GUIDs and
 account addresses stay stable; the new replica GUID, source keys, predecessor
 lists and nested EntryIDs consistently identify the recovered replica. See
 [recovery requirements](BACKUPS.md).
+Mailbox and directory contexts are bound to their authenticated replica as well
+as their account, credential and endpoint. Replacing that replica invalidates
+old contexts and notification waits; a fresh connection retires obsolete
+contexts before applying account admission limits. Already accepted waits check
+the namespace in the same transaction that checks the live account and
+credential. After recovery, an old process must restart before opening new
+database backends, so an in-flight batch cannot reconnect with cached IDs.
 An Execute batch has a 30-second deadline in addition to the database deadlines.
 Validated batches receive an immediate chunked `PROCESSING` response and
 `PENDING` keepalives every 15 seconds. The final `DONE` section reports the

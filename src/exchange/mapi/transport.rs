@@ -263,11 +263,12 @@ fn notification_wait(
     auxiliary(&mut input).map_err(|_| Fault(12))?;
     input.finish().map_err(|_| Fault(12))?;
     let token = cookie(headers)?.ok_or(Fault(13))?;
-    let session =
-        state
-            .app
-            .mapi_sessions
-            .get(token, actor.user.id, actor.credential, Endpoint::Mail)?;
+    let session = state.app.mapi_sessions.get(
+        token,
+        (&actor.user).into(),
+        actor.credential,
+        Endpoint::Mail,
+    )?;
     let admission = state
         .app
         .long_polls
@@ -289,7 +290,7 @@ fn notification_wait(
                 deadline.min(tokio::time::Instant::now() + Duration::from_secs(3)),
                 super::notifications::pending(
                     &state.app,
-                    actor.user.id,
+                    (&actor.user).into(),
                     &session.notifications,
                     actor.credential,
                 ),
@@ -384,10 +385,11 @@ fn streamed(
     kind: &str,
 ) -> Result<Response> {
     let token = cookie(headers)?.ok_or(Fault(13))?.to_owned();
-    let session = state
-        .app
-        .mapi_sessions
-        .get(&token, actor.user.id, actor.credential, endpoint)?;
+    let session =
+        state
+            .app
+            .mapi_sessions
+            .get(&token, (&actor.user).into(), actor.credential, endpoint)?;
     let mut context = session.enter()?;
     ensure!(context.client == client, Fault(4));
     let admission = state
@@ -532,7 +534,7 @@ async fn execute(
                 .remove(old, actor.user.id, actor.credential, endpoint)?;
         }
         let token = state.app.mapi_sessions.create(
-            actor.user.id,
+            (&actor.user).into(),
             actor.credential,
             endpoint,
             if codepage == 0 { 1252 } else { codepage },
@@ -541,10 +543,11 @@ async fn execute(
         return Ok((out.finish(), Some(token)));
     }
     let token = cookie(headers)?.ok_or(Fault(13))?;
-    let session = state
-        .app
-        .mapi_sessions
-        .get(token, actor.user.id, actor.credential, endpoint)?;
+    let session =
+        state
+            .app
+            .mapi_sessions
+            .get(token, (&actor.user).into(), actor.credential, endpoint)?;
     let context = session.enter()?;
     ensure!(context.client == client, Fault(4));
     if kind == "PING" {

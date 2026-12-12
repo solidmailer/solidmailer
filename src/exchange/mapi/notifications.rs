@@ -301,10 +301,11 @@ fn table_notification(subscription: &Subscription, scope: &TableScope) -> Result
 }
 pub(super) async fn pending(
     app: &App,
-    owner: Uuid,
+    identity: identifiers::Identity,
     state: &State,
     credential: Option<Uuid>,
 ) -> Result<bool> {
+    let owner = identity.mailbox;
     let subscriptions = state.snapshot()?;
     let mut connection = SavingConnection {
         connection: Some(app.pool.acquire().await?),
@@ -319,8 +320,8 @@ pub(super) async fn pending(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part(u.email,'@',2) WHERE u.id=$1 AND u.active AND d.active AND ($2::uuid IS NULL OR EXISTS(SELECT 1 FROM app_passwords p WHERE p.owner_id=u.id AND p.id=$2)))")
-        .bind(owner).bind(credential).fetch_one(&mut *tx).await?;
+    let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part(u.email,'@',2) WHERE u.id=$1 AND COALESCE(u.sync_identity,u.id)=$3 AND u.active AND d.active AND ($2::uuid IS NULL OR EXISTS(SELECT 1 FROM app_passwords p WHERE p.owner_id=u.id AND p.id=$2)))")
+        .bind(owner).bind(credential).bind(identity.replica).fetch_one(&mut *tx).await?;
     ensure!(live, Fault(11));
     let (head, floor) = head(&mut tx, owner).await?;
     let mut pending = false;

@@ -56,6 +56,12 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
         generation == 2,
         "This binary cannot read the database compatibility generation {generation}"
     );
+    // Backend loss can remove every advisory lease while an old App still
+    // retains native handles and actors. Reconnection after offline recovery
+    // must require a fresh process, before any old IDs reach the restored DB.
+    let instance: Uuid = sqlx::query_scalar("SELECT id FROM database_identity WHERE singleton")
+        .fetch_one(&mut migration)
+        .await?;
     migration.close().await?;
     let statement = format!("{}s", config.database_statement_timeout_secs);
     let lock = format!("{}s", config.database_lock_timeout_secs);
@@ -66,10 +72,15 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
             let statement=statement.clone();let lock=lock.clone();
             Box::pin(async move {
                 shared_lease(connection).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-                // A hard-dropped request socket must also interrupt a blocked
-                // backend, rather than occupying PostgreSQL until its deadline.
+                // Configure bounded waits and disconnect checks before even
+                // the admission query can block on a table lock.
                 sqlx::query("SELECT pg_catalog.set_config('statement_timeout',$1,false),pg_catalog.set_config('lock_timeout',$2,false),pg_catalog.set_config('idle_in_transaction_session_timeout','60s',false),pg_catalog.set_config('client_connection_check_interval','1s',false)")
-                    .bind(statement).bind(lock).execute(connection).await?;
+                    .bind(statement).bind(lock).execute(&mut *connection).await?;
+                let current: Uuid = sqlx::query_scalar("SELECT id FROM database_identity WHERE singleton")
+                    .fetch_one(&mut *connection).await?;
+                if current != instance {
+                    return Err(sqlx::Error::Protocol("Database recovery changed the instance identity; restart solidMailer before reconnecting".into()));
+                }
                 Ok(())
             })
         })

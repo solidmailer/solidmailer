@@ -158,7 +158,10 @@ pub(super) fn response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exchange::mapi::session::{Endpoint, Registry};
+    use crate::exchange::mapi::{
+        identifiers::Identity,
+        session::{Endpoint, Registry},
+    };
     use futures::StreamExt;
     use tokio::sync::{Semaphore, oneshot};
     use uuid::Uuid;
@@ -166,7 +169,10 @@ mod tests {
     #[tokio::test]
     async fn completed_bodies_keep_admission_and_abandoned_bodies_cancel_their_context() {
         let registry = Registry::default();
-        let owner = Uuid::new_v4();
+        let owner = Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
         let token = registry
             .create(owner, None, Endpoint::Mail, 1252, Uuid::new_v4())
             .unwrap();

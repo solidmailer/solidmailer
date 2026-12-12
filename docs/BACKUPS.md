@@ -44,6 +44,10 @@ Browser sessions and ActiveSync device state are cleared; accounts, application
 passwords, mailbox data and message IDs are retained. Clients need a fresh sync.
 Ordinary restarts, updates and binary rollbacks preserve these identities;
 `recover` is specifically for a database restored from an older point in time.
+Runtime database connections also verify the instance identity captured at
+process startup. If forced connection loss left an old process alive through
+recovery, it refuses reconnection until the service is restarted. Ordinary
+reconnections remain valid when the instance identity has not changed.
 
 Use a correct UTC clock on the destination. The command chooses a nonzero
 32-bit UIDVALIDITY above the restored values and at least the current Unix time.

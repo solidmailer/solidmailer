@@ -60,6 +60,9 @@ migrations use a separate connection so runtime deadlines do not interrupt them.
 Each running server or database-management CLI also holds one dedicated
 PostgreSQL connection for its lifetime to exclude offline recovery, even when
 its runtime pool becomes idle. Include that connection in database sizing.
+New runtime backends verify the process's captured database instance identity
+after acquiring their recovery lease. An old process cannot reconnect across
+recovery; unchanged instances allow ordinary backend recycling.
 Runtime connections also enable PostgreSQL's one-second
 [`client_connection_check_interval`](https://www.postgresql.org/docs/19/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL).
 Native MAPI saves, submissions and address-book reads hard-close canceled SQL

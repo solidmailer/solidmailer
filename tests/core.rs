@@ -8,6 +8,9 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "support/native_http.rs"]
+mod native_http;
+
 struct Fixture {
     app: Arc<App>,
     database: String,
@@ -5184,6 +5187,163 @@ async fn dav_http_works_with_an_independent_https_xml_client() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn native_contexts_reject_a_rotated_replica_namespace() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let (_, password) = fixture
+        .app
+        .create_app_password(admin.id, "Native namespace test")
+        .await
+        .unwrap();
+    let tls = solidmailer::tls::TlsManager::open(&fixture.app.config)
+        .await
+        .unwrap();
+    let router = solidmailer::http::router(solidmailer::http::HttpState {
+        app: fixture.app.clone(),
+        tls,
+    });
+    let server = native_http::Server::start(
+        router,
+        solidmailer::tls::TlsManager::open(&fixture.app.config)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mail = native_http::Client::new(server.port, &admin, &password, "/mapi/emsmdb/");
+    let directory = native_http::Client::new(server.port, &admin, &password, "/mapi/nspi/");
+    let opened = mail.connect().await;
+    assert_eq!(opened.code, Some(0));
+    let mail_cookie = opened.cookie();
+    let bound = directory.connect().await;
+    assert_eq!(bound.code, Some(0));
+    let directory_cookie = bound.cookie();
+    let waiter = native_http::Client::new(server.port, &admin, &password, "/mapi/emsmdb/");
+    let waiting_context = waiter.connect().await;
+    assert_eq!(waiting_context.code, Some(0));
+    let wait_cookie = waiting_context.cookie();
+    assert_eq!(
+        mail.call("PING", Some(&mail_cookie), Vec::new()).await.code,
+        Some(0)
+    );
+    assert_eq!(
+        directory
+            .call("PING", Some(&directory_cookie), Vec::new())
+            .await
+            .code,
+        Some(0)
+    );
+    // Keep an already accepted NotificationWait alive across the namespace
+    // change. Its account check must cover more than initial HTTP lookup.
+    let waiting = waiter
+        .request("NotificationWait", Some(&wait_cookie), vec![0; 8])
+        .await;
+    assert_eq!(waiting.status(), 200);
+    let wait = tokio::spawn(native_http::Reply::read(waiting));
+    tokio::task::yield_now().await;
+    sqlx::query("UPDATE users SET sync_identity=gen_random_uuid() WHERE id=$1")
+        .bind(admin.id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    // Let the accepted wait detect the epoch in its own DB check, before any
+    // ordinary lookup or new Connect can invalidate its context for it.
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(3), wait)
+        .await
+        .expect("old notification wait survived replica replacement")
+        .unwrap();
+    assert!(matches!(finished.code, Some(10 | 11 | 15)));
+    let stale = directory
+        .call("PING", Some(&directory_cookie), Vec::new())
+        .await;
+    assert_eq!(stale.status, 200);
+    assert!(
+        matches!(stale.code, Some(10 | 11 | 15)),
+        "old directory context accepted a different replica namespace: {:?}",
+        stale.code
+    );
+    let stale = mail.call("PING", Some(&mail_cookie), Vec::new()).await;
+    assert_eq!(stale.status, 200);
+    assert!(
+        matches!(stale.code, Some(10 | 11 | 15)),
+        "old mailbox context accepted a different replica namespace: {:?}",
+        stale.code
+    );
+    let reopened = mail.connect().await;
+    assert_eq!(reopened.code, Some(0));
+    assert_eq!(
+        mail.call("PING", Some(&reopened.cookie()), Vec::new())
+            .await
+            .code,
+        Some(0)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; fault injection terminates only this test database's owned backends"]
+async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    fixture
+        .app
+        .create_app_password(admin.id, "Recovery epoch test")
+        .await
+        .unwrap();
+    let config = fixture.app.config.clone();
+    // A restart or administrator can remove PostgreSQL's advisory leases
+    // without dropping the old in-memory App. Never affect other test DBs.
+    async fn disconnect(fixture: &Fixture) {
+        assert!(fixture.database.strip_prefix("sm_test_").is_some_and(
+            |suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+        ));
+        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND usename=current_user AND backend_type='client backend'")
+        .bind(&fixture.database).execute(&fixture.maintenance).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=$1 AND usename=current_user",
+            )
+            .bind(&fixture.database)
+            .fetch_one(&fixture.maintenance)
+            .await
+            .unwrap();
+                if count == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    disconnect(&fixture).await;
+    assert!(
+        fixture.app.mailbox_named(admin.id, "INBOX").await.is_ok(),
+        "ordinary backend loss must still allow reconnection before recovery"
+    );
+    disconnect(&fixture).await;
+    let report = solidmailer::recovery::complete(&config, None)
+        .await
+        .unwrap();
+    assert_eq!(report.accounts, 1);
+    let old = fixture.app.mailbox_named(admin.id, "INBOX").await;
+    assert!(
+        old.is_err(),
+        "an old App reconnected across recovery and can apply cached native IDs"
+    );
+    let reopened = App::open(config).await.unwrap();
+    let user = solidmailer::db::user(&reopened.pool, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(user.sync_id, admin.sync_id);
+    assert!(reopened.mailbox_named(admin.id, "INBOX").await.is_ok());
+    reopened.pool.close().await;
     fixture.close().await;
 }
 

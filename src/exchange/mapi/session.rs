@@ -1,5 +1,6 @@
 //! MAPI contexts are separate from HTTP authentication. Every lookup is bound
-//! to the authenticated account, application credential and endpoint.
+//! to the authenticated account, replica, application credential and endpoint.
+use super::identifiers::Identity;
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
@@ -183,6 +184,7 @@ impl Context {
 }
 pub(super) struct Session {
     owner: Uuid,
+    replica: Uuid,
     credential: Option<Uuid>,
     endpoint: Endpoint,
     created: u64,
@@ -339,7 +341,7 @@ impl Registry {
     }
     pub(super) fn create(
         &self,
-        owner: Uuid,
+        identity: Identity,
         credential: Option<Uuid>,
         endpoint: Endpoint,
         codepage: u32,
@@ -348,6 +350,9 @@ impl Registry {
         let now = self.started.elapsed().as_secs();
         let mut sessions = self.sessions.lock().map_err(|_| Fault(1))?;
         sessions.retain(|_, session| {
+            if session.owner == identity.mailbox && session.replica != identity.replica {
+                session.invalidate();
+            }
             session.expires.load(Ordering::Acquire) > now
                 && now.saturating_sub(session.created) < LIFETIME
                 && !session.invalid.load(Ordering::Acquire)
@@ -356,7 +361,7 @@ impl Registry {
             sessions.len() < 1024
                 && sessions
                     .values()
-                    .filter(|session| session.owner == owner)
+                    .filter(|session| session.owner == identity.mailbox)
                     .count()
                     < 16,
             crate::core::CoreError::RateLimited
@@ -368,7 +373,8 @@ impl Registry {
         sessions.insert(
             digest(&token)?,
             Arc::new(Session {
-                owner,
+                owner: identity.mailbox,
+                replica: identity.replica,
                 credential,
                 endpoint,
                 created: now,
@@ -393,7 +399,7 @@ impl Registry {
     pub(super) fn get(
         &self,
         token: &str,
-        owner: Uuid,
+        identity: Identity,
         credential: Option<Uuid>,
         endpoint: Endpoint,
     ) -> Result<Arc<Session>> {
@@ -402,11 +408,15 @@ impl Registry {
         let sessions = self.sessions.lock().map_err(|_| Fault(1))?;
         let session = sessions.get(&id).ok_or(Fault(10))?;
         ensure!(
-            session.owner == owner
+            session.owner == identity.mailbox
                 && session.credential == credential
                 && session.endpoint == endpoint,
             Fault(11)
         );
+        if session.replica != identity.replica {
+            session.invalidate();
+            return Err(Fault(15).into());
+        }
         ensure!(
             session.expires.load(Ordering::Acquire) > now
                 && now.saturating_sub(session.created) < LIFETIME,
@@ -448,7 +458,10 @@ mod tests {
     #[test]
     fn notification_waits_have_independent_cancelable_leases() {
         let registry = Registry::default();
-        let owner = Uuid::new_v4();
+        let owner = Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
         let client = Uuid::new_v4();
         let token = registry
             .create(owner, None, Endpoint::Mail, 1252, client)
@@ -478,7 +491,10 @@ mod tests {
     #[test]
     fn contexts_are_scoped_bounded_expiring_and_invalidated_on_overlap() {
         let registry = Registry::default();
-        let owner = Uuid::new_v4();
+        let owner = Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
         let credential = Some(Uuid::new_v4());
         let client = Uuid::new_v4();
         let token = registry
@@ -486,7 +502,15 @@ mod tests {
             .unwrap();
         assert!(
             registry
-                .get(&token, Uuid::new_v4(), credential, Endpoint::Mail)
+                .get(
+                    &token,
+                    Identity {
+                        mailbox: Uuid::new_v4(),
+                        replica: owner.replica
+                    },
+                    credential,
+                    Endpoint::Mail
+                )
                 .is_err()
         );
         assert!(registry.get(&token, owner, None, Endpoint::Mail).is_err());
@@ -509,7 +533,7 @@ mod tests {
                 .is_err()
         );
         registry
-            .remove(&token, owner, credential, Endpoint::Mail)
+            .remove(&token, owner.mailbox, credential, Endpoint::Mail)
             .unwrap();
         for _ in 0..16 {
             registry
@@ -532,5 +556,54 @@ mod tests {
                 .get(&token, owner, credential, Endpoint::Mail)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_new_replica_retires_old_contexts_without_exhausting_account_admission() {
+        let registry = Registry::default();
+        let owner = Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
+        let token = registry
+            .create(owner, None, Endpoint::Mail, 1252, Uuid::new_v4())
+            .unwrap();
+        let old = registry.get(&token, owner, None, Endpoint::Mail).unwrap();
+        let wait = old.begin_wait(old.client).unwrap();
+        for _ in 1..16 {
+            registry
+                .create(owner, None, Endpoint::Mail, 1252, Uuid::new_v4())
+                .unwrap();
+        }
+        let other = Identity {
+            mailbox: Uuid::new_v4(),
+            replica: Uuid::new_v4(),
+        };
+        let other_token = registry
+            .create(other, None, Endpoint::Mail, 1252, Uuid::new_v4())
+            .unwrap();
+        let current = Identity {
+            replica: Uuid::new_v4(),
+            ..owner
+        };
+        let new_token = registry
+            .create(current, None, Endpoint::Mail, 1252, Uuid::new_v4())
+            .unwrap();
+        assert!(old.valid().is_err());
+        assert!(wait.valid().is_err());
+        assert!(registry.get(&token, current, None, Endpoint::Mail).is_err());
+        assert!(
+            registry
+                .get(&new_token, current, None, Endpoint::Mail)
+                .is_ok()
+        );
+        assert!(
+            registry
+                .get(&other_token, other, None, Endpoint::Mail)
+                .is_ok()
+        );
+        registry
+            .remove(&new_token, owner.mailbox, None, Endpoint::Mail)
+            .unwrap();
     }
 }
