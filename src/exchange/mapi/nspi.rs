@@ -15,6 +15,7 @@ use anyhow::{Result, ensure};
 use sqlx::{Acquire, Postgres, Transaction};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+mod filter;
 
 const MAX_REPLY: usize = 1024 * 1024;
 const NOT_FOUND: u32 = 0x8004010f;
@@ -87,6 +88,12 @@ enum Op {
         columns: Option<Vec<u32>>,
     },
     Resort(Option<Vec<u32>>),
+    Matches {
+        filter: Option<filter::Restriction>,
+        _property: Option<(Uuid, u32)>,
+        count: u32,
+        columns: Option<Vec<u32>>,
+    },
 }
 pub(super) struct Request {
     flags: u32,
@@ -185,6 +192,7 @@ pub(super) fn supports(kind: &str) -> bool {
             | "CompareMIds"
             | "SeekEntries"
             | "ResortRestriction"
+            | "GetMatches"
     )
 }
 pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
@@ -201,6 +209,7 @@ pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
                 | "CompareMIds"
                 | "SeekEntries"
                 | "ResortRestriction"
+                | "GetMatches"
         ) {
             Stat::read(&mut input)?
         } else {
@@ -264,6 +273,31 @@ pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
                 }
             }
             "ResortRestriction" => Op::Resort(optional_ids(&mut input)?),
+            "GetMatches" => {
+                // NSPI calls this pReserved; it does not restrict Filter's
+                // container. Validate its framing without changing search scope.
+                optional_ids(&mut input)?;
+                input.u32()?;
+                let filter = if input.byte()? == 0 {
+                    None
+                } else {
+                    Some(filter::Restriction::read(&mut input)?)
+                };
+                let property = if input.byte()? == 0 {
+                    None
+                } else {
+                    Some((
+                        Uuid::from_bytes_le(input.take(16)?.try_into()?),
+                        input.u32()?,
+                    ))
+                };
+                Op::Matches {
+                    filter,
+                    _property: property,
+                    count: input.u32()?,
+                    columns: optional_columns(&mut input)?,
+                }
+            }
             _ => return Err(Fault(5).into()),
         };
         super::transport::auxiliary(&mut input)?;
@@ -398,9 +432,12 @@ impl Person {
         } else {
             entry.clone()
         };
-        for (tag, bytes) in [(0x0fff, eid), (0x0ff6, entry.clone()), (0x3902, entry)] {
+        for (tag, bytes) in [(0x0fff, eid), (0x0ff9, entry.clone()), (0x3902, entry)] {
             put(&mut props, tag, Value::Binary(bytes));
         }
+        // MS-OXOABK 2.2.3.6: an instance key is the four-byte NSPI MID,
+        // distinct from the permanent EntryID used by record/template keys.
+        put(&mut props, 0x0ff6, Value::Binary(id.to_le_bytes().to_vec()));
         put(
             &mut props,
             0x300b,
@@ -687,6 +724,7 @@ enum Data {
     Comparison(i32),
     Seek(Stat, Option<Vec<Props>>),
     Resorted(Stat, Vec<u32>),
+    Matches(Stat, Vec<u32>, Option<Vec<Props>>),
 }
 impl Request {
     async fn read(
@@ -756,7 +794,11 @@ impl Request {
                 count,
                 columns,
             } => {
-                stat.validate()?;
+                let mut checked = stat;
+                if !ids.is_empty() {
+                    checked.0[1] = 0;
+                }
+                checked.validate()?;
                 let (start, total) = if ids.is_empty() {
                     position(tx, stat, false).await?
                 } else {
@@ -862,6 +904,55 @@ impl Request {
                     next.0[4] = 0;
                 }
                 Ok(Data::Resorted(next, ids))
+            }
+            Op::Matches {
+                filter,
+                count,
+                columns,
+                ..
+            } => {
+                let Some(filter) = filter else {
+                    // This mode opens a reference-valued property of CurrentRec,
+                    // not the GAL. The current directory models mail users, not
+                    // distribution-list/delegate reference properties.
+                    let mut check = stat;
+                    check.0[1] = 0;
+                    check.validate()?;
+                    person(tx, stat.0[2], false).await.map_err(|e| {
+                        if e.downcast_ref::<Error>().is_some_and(|e| e.0 == NOT_FOUND) {
+                            Error(0x80004005).into()
+                        } else {
+                            e
+                        }
+                    })?;
+                    return Err(Error(UNSUPPORTED).into());
+                };
+                stat.validate()?;
+                let limit = (*count as usize).min(if columns.is_some() { 128 } else { 4096 });
+                let mut query =
+                    sqlx::QueryBuilder::<Postgres>::new(format!("SELECT u.nspi_id {VISIBLE} AND "));
+                filter.condition(&mut query, stat.codepage())?;
+                query
+                    .push(format!(" ORDER BY {ORDER} LIMIT "))
+                    .push_bind((limit + 1) as i64);
+                let ids: Vec<i64> = query.build_query_scalar().fetch_all(&mut **tx).await?;
+                ensure!(ids.len() <= limit, Error(0x80040403));
+                let ids: Vec<u32> = ids.into_iter().map(|id| id as u32).collect();
+                let mut rows = None;
+                if let Some(columns) = columns {
+                    let mut values = Vec::new();
+                    for id in &ids {
+                        values.push(
+                            person(tx, *id, proxy_columns(columns))
+                                .await?
+                                .properties(guid, true)?,
+                        );
+                    }
+                    rows = Some(values);
+                }
+                let mut next = stat;
+                next.0[1] = stat.0[2];
+                Ok(Data::Matches(next, ids, rows))
             }
         }
     }
@@ -1061,6 +1152,30 @@ impl Request {
                 } else {
                     out.byte(1)?;
                     stat.write(&mut out)?;
+                    out.byte(0)?;
+                }
+            }
+            (Op::Matches { columns, .. }, data) => {
+                if let Ok(Data::Matches(next, ids, rows)) = data {
+                    out.byte(1)?;
+                    next.write(&mut out)?;
+                    out.byte(1)?;
+                    tag_array(&mut out, &ids)?;
+                    if let Some(rows) = rows {
+                        let columns = columns.as_ref().expect("requested match columns");
+                        out.byte(1)?;
+                        tag_array(&mut out, columns)?;
+                        out.u32(rows.len() as u32)?;
+                        for props in rows {
+                            out.raw(&row(&props, columns, stat.codepage())?)?;
+                        }
+                    } else {
+                        out.byte(0)?;
+                    }
+                } else {
+                    out.byte(1)?;
+                    stat.write(&mut out)?;
+                    out.byte(0)?;
                     out.byte(0)?;
                 }
             }

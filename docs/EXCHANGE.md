@@ -131,7 +131,13 @@ directory identity still needs send-as permission when submitting the message.
 The address book supports live NSPI hierarchy discovery, directory paging,
 property reads and lists, column discovery, distinguished-name lookup, ambiguous
 name resolution, cursor updates, entry seeking, position comparisons and
-restricted-table sorting. Seeks retain the requested cursor fields, distinguish
+restricted-table sorting. Native searches support ambiguous names, combined
+property/content/existence filters, comparison, bitmask and fixed-size filters.
+Case and accent precision use ICU; SQL values remain bound parameters. Search
+results return complete tables or an explicit limit error. Directory instance
+keys are four-byte little-endian IDs; record and template keys are permanent
+EntryIDs. Reference-property lookups return `NotSupported` for relationship
+properties the directory does not model. Seeks retain the requested cursor fields, distinguish
 an empty explicit table from the default table, and return ephemeral directory
 identities. Explicit-table seeks return every remaining row or an error; they
 do not silently truncate the result. It lists active users in active hosted

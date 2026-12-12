@@ -1721,6 +1721,165 @@ async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies native directory result bounds over real TLS"]
+async fn nspi_search_limits_return_complete_tables_or_errors_without_truncating() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    // Controlled fixture rows avoid hashing 129 unused human credentials.
+    // Their regular directory identities are allocated by the real schema.
+    sqlx::query("INSERT INTO users(id,email,domain,display_name,password_hash) SELECT gen_random_uuid(),'limit-'||g::text||'@example.test',domain,'Directory '||g::text,password_hash FROM users CROSS JOIN generate_series(1,129) g WHERE id=$1")
+        .bind(admin.id).execute(&fixture.app.pool).await.unwrap();
+    sqlx::query("UPDATE users SET nspi_id=4294967295 WHERE email='limit-129@example.test'")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let (_, password) = fixture
+        .app
+        .create_app_password(admin.id, "Directory bounds fixture")
+        .await
+        .unwrap();
+    let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: fixture.app.clone(),
+        tls: tls.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{
+                    let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();
+                    connections.spawn(async move {
+                        if let Ok(wire)=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await {
+                            let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport {peer,secure:true,channel_binding:None}).await;
+                        }
+                    });
+                }
+                _=connections.join_next(),if !connections.is_empty()=>{}
+            }
+        }
+    });
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let url = format!("https://127.0.0.1:{port}/mapi/nspi/");
+    let authorization = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{}:{password}", admin.email))
+    );
+    let client = Uuid::new_v4().to_string();
+    let call = |kind: &str, cookie: Option<String>, body: Vec<u8>| {
+        let mut builder = http
+            .post(&url)
+            .header("content-type", "application/mapi-http")
+            .header("authorization", &authorization)
+            .header("X-RequestType", kind)
+            .header("X-RequestId", format!("{client}:1"))
+            .header("X-ClientInfo", &client);
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        builder.body(body).send()
+    };
+    let response = call("Bind", None, vec![0; 9]).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["X-ResponseCode"], "0");
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    response.bytes().await.unwrap();
+    let all = vec![0; 5]; // Empty AND, with its 32-bit child count.
+    let mut instance = vec![4, 4];
+    instance.extend(0x0ff60102u32.to_le_bytes());
+    instance.extend(0x0ff60102u32.to_le_bytes());
+    instance.extend(4u32.to_le_bytes());
+    instance.extend(u32::MAX.to_le_bytes());
+    let mut numeric = vec![4, 4];
+    numeric.extend(0xfffd0003u32.to_le_bytes());
+    numeric.extend(0xfffd0003u32.to_le_bytes());
+    numeric.extend(u32::MAX.to_le_bytes());
+    for (count, columns, restriction, expected_error, expected_count) in [
+        (130u32, false, all.clone(), 0u32, 130),
+        (129, false, all.clone(), 0x80040403, 0),
+        (130, true, all, 0x80040403, 0),
+        (1, false, instance, 0, 1),
+        (1, false, numeric, 0, 1),
+    ] {
+        // Reserved, no STAT, no reserved MIDs, interface flags, filter present,
+        // restriction, no named property, row count and optional columns.
+        let mut request = vec![0; 4];
+        request.push(0);
+        request.push(0);
+        request.extend([0; 4]);
+        request.push(0xff);
+        request.extend(restriction);
+        request.push(0);
+        request.extend(count.to_le_bytes());
+        request.push(if columns { 0xff } else { 0 });
+        if columns {
+            request.extend(1u32.to_le_bytes());
+            request.extend(0xfffd0003u32.to_le_bytes());
+        }
+        request.extend([0; 4]);
+        let response = call("GetMatches", Some(cookie.clone()), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.bytes().await.unwrap();
+        let start = bytes.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+        let header = std::str::from_utf8(&bytes[..start]).unwrap();
+        assert!(header.contains("X-ResponseCode: 0"));
+        let body = &bytes[start..];
+        let mut offset = 0;
+        let number = |offset: &mut usize| {
+            let v = u32::from_le_bytes(body[*offset..*offset + 4].try_into().unwrap());
+            *offset += 4;
+            v
+        };
+        assert_eq!(number(&mut offset), 0);
+        assert_eq!(number(&mut offset), expected_error);
+        assert_eq!(body[offset], 1);
+        offset += 1;
+        let stat: Vec<u32> = (0..9).map(|_| number(&mut offset)).collect();
+        assert_eq!(stat, [0, 0, 0, 0, 0, 0, 1252, 1033, 1033]);
+        if expected_error == 0 {
+            assert_eq!(body[offset], 1);
+            offset += 1;
+            assert_eq!(number(&mut offset), expected_count);
+            let ids: std::collections::BTreeSet<u32> =
+                (0..expected_count).map(|_| number(&mut offset)).collect();
+            assert_eq!(ids.len(), expected_count as usize);
+            assert!(ids.iter().all(|id| *id >= 256));
+            assert!(ids.contains(&u32::MAX));
+        } else {
+            assert_eq!(body[offset], 0);
+            offset += 1;
+        }
+        assert_eq!(body[offset], 0);
+        offset += 1;
+        assert_eq!(number(&mut offset), 0);
+        assert_eq!(offset, body.len());
+    }
+    server.abort();
+    let _ = server.await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies persistent NSPI directory identities"]
 async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_accounts() {
     let fixture = Fixture::new().await;

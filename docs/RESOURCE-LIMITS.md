@@ -62,7 +62,12 @@ delivery, Sent archival and post-submit source disposition are atomic together.
 Address-book reads use repeatable-read snapshots. Directory IDs are persistent
 32-bit values and are never reused after account removal. English directory
 sorting requires PostgreSQL ICU support, included by standard distribution
-packages.
+packages. Directory searches admit 128 columns and return at most 128 complete
+property rows, or 4,096 IDs when no property rows were requested. A larger table
+returns `TableTooBig`, including when it exceeds the client's requested count.
+Search evaluation admits 128 restriction nodes and 16 nested levels; more complex
+filters return `TooComplex`. Structural decoding has separate hard limits before
+allocation. ICU search collations preserve the requested case and accent precision.
 
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or

@@ -141,6 +141,8 @@ def run(client, fixture, server_guid):
     all_values = reader.tagged()
     reader.finish()
     assert all_values[0x39fe001e] == fixture["email"] and 0x800f101e in all_values
+    assert all_values[0x0ff60102] == struct.pack("<I", admin[0]), "NSPI instance keys must be four-byte little-endian MIDs"
+    assert all_values[0x0ff90102] == all_values[0x39020102] == admin[3]
 
     reader = call("GetProps", struct.pack("<I", 2) + state(target_state) + tags([0x0fff0102]))
     assert reader.number() == 1252 and reader.present()
@@ -158,6 +160,7 @@ def run(client, fixture, server_guid):
 
     explicit = list(target_state)
     explicit[2] = 0xffffffff  # Explicit tables ignore the implicit table position.
+    explicit[1] = 0x12345678  # And the implicit container, including GetMatches' bookmark.
     reader = call("QueryRows", b"\0" * 4 + state(explicit) + struct.pack("<III", 1, alice[0], 128) + tags(columns))
     assert reader.present() and [reader.number() for _ in range(9)] == explicit
     assert reader.present() and reader.tags() == columns and reader.number() == 1
@@ -293,6 +296,142 @@ def run(client, fixture, server_guid):
     code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
     assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
 
+
+    # GetMatches uses ordinary tagged values (no address-book presence byte)
+    # and 32-bit restriction counts, independently encoded here.
+    def scalar(tag, value):
+        kind = tag & 0xffff
+        if kind == 0x1f:
+            return (value + "\0").encode("utf-16le")
+        if kind == 0x1e:
+            return (value + "\0").encode("cp1252")
+        if kind == 0x102:
+            return struct.pack("<I", len(value)) + value
+        if kind == 0xb:
+            return bytes([int(value)])
+        return struct.pack("<I", value & 0xffffffff)
+
+    def prop(tag, value, op=4, given=None):
+        given = tag & ~0x1000 if given is None else given
+        return b"\x04" + bytes([op]) + struct.pack("<II", tag, given) + scalar(given, value)
+
+    def content(tag, value, flags=0x10002):
+        return b"\x03" + struct.pack("<III", flags, tag, tag & ~0x1000) + scalar(tag & ~0x1000, value)
+
+    def combine(kind, *children):
+        return bytes([kind]) + struct.pack("<I", len(children)) + b"".join(children)
+
+    def match_request(restriction, current, requested, count, named=None):
+        name = b"\0" if named is None else b"\xff" + named[0].bytes_le + struct.pack("<I", named[1])
+        # Reserved MID list and interface flags must not change Filter's scope.
+        return (b"\0" * 4 + state(current) + tags([0xffffffff]) + struct.pack("<I", 0xffffffff)
+                + (b"\0" if restriction is None else b"\xff" + restriction) + name + struct.pack("<I", count)
+                + (b"\0" if requested is None else tags(requested)))
+
+    match_state = [0, 0, admin[0], 7, 99, 999, 1252, 1033, 1033]
+    def matches(restriction, expected_ids, requested=columns, count=128, error=0, current=None, named=None):
+        current = match_state if current is None else current
+        reader = call("GetMatches", match_request(restriction, current, requested, count, named), error=error)
+        assert reader.present()
+        updated = [reader.number() for _ in range(9)]
+        expected = list(current)
+        if not error:
+            expected[1] = current[2]
+        assert updated == expected, (updated, expected)
+        if error:
+            assert not reader.present() and not reader.present()
+        else:
+            assert reader.present() and reader.tags() == expected_ids
+            if requested is None:
+                assert not reader.present()
+            else:
+                assert reader.present() and reader.tags() == requested and reader.number() == len(expected_ids)
+                for mid in expected_ids:
+                    values = reader.row(requested)
+                    assert values[0] == mid
+                    if 0x0fff0102 in requested:
+                        entry = values[requested.index(0x0fff0102)]
+                        assert entry == b"\x87\0\0\0" + server_guid.bytes_le + struct.pack("<III", 1, 0, mid)
+        reader.finish()
+
+    for value, expected_ids in [("Alice", [alice[0]]), ("A", [alice[0], admin[0]]), ("aaron", [alice[0]]),
+                                ("native-alias", [admin[0]]), ("=SMTP: native-alias@example.test", [admin[0]]),
+                                ("native-%", []), ("' OR TRUE --", []), (owner_dn, [admin[0]]), ("", [])]:
+        matches(prop(0x360c001f, value), expected_ids)
+    matches(prop(0x360c001e, "Alice"), [alice[0]])
+    utf8_state = list(match_state)
+    utf8_state[6] = 65001
+    utf8_filter = b"\x04\x04" + struct.pack("<II", 0x3001001e, 0x3001001e) + "Áaron 📨\0".encode("utf-8")
+    matches(utf8_filter, [alice[0]], current=utf8_state)
+    matches(prop(0x360c001f, "Alice", op=5), [admin[0]])
+    matches(content(0x3001001f, "ad"), [admin[0]])
+    matches(content(0x3001001f, "ad", flags=2), [])
+    matches(content(0x3001001f, "Áa", flags=2), [alice[0]])
+    matches(content(0x3001001f, "Aa", flags=0x20002), [alice[0]])
+    matches(content(0x3001001f, "aa", flags=0x20002), [])  # Ignore accents preserves case.
+    matches(content(0x3001001f, "aa", flags=0x40002), [alice[0]])
+    matches(content(0x3001001f, "áaron 📨", flags=0x10000), [alice[0]])
+    matches(content(0x3001001f, "a\u0301aron 📨", flags=0x10000), [alice[0]])
+    matches(content(0x3001001e, "Áa", flags=2), [alice[0]])
+    matches(content(0x3001001f, "strat", flags=0x10001), [admin[0]])
+    matches(content(0x3001001f, "%_", flags=0x10001), [])
+    matches(prop(0x0ff60102, struct.pack("<I", admin[0])), [admin[0]])
+    matches(prop(0x300b0102, admin[4]), [admin[0]])
+    matches(content(0x0ff90102, admin[3][-12:], flags=1), [admin[0]])
+    matches(prop(0x800f101f, "smtp:native-alias@example.test"), [admin[0]])
+    matches(prop(0x800f101f, "smtp:native-alias@example.test", op=5), [alice[0]])
+    matches(content(0x800f101f, "SMTP:NATIVE-ALIAS", flags=0x10002), [admin[0]])
+    matches(prop(0xfffd0003, admin[0]), [admin[0]])
+    matches(prop(0x39000003, -1, op=2), [alice[0], admin[0]])
+    matches(prop(0x3a40000b, False), [alice[0], admin[0]])
+    exists = b"\x08" + struct.pack("<I", 0x3001001f)
+    absent = b"\x08" + struct.pack("<I", 0x6666001f)
+    matches(combine(0, exists, b"\x02" + prop(0x39fe001f, fixture["email"])), [alice[0]])
+    matches(combine(1, prop(0x39fe001f, fixture["email"]), prop(0x39fe001f, "alice@example.test")), [alice[0], admin[0]])
+    matches(combine(0, exists, absent), [])
+    matches(combine(0), [alice[0], admin[0]], requested=None)
+    matches(combine(1), [], count=0)
+    matches(b"\x05\x04" + struct.pack("<II", 0x3001001f, 0x3a20001f), [alice[0], admin[0]])
+    matches(b"\x06\x01" + struct.pack("<II", 0xfffd0003, 0xffffffff), [alice[0], admin[0]])
+    matches(b"\x07\x04" + struct.pack("<II", 0x39000003, 4), [alice[0], admin[0]])
+    comment = b"\x0a\x01" + struct.pack("<I", 0x6666001f) + "ignored\0".encode("utf-16le")
+    matches(comment + b"\x01" + prop(0x39fe001f, fixture["email"]), [admin[0]])
+    matches(comment + b"\0", [alice[0], admin[0]])
+    matches(combine(0), None, count=1, error=0x80040403)
+    matches(combine(0), None, count=0, error=0x80040403)
+    matches(combine(1), [], count=0, requested=None)
+    matches(prop(0x360c001f, "A"), [alice[0], admin[0]], requested=None, named=(uuid.uuid4(), 0x1234))
+    matches(prop(0x360c001f, "A"), None, count=1, requested=None, error=0x80040403)
+    matches(b"\x02" * 17 + exists, None, error=0x80040117)
+    matches(b"\x0b" + struct.pack("<I", 1) + exists, None, error=0x80040117)
+    matches(content(0x3001001f, "A", flags=0x80002), None, error=0x80040117)
+    matches(prop(0x360c001f, "A", op=0x64), None, error=0x80040117)
+    matches(prop(0x3a40000b, False, op=0), None, error=0x80040117)
+    for field, value, error in [(1, 123, 0x80040405), (6, 1200, 0x8004011e), (8, 1043, 0x8004011f)]:
+        invalid = list(match_state)
+        invalid[field] = value
+        matches(combine(1), None, current=invalid, error=error)
+    matches(None, None, error=0x80040102)
+    reference_state = list(match_state)
+    reference_state[1] = 0x8009000d
+    matches(None, None, current=reference_state, error=0x80040102, named=(uuid.uuid4(), 0x1234))
+    reference_state[2] = 0xffffffff
+    matches(None, None, current=reference_state, error=0x80004005)
+    # Returned search bookmarks can be used with the explicit MID table.
+    explicit = list(match_state)
+    explicit[1] = explicit[2]
+    reader = call("QueryRows", b"\0" * 4 + state(explicit) + struct.pack("<IIII", 2, alice[0], admin[0], 128) + tags(columns))
+    assert reader.present() and [reader.number() for _ in range(9)] == explicit
+    assert reader.present() and reader.tags() == columns and reader.number() == 2
+    for mid in [alice[0], admin[0]]:
+        assert reader.row(columns)[0] == mid
+    reader.finish()
+    # Hostile declarations are rejected before allocation and invalidate context.
+    malformed_filter = b"\0" * 4 + state() + b"\0" + b"\0" * 4 + b"\xff\0" + struct.pack("<I", 0xffffffff)
+    assert client.call("GetMatches", malformed_filter + b"\0" * 4)[0] == 12
+    assert client.call("PING")[0] != 0
+    code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
+    assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
 
     # Rebinding reuses persistent IDs and the same server namespace.
     code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
