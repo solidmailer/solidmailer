@@ -1284,6 +1284,10 @@ pub(crate) async fn copy_exchange_metadata(
 ) -> Result<()> {
     sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT n.owner_id,'message',n.id,n.id,n.change_seq,x.properties FROM messages n JOIN exchange_objects x ON x.owner_id=n.owner_id AND x.kind='message' AND x.source_id=$2 AND NOT x.deleted WHERE n.owner_id=$1 AND n.id=$3 AND x.properties<>'{}'::jsonb ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=EXCLUDED.properties")
         .bind(owner).bind(source).bind(target).execute(&mut **tx).await?;
+    // Copies are distinct attachment objects. Keep their rendering metadata
+    // while assigning fresh protected record keys within this transaction.
+    sqlx::query("UPDATE exchange_objects x SET properties=jsonb_set(x.properties,'{mapiAttachments,items}',(SELECT jsonb_agg(CASE WHEN jsonb_typeof(item)='object' THEN item||jsonb_build_object('record',replace(gen_random_uuid()::text,'-','')) ELSE item END ORDER BY ordinal) FROM jsonb_array_elements(x.properties#>'{mapiAttachments,items}') WITH ORDINALITY AS rows(item,ordinal))) WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted AND CASE WHEN jsonb_typeof(properties#>'{mapiAttachments,items}')='array' THEN jsonb_array_length(properties#>'{mapiAttachments,items}')>0 ELSE false END")
+        .bind(owner).bind(target).execute(&mut **tx).await?;
     Ok(())
 }
 pub(crate) async fn thread_changed(

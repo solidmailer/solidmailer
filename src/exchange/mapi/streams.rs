@@ -334,17 +334,24 @@ fn snapshot_file(
         !data.failed.load(std::sync::atomic::Ordering::Acquire),
         Failure(0x8004011b)
     );
-    ensure!(state.length <= maximum, Failure(0x80040305));
+    snapshot_range(&state.file, state.length, admission, directory, maximum)
+}
+fn snapshot_range(
+    source: &File,
+    length: usize,
+    admission: Admission,
+    directory: &std::path::Path,
+    maximum: usize,
+) -> Result<Buffer> {
+    ensure!(length <= maximum, Failure(0x80040305));
     let mut output = admission.file(directory)?;
     let mut buffer = vec![0; super::properties::ROW_LIMIT];
     let mut offset = 0;
-    while offset < state.length {
-        let length = buffer.len().min(state.length - offset);
-        state
-            .file
-            .read_exact_at(&mut buffer[..length], offset as u64)?;
-        output.write_all(&buffer[..length]).map_err(stream_error)?;
-        offset += length;
+    while offset < length {
+        let count = buffer.len().min(length - offset);
+        source.read_exact_at(&mut buffer[..count], offset as u64)?;
+        output.write_all(&buffer[..count]).map_err(stream_error)?;
+        offset += count;
     }
     Ok(output.finish())
 }
@@ -689,6 +696,37 @@ impl Editable {
     }
 }
 impl Buffer {
+    pub async fn duplicate(
+        self: &Arc<Self>,
+        app: &App,
+        user: &User,
+        hold: crate::jmap::interop::Hold,
+    ) -> Result<Arc<Self>> {
+        let cpu = app.cpu_permit()?;
+        let transfer = app
+            .transfer_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::RateLimited)?;
+        let admission = app.mapi_sessions.streams.admit(user.id)?;
+        let directory = app.config.data_dir.clone();
+        let maximum = app.config.max_message_bytes;
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            let _transfer = transfer;
+            let _hold = hold;
+            snapshot_range(
+                &source.file,
+                source.length as usize,
+                admission,
+                &directory,
+                maximum,
+            )
+            .map(Arc::new)
+        })
+        .await?
+    }
     /// A caller's owned composition admission follows this full-file read.
     pub async fn bytes(
         self: &Arc<Self>,
@@ -943,6 +981,28 @@ pub(super) async fn attachment(
                 .into_inner()
                 .map_err(|error| stream_error(error.into_error()))?;
             Ok(Arc::new(staging.finish()))
+        })
+        .await
+}
+pub(super) async fn attachment_bytes(
+    app: &App,
+    user: &User,
+    source: super::attachments::Source,
+    number: u32,
+) -> Result<Arc<Buffer>> {
+    let admission = app.mapi_sessions.streams.admit(user.id)?;
+    let directory = app.config.data_dir.clone();
+    let maximum = app.config.max_message_bytes;
+    super::attachments::load(app, user, source)
+        .await?
+        .run(move |raw, _| {
+            let parsed = crate::mail::parsed(raw)?;
+            let part =
+                super::attachments::part(super::attachments::message(&parsed, source)?, number)?;
+            ensure!(part.decoded_len() <= maximum, Failure(0x80040305));
+            let mut output = admission.file(&directory)?;
+            output.write_all(&part.decoded()).map_err(stream_error)?;
+            Ok(Arc::new(output.finish()))
         })
         .await
 }

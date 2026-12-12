@@ -30,6 +30,9 @@ pub(super) struct Loaded {
     _transfer: OwnedSemaphorePermit,
 }
 impl Loaded {
+    async fn metadata(&self, app: &App, owner: Uuid) -> Result<(Uuid, Option<serde_json::Value>)> {
+        Ok(sqlx::query_as("SELECT public_id,properties->'mapiAttachments' FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted").bind(owner).bind(self.root.id).fetch_optional(&app.pool).await?.unwrap_or((self.root.id, None)))
+    }
     pub async fn run<T: Send + 'static>(
         self,
         render: impl FnOnce(&[u8], &messages::Message) -> Result<T> + Send + 'static,
@@ -91,12 +94,41 @@ pub(super) fn part<'a>(
         .nth(number as usize)
         .ok_or_else(|| CoreError::NotFound.into())
 }
-fn name(value: &str) -> String {
-    value
+pub(super) fn filename(value: &str) -> String {
+    let value = value
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
-        .replace('\0', "")
+        .replace('\0', "");
+    if value.is_empty() || matches!(value.as_str(), "." | "..") {
+        "attachment".into()
+    } else {
+        value
+    }
+}
+pub(super) fn short_filename(filename: &str, number: u32) -> String {
+    let (base, extension) = filename.rsplit_once('.').unwrap_or((filename, ""));
+    let dos_component = |value: &str| {
+        value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_~".contains(&byte))
+    };
+    if !base.is_empty()
+        && base.len() <= 8
+        && extension.len() <= 3
+        && dos_component(base)
+        && dos_component(extension)
+    {
+        filename.to_owned()
+    } else {
+        format!("{number:08x}.dat")
+    }
+}
+pub(super) fn extension(filename: &str) -> String {
+    filename
+        .rsplit_once('.')
+        .map(|(_, value)| format!(".{value}"))
+        .unwrap_or_default()
 }
 pub(super) fn project(
     source: Source,
@@ -105,27 +137,8 @@ pub(super) fn project(
     writable: bool,
 ) -> Result<Properties> {
     let mut props = Properties::default();
-    let filename = name(
-        part.attachment_name()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("attachment"),
-    );
-    let (base, extension) = filename.rsplit_once('.').unwrap_or((&filename, ""));
-    let dos_component = |value: &str| {
-        value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_~".contains(&byte))
-    };
-    let short = if !base.is_empty()
-        && base.len() <= 8
-        && extension.len() <= 3
-        && dos_component(base)
-        && dos_component(extension)
-    {
-        filename.clone()
-    } else {
-        format!("a{number:07}.dat")
-    };
+    let filename = filename(part.attachment_name().unwrap_or("attachment"));
+    let short = short_filename(&filename, number);
     let mime = part
         .content_type()
         .and_then(|value| {
@@ -147,9 +160,6 @@ pub(super) fn project(
     let inline = part
         .content_disposition()
         .is_some_and(|value| value.is_inline());
-    let mut record = source.blob.as_bytes().to_vec();
-    record.extend_from_slice(&source.message.to_le_bytes());
-    record.extend_from_slice(&number.to_le_bytes());
     props.put(0x0ffe, Value::Int(7));
     props.put(0x0ff4, Value::Int(if writable { 7 } else { 2 }));
     props.put(0x0ff7, Value::Int(u32::from(writable)));
@@ -165,15 +175,7 @@ pub(super) fn project(
     props.put(0x3001, Value::Text(filename.clone()));
     props.put(0x3704, Value::Text(short));
     props.put(0x3707, Value::Text(filename.clone()));
-    props.put(
-        0x3703,
-        Value::Text(
-            filename
-                .rsplit_once('.')
-                .map(|(_, value)| format!(".{value}"))
-                .unwrap_or_default(),
-        ),
-    );
+    props.put(0x3703, Value::Text(extension(&filename)));
     props.put(0x370e, Value::Text(mime));
     if part
         .content_type()
@@ -199,7 +201,10 @@ pub(super) fn project(
         }),
     );
     props.put(0x7ffe, Value::Bool(inline));
-    props.put(0x0ff9, Value::Binary(record));
+    props.put(
+        0x0ff9,
+        Value::Binary(record_key(source.blob, source.message, number)),
+    );
     props.put(0x0ff6, Value::Binary(number.to_le_bytes().to_vec()));
     props.put(0x0ff5, Value::Int(1));
     props.put(0x674d, Value::Long(u64::from(number)));
@@ -211,6 +216,12 @@ pub(super) fn project(
         props.put(0x3713, Value::Text(value.replace('\0', "")));
     }
     Ok(props)
+}
+pub(super) fn record_key(root: Uuid, message: u32, number: u32) -> Vec<u8> {
+    let mut record = root.as_bytes().to_vec();
+    record.extend_from_slice(&message.to_le_bytes());
+    record.extend_from_slice(&number.to_le_bytes());
+    record
 }
 pub(super) async fn list(app: &App, user: &User, source: Source) -> Result<Vec<u32>> {
     load(app, user, source)
@@ -230,16 +241,37 @@ pub(super) async fn properties(
     number: u32,
     writable: bool,
 ) -> Result<Properties> {
-    load(app, user, source)
-        .await?
-        .run(move |raw, _| {
+    properties_number(app, user, source, number, number, writable).await
+}
+pub(super) async fn properties_number(
+    app: &App,
+    user: &User,
+    source: Source,
+    ordinal: u32,
+    number: u32,
+    writable: bool,
+) -> Result<Properties> {
+    let loaded = load(app, user, source).await?;
+    let (record_root, metadata) = loaded.metadata(app, user.id).await?;
+    loaded
+        .run(move |raw, root| {
             let parsed = crate::mail::parsed(raw)?;
-            project(
-                source,
-                number,
-                part(message(&parsed, source)?, number)?,
-                writable,
-            )
+            let part = part(message(&parsed, source)?, ordinal)?;
+            let mut props = project(source, number, part, writable)?;
+            props.put(
+                0x0ff9,
+                Value::Binary(record_key(record_root, source.message, number)),
+            );
+            props.put(0x3007, Value::Time(messages::filetime(root.received_at)));
+            props.put(0x3008, Value::Time(messages::filetime(root.modified_at)));
+            super::attachment_state::apply_stored(
+                &mut props,
+                metadata.as_ref().filter(|_| source.message == 0),
+                ordinal,
+                part,
+                source.blob,
+            )?;
+            Ok(props)
         })
         .await
 }
@@ -261,9 +293,10 @@ pub(super) async fn query(
         validate(app, user, source).await?;
         return Ok((position, 0, Vec::new(), Vec::new()));
     }
-    load(app, user, source)
-        .await?
-        .run(move |raw, _| {
+    let loaded = load(app, user, source).await?;
+    let (record_root, metadata) = loaded.metadata(app, user.id).await?;
+    loaded
+        .run(move |raw, root| {
             let parsed = crate::mail::parsed(raw)?;
             let parts = message(&parsed, source)?.attachments().collect::<Vec<_>>();
             ensure!(parts.len() == total, Failure(0x80040109));
@@ -283,7 +316,20 @@ pub(super) async fn query(
                     cursor -= 1;
                     cursor
                 };
-                let props = project(source, index as u32, parts[index], writable)?;
+                let mut props = project(source, index as u32, parts[index], writable)?;
+                props.put(0x3007, Value::Time(messages::filetime(root.received_at)));
+                props.put(0x3008, Value::Time(messages::filetime(root.modified_at)));
+                props.put(
+                    0x0ff9,
+                    Value::Binary(record_key(record_root, source.message, index as u32)),
+                );
+                super::attachment_state::apply_stored(
+                    &mut props,
+                    metadata.as_ref().filter(|_| source.message == 0),
+                    index as u32,
+                    parts[index],
+                    source.blob,
+                )?;
                 let bytes = props.row(&columns, unicode, codepage, 0, rows.remaining())?;
                 sizes.push(bytes.len());
                 rows.raw(&bytes)?;

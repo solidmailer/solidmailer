@@ -594,6 +594,7 @@ def run(port, fixture, tls):
 
     attachment_handle = open_attachment(message_handle, 0)
     assert get_properties(attachment_handle, [0x3707001f, 0x3703001f, 0x0ffe0003, 0x37010102])[0] == ["payload café 📨.bin", ".bin", 7, streamed]
+    unmodified_record, = get_properties(attachment_handle, [0x0ff90102])[0]
     attachment_stream, length = open_stream(attachment_handle, 0x37010102)
     assert length == len(binary_attachment) and all_stream(attachment_stream, length) == binary_attachment
     mail.rops(b"\1\0\0", [attachment_stream])
@@ -1220,6 +1221,220 @@ def run(port, fixture, tls):
         mail.rops(b"\1\0\0", [handle])
     jmap("Email/set", {"destroy": [html_email]})
 
+    # Native attachment changes require both save levels. An immutable child
+    # snapshot must survive further writes until the next attachment save.
+    def create_attachment(parent):
+        _, response, handles = mail.rops(b"\x23\0\0\1", [parent, 0xffffffff])
+        assert response[:6] == b"\x23\1" + b"\0" * 4 and len(response) == 10, response
+        return handles[1], struct.unpack_from("<I", response, 6)[0]
+
+    def save_attachment(parent, attachment, flags=2):
+        return mail.rops(b"\x25\0\0\1" + bytes([flags]), [parent, attachment])
+
+    def attachment_list(parent, number=None):
+        _, response, _ = mail.rops(b"\x52\0\0", [parent])
+        assert response[:6] == b"\x52\0" + b"\0" * 4, response
+        count = struct.unpack_from("<H", response, 6)[0]
+        assert len(response) == 8 + count * 4
+        return list(struct.unpack_from("<" + "I" * count, response, 8))
+
+    def native_attachment_bytes(email_id):
+        parts = jmap("Email/get", {"ids": [email_id], "properties": ["attachments"]})["list"][0]["attachments"]
+        payloads = []
+        for part in parts:
+            connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+            connection.request("GET", f'/jmap/download/{fixture["owner"]}/{part["blobId"]}/attachment', headers={"Authorization": authorization})
+            response = connection.getresponse()
+            value = response.read()
+            assert response.status == 200, (response.status, value[:100])
+            payloads.append(value)
+            connection.close()
+        return parts, payloads
+
+    _, _, attach_drafts = mail.rops(create_request, [store, 0xffffffff])
+    attach_draft = attach_drafts[1]
+    set_properties(attach_draft, [unicode_property(0x0037, "Native attachment draft")])
+    _, _, attach_tables = mail.rops(b"\x21\0\0\1\x40", [attach_draft, 0xffffffff])
+    attach_table = attach_tables[1]
+    live_columns = [0x0e210003, 0x3707001f, 0x0e200003, 0x370b0003]
+    mail.rops(b"\x12\0\0\0" + struct.pack("<H4I", len(live_columns), *live_columns), [attach_table])
+
+    def live_attachments():
+        mail.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [attach_table])
+        _, response, _ = mail.rops(b"\x15\0\0\0\1" + struct.pack("<H", 128), [attach_table])
+        assert response[:6] == b"\x15\0" + b"\0" * 4, response
+        reader = PropertyReader(response[6:])
+        reader.integer(1)
+        rows = [reader.row(live_columns) for _ in range(reader.integer(2))]
+        assert reader.offset == len(reader.value)
+        return rows
+
+    assert live_attachments() == []
+    child, child_number = create_attachment(attach_draft)
+    assert child_number == 0 and attachment_list(attach_draft) == [0]
+    initial = get_properties(child, [0x0ff70003, 0x0e200003, 0x370b0003, 0x30070040, 0x30080040])[0]
+    assert initial[:3] == [1, 64, 0xffffffff] and initial[3] == initial[4]
+    child_record, = get_properties(child, [0x0ff90102])[0]
+    assert get_properties(attach_draft, [0x0e1b000b, 0x0e070003])[0] == [True, 24]
+    filename = "New café 📨.bin"
+    assert set_properties(child, [unicode_property(0x3707, filename), (0x370b0003, struct.pack("<I", 7))])[1] == b"\x0a\0" + b"\0" * 6
+    short_name, extension = get_properties(child, [0x3704001f, 0x3703001f])[0]
+    assert len(short_name.split(".")[0]) <= 8 and short_name.isascii() and extension == ".bin"
+    child_writer, length = open_stream(child, 0x37010102, mode=2)
+    assert length == 0
+    payload = bytes(range(256)) * 400
+    for offset in range(0, len(payload), 32749):
+        assert write_stream(child_writer, payload[offset:offset + 32749])[0] == 0
+    assert live_attachments() == [[0, "attachment", 64, 0xffffffff]], "unsaved child properties leaked into its parent"
+    assert mail.rops(b"\x25\0\0\1\2", [attach_draft, child], maximum=16)[0] == 0x47d
+    assert save_draft(attach_draft)[1][:6] == b"\x0c\0" + b"\0" * 4
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"]
+    assert native_attachment_bytes(attachment_email) == ([], [])
+    assert struct.unpack_from("<I", save_attachment(attach_draft, child, flags=3)[1], 2)[0] == 0x80040102
+    assert save_attachment(attach_draft, child, flags=0x0a)[1] == b"\x25\0" + b"\0" * 4
+    assert live_attachments() == [[0, filename, len(payload), 7]]
+    assert native_attachment_bytes(attachment_email) == ([], []), "attachment save persisted its containing message"
+    suffix = b"after-child-save"
+    write_stream(child_writer, suffix)
+    save_draft(attach_draft)
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"]
+    parts, contents = native_attachment_bytes(attachment_email)
+    assert contents == [payload] and parts[0]["name"] == filename
+    assert get_properties(child, [0x0ff90102])[0] == [child_record], "saving changed an attachment record key"
+    assert get_properties(child, [0x0e200003])[0] == [len(payload) + len(suffix)]
+    assert save_attachment(attach_draft, child)[1] == b"\x25\0" + b"\0" * 4
+    save_draft(attach_draft)
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"]
+    assert native_attachment_bytes(attachment_email)[1] == [payload + suffix]
+    attach_mid = find_draft_mid("Native attachment draft")
+    _, _, read_attach_message = open_message(mail, store, drafts_fid, attach_mid)
+    persisted_child = open_attachment(read_attach_message[1], 0, flags=0)
+    assert get_properties(persisted_child, [0x370b0003, 0x30070040, 0x0ff90102])[0] == [7, initial[3], child_record], "native attachment metadata did not survive reopening"
+    mail.rops(b"\1\0\0", [persisted_child])
+    mail.rops(b"\1\0\0", [read_attach_message[1]])
+    text_child, text_number = create_attachment(attach_draft)
+    assert text_number == 1
+    text_record, = get_properties(text_child, [0x0ff90102])[0]
+    text_payload = b"caf\xe9\0attached\r\n"
+    assert set_properties(text_child, [unicode_property(0x3707, "Second.txt"), unicode_property(0x370e, "text/plain"), unicode_property(0x371b, "windows-1252"),
+                                      (0x37010102, struct.pack("<H", len(text_payload)) + text_payload)])[1] == b"\x0a\0" + b"\0" * 6
+    text_writer, length = open_stream(text_child, 0x37010102, mode=1)
+    assert all_stream(text_writer, length) == text_payload, "opening a stream discarded the inline binary property"
+    mail.rops(b"\1\0\0", [text_writer])
+    assert save_attachment(attach_draft, text_child)[1] == b"\x25\0" + b"\0" * 4
+    save_draft(attach_draft)
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"]
+    assert native_attachment_bytes(attachment_email)[1] == [payload + suffix, text_payload]
+    other_text = open_attachment(attach_draft, text_number, flags=1)
+    set_properties(text_child, [unicode_property(0x3707, "Renamed café.txt")])
+    save_attachment(attach_draft, text_child)
+    set_properties(other_text, [(0x370b0003, struct.pack("<I", 99))])
+    assert struct.unpack_from("<I", save_attachment(attach_draft, other_text)[1], 2)[0] == 0x80040109
+    assert save_attachment(attach_draft, other_text, flags=4)[1] == b"\x25\0" + b"\0" * 4
+    assert get_properties(other_text, [0x3707001f, 0x370b0003])[0] == ["Renamed café.txt", 99], "force saving lost an unrelated attachment edit"
+    save_draft(attach_draft)
+    assert [row[0] for row in live_attachments()] == [0, 1]
+    mail.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [attach_table])
+    _, first_row, _ = mail.rops(b"\x15\0\0\0\1\1\0", [attach_table])
+    assert struct.unpack_from("<H", first_row, 7)[0] == 1
+    assert mail.rops(b"\x24\0\0" + struct.pack("<I", child_number), [attach_draft])[1] == b"\x24\0" + b"\0" * 4
+    _, after_delete, _ = mail.rops(b"\x15\0\0\0\1\1\0", [attach_table])
+    reader = PropertyReader(after_delete[6:])
+    reader.integer(1)
+    assert reader.integer(2) == 1 and reader.row(live_columns)[:2] == [1, "Renamed café.txt"], "deleting before the table cursor skipped the next attachment"
+    assert attachment_list(attach_draft) == [1]
+    save_draft(attach_draft)
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"]
+    assert native_attachment_bytes(attachment_email)[1] == [text_payload]
+    remaining = open_attachment(attach_draft, text_number, flags=0)
+    stream, length = open_stream(remaining, 0x37010102)
+    assert all_stream(stream, length) == text_payload, "saving renumbered an attachment in an open table"
+    mail.rops(b"\1\0\0", [stream])
+    mail.rops(b"\1\0\0", [remaining])
+    existing_editor = open_attachment(attach_draft, text_number, flags=1)
+    existing_writer, length = open_stream(existing_editor, 0x37010102, mode=1)
+    assert all_stream(existing_writer, length) == text_payload
+    unchanged_email = attachment_email
+    save_draft(attach_draft)
+    assert jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"] == [unchanged_email], "opening an existing file rewrote its message"
+    seek_stream(existing_writer, 0, 0)
+    assert write_stream(existing_writer, b"MOD")[0] == 0
+    assert native_attachment_bytes(attachment_email)[1] == [text_payload]
+    save_attachment(attach_draft, existing_editor)
+    save_draft(attach_draft)
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment draft"}})["ids"]
+    assert native_attachment_bytes(attachment_email)[1] == [b"MOD" + text_payload[3:]]
+    # A header edit through EWS changes the immutable MIME version. An
+    # explicit overwrite merges the pending attachment with that new version.
+    set_properties(existing_editor, [(0x370b0003, struct.pack("<I", 42))])
+    save_attachment(attach_draft, existing_editor)
+    attachment_items = soap("FindItem", '<m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape><m:ParentFolderIds><t:DistinguishedFolderId Id="drafts"/></m:ParentFolderIds>', 'Traversal="Shallow"')
+    attachment_item = next(item.find("t:ItemId", namespaces) for item in attachment_items.findall(".//t:Message", namespaces) if item.find("t:Subject", namespaces).text == "Native attachment draft")
+    soap("UpdateItem", '<m:ItemChanges><t:ItemChange><t:ItemId Id=' + quoteattr(attachment_item.attrib["Id"]) + '/><t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Subject"/><t:Message><t:Subject>Native attachment rebased</t:Subject></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>', 'ConflictResolution="AlwaysOverwrite" MessageDisposition="SaveOnly"')
+    assert struct.unpack_from("<I", save_draft(attach_draft)[1], 2)[0] == 0x80040109
+    assert save_draft(attach_draft, 4)[1][:6] == b"\x0c\0" + b"\0" * 4
+    attachment_email, = jmap("Email/query", {"filter": {"subject": "Native attachment rebased"}})["ids"]
+    assert native_attachment_bytes(attachment_email)[1] == [b"MOD" + text_payload[3:]]
+    assert get_properties(existing_editor, [0x370b0003, 0x3707001f, 0x0ff90102])[0] == [42, "Renamed café.txt", text_record]
+    attachment_copy = soap("CopyItem", '<m:ToFolderId><t:DistinguishedFolderId Id="drafts"/></m:ToFolderId><m:ItemIds><t:ItemId Id=' + quoteattr(attachment_item.attrib["Id"]) + '/></m:ItemIds>')
+    attachment_copy_id = attachment_copy.find(".//t:Message/t:ItemId", namespaces).attrib["Id"]
+    soap("UpdateItem", '<m:ItemChanges><t:ItemChange><t:ItemId Id=' + quoteattr(attachment_copy_id) + '/><t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Subject"/><t:Message><t:Subject>Copied native attachment</t:Subject></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>', 'ConflictResolution="AlwaysOverwrite" MessageDisposition="SaveOnly"')
+    _, _, attachment_copy_handles = open_message(mail, store, drafts_fid, find_draft_mid("Copied native attachment"))
+    copied_child = open_attachment(attachment_copy_handles[1], 0, flags=0)
+    assert get_properties(copied_child, [0x370b0003, 0x3707001f])[0] == [42, "Renamed café.txt"]
+    assert get_properties(copied_child, [0x0ff90102])[0] != [text_record], "copying reused the source attachment's identity"
+    mail.rops(b"\1\0\0", [copied_child])
+    mail.rops(b"\1\0\0", [attachment_copy_handles[1]])
+    attachment_copy_email, = jmap("Email/query", {"filter": {"subject": "Copied native attachment"}})["ids"]
+    assert native_attachment_bytes(attachment_copy_email)[1] == [b"MOD" + text_payload[3:]]
+    assert jmap("Email/set", {"destroy": [attachment_copy_email]})["destroyed"] == [attachment_copy_email]
+    assert save_draft(attach_draft, 1)[1][:6] == b"\x0c\0" + b"\0" * 4
+    assert struct.unpack_from("<I", write_stream(existing_writer, b"denied")[1], 2)[0] == 0x80030005
+    _, removed_file, _ = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", 0, child_number), [attach_draft, 0xffffffff])
+    assert struct.unpack_from("<I", removed_file, 2)[0] == 0x8004010f, "a deleted attachment number retargeted the remaining file"
+    still_open_child = open_attachment(attach_draft, text_number, flags=3)
+    assert get_properties(still_open_child, [0x0ff70003])[0] == [0]
+    for handle in [existing_writer, existing_editor, still_open_child, other_text, text_child, child_writer, child, attach_table, attach_draft]:
+        mail.rops(b"\1\0\0", [handle])
+    assert jmap("Email/set", {"destroy": [attachment_email]})["destroyed"] == [attachment_email]
+
+    # A second handle keeps an unsaved attachment alive after its creator is
+    # released. Replacing binary data invalidates existing writable streams.
+    _, _, alias_drafts = mail.rops(create_request, [store, 0xffffffff])
+    alias_draft = alias_drafts[1]
+    set_properties(alias_draft, [unicode_property(0x0037, "Attachment alias lifetime")])
+    alias_creator, alias_number = create_attachment(alias_draft)
+    alias_child = open_attachment(alias_draft, alias_number, flags=1)
+    mail.rops(b"\1\0\0", [alias_creator])
+    assert attachment_list(alias_draft) == [alias_number]
+    _, _, wrong_parent_handles = mail.rops(create_request, [store, 0xffffffff])
+    assert struct.unpack_from("<I", save_attachment(wrong_parent_handles[1], alias_child)[1], 2)[0] == 0x80070057
+    mail.rops(b"\1\0\0", [wrong_parent_handles[1]])
+    set_properties(alias_child, [unicode_property(0x3707, r"C:\mail\Alias.bin")])
+    assert get_properties(alias_child, [0x3707001f, 0x3704001f, 0x3703001f])[0] == ["Alias.bin", "Alias.bin", ".bin"]
+    alias_writer, _ = open_stream(alias_child, 0x37010102, mode=2)
+    write_stream(alias_writer, b"old bytes")
+    set_properties(alias_child, [(0x37010102, b"\0\0")])
+    assert get_properties(alias_child, [0x0e200003, 0x37010102])[0] == [0, b""], "empty binary replacement retained its previous size"
+    replacement = b"replacement\0\xff"
+    set_properties(alias_child, [(0x37010102, struct.pack("<H", len(replacement)) + replacement)])
+    assert struct.unpack_from("<I", write_stream(alias_writer, b"denied")[1], 2)[0] == 0x80040109
+    assert save_attachment(alias_draft, alias_child)[1] == b"\x25\0" + b"\0" * 4
+    save_draft(alias_draft)
+    alias_email, = jmap("Email/query", {"filter": {"subject": "Attachment alias lifetime"}})["ids"]
+    assert native_attachment_bytes(alias_email)[1] == [replacement]
+    readonly_writer, _ = open_stream(alias_child, 0x37010102, mode=1)
+    assert save_attachment(alias_draft, alias_child, flags=0)[1] == b"\x25\0" + b"\0" * 4
+    assert struct.unpack_from("<I", write_stream(readonly_writer, b"denied")[1], 2)[0] == 0x80030005
+    assert mail.rops(b"\x24\0\0" + struct.pack("<I", alias_number), [alias_draft])[1] == b"\x24\0" + b"\0" * 4
+    assert get_properties(alias_draft, [0x0e1b000b, 0x0e070003])[0] == [False, 8]
+    save_draft(alias_draft)
+    alias_email, = jmap("Email/query", {"filter": {"subject": "Attachment alias lifetime"}})["ids"]
+    assert native_attachment_bytes(alias_email) == ([], [])
+    for handle in [readonly_writer, alias_writer, alias_child, alias_draft]:
+        mail.rops(b"\1\0\0", [handle])
+    assert jmap("Email/set", {"destroy": [alias_email]})["destroyed"] == [alias_email]
+
     # Editing admission is per account across contexts, not reset by reconnect.
     held_editors = []
     for _ in range(16):
@@ -1265,6 +1480,7 @@ def run(port, fixture, tls):
     fresh_embedded_attachment = open_attachment(message_handle, 2)
     fresh_embedded, fresh_embedded_mid = open_embedded(fresh_embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"))
     preserved_attachment = open_attachment(message_handle, 0)
+    assert get_properties(preserved_attachment, [0x0ff90102])[0] == [unmodified_record], "header-only edits changed an existing attachment's identity"
     stream, length = open_stream(preserved_attachment, 0x37010102)
     assert all_stream(stream, length) == binary_attachment
     mail.rops(b"\1\0\0", [stream])

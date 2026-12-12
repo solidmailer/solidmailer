@@ -1,6 +1,6 @@
 //! Stable hierarchy cursors share the server-wide snapshot admission budget.
 use super::{
-    attachments, identifiers, messages,
+    attachment_state, attachments, identifiers, messages,
     properties::{Properties, Value},
     store::{self, Folder, Kind},
     wire::Writer,
@@ -20,9 +20,8 @@ pub(super) struct Snapshot {
     kind: TableKind,
     _permit: OwnedSemaphorePermit,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum TableKind {
-    Empty,
     Hierarchy,
     Contents {
         folder: u64,
@@ -32,17 +31,75 @@ enum TableKind {
         source: attachments::Source,
         writable: bool,
     },
+    EditingAttachments {
+        lease: Arc<attachment_state::Lease>,
+    },
 }
-pub(super) fn empty(app: &App) -> Result<Arc<Snapshot>> {
+pub(super) fn editing_root(snapshot: &Snapshot) -> Option<Arc<super::editors::Editor>> {
+    match &snapshot.kind {
+        TableKind::EditingAttachments { lease } => Some(lease.root.clone()),
+        _ => None,
+    }
+}
+pub(super) async fn editing_attachments(
+    app: &App,
+    user: &User,
+    root: &Arc<super::editors::Editor>,
+    flags: u8,
+) -> Result<Arc<Snapshot>> {
+    ensure!(
+        matches!(flags, 0 | 0x40),
+        CoreError::Invalid("invalid attachment table flags".into())
+    );
+    let ids = attachment_state::Set::numbers(root, app, user).await?;
+    let permit = app
+        .snapshot_budget
+        .clone()
+        .try_acquire_many_owned(ids.len() as u32)
+        .map_err(|_| CoreError::RateLimited)?;
     Ok(Arc::new(Snapshot {
-        rows: Vec::new(),
-        kind: TableKind::Empty,
-        _permit: app
-            .snapshot_budget
-            .clone()
-            .try_acquire_many_owned(0)
-            .map_err(|_| CoreError::RateLimited)?,
+        rows: ids
+            .into_iter()
+            .map(|number| (u64::from(number), 0))
+            .collect(),
+        kind: TableKind::EditingAttachments {
+            lease: Arc::new(attachment_state::Set::lease(root)),
+        },
+        _permit: permit,
     }))
+}
+pub(super) async fn refresh(
+    app: &App,
+    user: &User,
+    snapshot: &Arc<Snapshot>,
+) -> Result<Option<Arc<Snapshot>>> {
+    let TableKind::EditingAttachments { lease } = &snapshot.kind else {
+        return Ok(None);
+    };
+    let ids = attachment_state::Set::numbers(&lease.root, app, user).await?;
+    if snapshot
+        .rows
+        .iter()
+        .map(|row| row.0)
+        .eq(ids.iter().map(|number| u64::from(*number)))
+    {
+        return Ok(None);
+    }
+    let permit = app
+        .snapshot_budget
+        .clone()
+        .try_acquire_many_owned(ids.len() as u32)
+        .map_err(|_| CoreError::RateLimited)?;
+    Ok(Some(Arc::new(Snapshot {
+        rows: ids
+            .into_iter()
+            .map(|number| (u64::from(number), 0))
+            .collect(),
+        kind: TableKind::EditingAttachments {
+            lease: lease.clone(),
+        },
+        _permit: permit,
+    })))
 }
 pub(super) async fn attachments(
     app: &App,
@@ -291,22 +348,18 @@ pub(super) async fn query(
         flags & !3 == 0 && !columns.is_empty(),
         CoreError::Invalid("invalid table query".into())
     );
-    if matches!(snapshot.kind, TableKind::Empty) {
-        write_rows(out, 0, 0, forward, 0, Vec::new(), Vec::new())?;
-        return Ok(0);
-    }
-    if let TableKind::Contents { folder, mailbox } = snapshot.kind {
+    if let TableKind::Contents { folder, mailbox } = &snapshot.kind {
         return query_contents(
-            app, user, snapshot, folder, mailbox, columns, position, unicode, codepage, flags,
+            app, user, snapshot, *folder, *mailbox, columns, position, unicode, codepage, flags,
             forward, count, out,
         )
         .await;
     }
-    if let TableKind::Attachments { source, writable } = snapshot.kind {
+    if let TableKind::Attachments { source, writable } = &snapshot.kind {
         let (cursor, returned, bytes, sizes) = attachments::query(
             app,
             user,
-            source,
+            *source,
             snapshot.rows.len(),
             columns.to_vec(),
             position,
@@ -315,7 +368,7 @@ pub(super) async fn query(
             forward,
             count,
             out.remaining(),
-            writable,
+            *writable,
         )
         .await?;
         write_rows(
@@ -325,6 +378,59 @@ pub(super) async fn query(
             forward,
             returned,
             bytes,
+            sizes,
+        )?;
+        return Ok(if flags & 1 != 0 { position } else { cursor });
+    }
+    if let TableKind::EditingAttachments { lease } = &snapshot.kind {
+        let mut cursor = position.min(snapshot.rows.len());
+        let mut rows = Writer::new(out.remaining().saturating_sub(3));
+        let mut returned = 0;
+        let mut sizes = Vec::new();
+        let indexes = if forward {
+            (cursor..snapshot.rows.len())
+                .take(usize::from(count))
+                .collect::<Vec<_>>()
+        } else {
+            (0..cursor)
+                .rev()
+                .take(usize::from(count))
+                .collect::<Vec<_>>()
+        };
+        let numbers = indexes
+            .iter()
+            .map(|index| snapshot.rows[*index].0 as u32)
+            .collect::<Vec<_>>();
+        let properties = if rows.remaining() >= Properties::minimum(columns) && !numbers.is_empty()
+        {
+            attachment_state::Set::properties_batch(
+                &lease.root,
+                app,
+                user,
+                &numbers,
+                lease.root.writable()?,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        for (index, props) in indexes.into_iter().zip(properties) {
+            if rows.remaining() < Properties::minimum(columns) {
+                break;
+            }
+            let row = props.row(columns, unicode, codepage, 0, rows.remaining())?;
+            sizes.push(row.len());
+            rows.raw(&row)?;
+            returned += 1;
+            cursor = if forward { index + 1 } else { index };
+        }
+        write_rows(
+            out,
+            cursor,
+            snapshot.rows.len(),
+            forward,
+            returned,
+            rows.finish(),
             sizes,
         )?;
         return Ok(if flags & 1 != 0 { position } else { cursor });

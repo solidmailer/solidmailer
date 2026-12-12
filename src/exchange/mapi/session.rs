@@ -72,6 +72,7 @@ pub(super) enum Object {
         data: Arc<super::streams::Buffer>,
         position: u64,
         editor: Option<Arc<super::editors::Editor>>,
+        attachment: Option<Arc<super::attachment_state::Attachment>>,
     },
     EditableStream {
         logon: u8,
@@ -79,6 +80,11 @@ pub(super) enum Object {
         data: Arc<super::streams::Editable>,
         position: u64,
         writable: bool,
+        attachment: Option<Arc<super::attachment_state::Attachment>>,
+    },
+    EditableAttachment {
+        logon: u8,
+        attachment: Arc<super::attachment_state::Attachment>,
     },
     Attachment {
         logon: u8,
@@ -105,6 +111,7 @@ impl Object {
             | Self::Embedded { logon, .. }
             | Self::Stream { logon, .. }
             | Self::EditableStream { logon, .. }
+            | Self::EditableAttachment { logon, .. }
             | Self::Attachment { logon, .. }
             | Self::Table { logon, .. } => *logon,
         }

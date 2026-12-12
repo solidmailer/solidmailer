@@ -1,5 +1,6 @@
 //! Native MAPI/HTTP implementation, under development before the Outlook gate.
 mod attachment_edit;
+mod attachment_state;
 mod attachments;
 mod editors;
 mod embedded;

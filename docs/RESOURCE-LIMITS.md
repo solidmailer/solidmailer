@@ -16,7 +16,7 @@ body search index retains the first 8 MiB of normalized text.
 | Mailboxes | 1000 per account, 32 path components, 512 bytes per complete path |
 | Message rows and folder memberships | 100,000 messages and 500,000 memberships per account, in addition to the byte quota |
 | DAV resources and properties | 20,000 nodes and 64 MiB of properties per account |
-| Exchange objects and properties | 250,000 mapped objects and 64 MiB of properties per account; 64 KiB per object |
+| Exchange objects and properties | 250,000 mapped objects and 64 MiB of properties per account; 1 MiB per object |
 | Change histories | Compact at 110,000 events to retain 100,000 per JMAP/DAV entity and per-account Exchange journal |
 | EWS | 64 objects per batch, 100 search results per page, 512 synchronization events per page; bounded XML and response allocation |
 | ActiveSync | 32 devices per account, 16 collections per Sync, 512 mutations or changes per collection, 64 folders per Ping |
@@ -25,6 +25,9 @@ body search index retains the first 8 MiB of normalized text.
 | MAPI development contexts | 16 per account and 1024 globally; 15-minute idle timeout and 12-hour maximum lifetime |
 | MAPI handles and tables | 256 handles and 32 tables per context; table rows share the 300,000-row global mail snapshot budget |
 | MAPI wire data | 256 KiB request, 512 ROPs per batch, 256 handle references, 256 properties per get and 128 table columns; bounded 32 KiB property output |
+| MAPI editing | 16 message editors per account and 64 globally; 128 KiB scalar edits; retained editing metadata shares 2 MiB per account and 8 MiB globally |
+| MAPI writable attachments | 128 per message; 512 KiB of attachment layout metadata; child saves share message editing and stream budgets |
+| MAPI stream files | 32 files and 256 MiB per account; 256 files and 512 MiB globally; binary streams are bounded by the configured message size |
 | Submission | 100 recipients per message |
 | Temporary uploads | 256 grants per account and four configured message sizes; grants expire after 24 hours |
 | Queue | 10,000 pending and 100,000 retained items per sender; 100,000 pending globally |

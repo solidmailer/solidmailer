@@ -358,6 +358,7 @@ pub(super) async fn properties(
         Object::Table { .. }
         | Object::Stream { .. }
         | Object::EditableStream { .. }
+        | Object::EditableAttachment { .. }
         | Object::Attachment { .. }
         | Object::Draft { .. }
         | Object::Embedded { .. } => {

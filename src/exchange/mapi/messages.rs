@@ -24,9 +24,9 @@ pub(super) struct Message {
     recipient_state: Option<Json>,
     preview: Option<String>,
     size: i64,
-    received_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
-    modified_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
     committed_at: DateTime<Utc>,
     message_id: Option<String>,
     has_attachment: bool,
@@ -158,7 +158,7 @@ pub(super) async fn open(
         .pop()
         .ok_or_else(|| CoreError::NotFound.into())
 }
-fn filetime(time: DateTime<Utc>) -> u64 {
+pub(super) fn filetime(time: DateTime<Utc>) -> u64 {
     let seconds = i128::from(time.timestamp()) + 11_644_473_600;
     (seconds * 10_000_000 + i128::from(time.timestamp_subsec_nanos() / 100))
         .clamp(0, i128::from(u64::MAX)) as u64

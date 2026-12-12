@@ -92,6 +92,19 @@ overlapping ranges without overwriting unread bytes. Its failures include the
 required byte counts and missing-destination fields so a following ROP can be
 decoded correctly. A malformed destination index is rejected before any earlier
 operation in the batch can commit.
+File attachments support create, delete, property changes and binary write
+streams. Saving an attachment stages an immutable snapshot in its containing
+message; saving the message commits those snapshots to the shared mail store.
+Later writes remain private until the next attachment save. Conflicting child
+edits require an explicit force save, which merges unrelated property changes.
+Attachment numbers remain stable while their message and table are open,
+including after deletion and saving. Protected record keys survive saves and
+reopening; a message copy receives different attachment keys. Filenames, binary
+bytes, rendering positions, timestamps and supported metadata survive reopening
+through native MAPI and EWS edits. A header-only EWS change can be merged with
+pending attachment changes by explicitly force saving the message. Attachment
+tables track staged additions and deletions and parse each requested window once.
+Saving either parent or child as read-only revokes its existing write aliases.
 Draft attachment and recipient data can be read before
 the first save. Native recipient operations add, replace, delete and remove all
 recipients, with handle-private changes and stable row IDs through saves and
@@ -107,6 +120,11 @@ columns. Fixed editing limits apply across contexts: 16 editors per account and
 editing data shares an 8 MiB server budget and a 2 MiB account budget. Persisted
 Exchange metadata is limited to 1 MiB per object and 64 MiB per account. Clean
 saved handles release their editing admission when no retained stream needs it.
+Writable messages admit up to 128 attachments and a 512 KiB attachment layout.
+Child snapshots and stream files share the existing per-account and global
+editing, file and byte budgets. Opening an attachment or table retains the
+containing editor until the last dependent handle is released. Embedded-message
+reads are available; creating and editing embedded messages are still pending.
 Independent TLS checks cover account and credential isolation, native JMAP
 messages, Unicode recipients, typed property errors, response limits, live read
 flags, forward/backward paging and deletion between pages. Contents projections
@@ -134,12 +152,14 @@ and transfer permits through cancellation. Body-format hints live outside the
 large search index; legacy metadata is rebuilt without changing message IDs,
 UIDs or synchronization state.
 
-Attachment editing has private snapshot and MIME-tree transformation primitives;
-its native object/save handlers are still unfinished. Embedded-message writes, additional stream operations,
+Embedded-message writes, stream region locking,
 distribution-list recipient forms, additional property types, native delivery, address-book queries,
 notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.
+Force-saving pending attachment edits currently requires the previously opened
+attachment layout to remain recognizable. Header-only edits meet that condition;
+merging reordered or externally replaced attachments remains release work.
 EWS calendar/contact operations also remain unfinished. The original v0.0.1 scope
 still includes these paths.
 Classic Outlook for Microsoft 365 on Windows must complete the real-client test

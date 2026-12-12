@@ -1,7 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
-    attachments, editors, embedded, messages,
+    attachment_state, attachments, editors, embedded, messages,
     properties::{self, Properties},
     read_flags, recipients, rpc,
     session::{Context, Fault, Object},
@@ -109,6 +109,16 @@ enum Operation {
         flags: u8,
         number: u32,
     },
+    CreateAttachment {
+        output: u8,
+    },
+    DeleteAttachment {
+        number: u32,
+    },
+    SaveAttachment {
+        response: u8,
+        flags: u8,
+    },
     OpenEmbedded {
         output: u8,
         codepage: u16,
@@ -162,7 +172,9 @@ struct Request {
 }
 impl Request {
     fn response_index(&self) -> u8 {
-        if let Operation::ReadMessage { response, .. } | Operation::Save { response, .. } = self.op
+        if let Operation::ReadMessage { response, .. }
+        | Operation::Save { response, .. }
+        | Operation::SaveAttachment { response, .. } = self.op
         {
             return response;
         }
@@ -174,6 +186,7 @@ impl Request {
         | Operation::OpenStream { output, .. }
         | Operation::CloneStream { output }
         | Operation::OpenAttachment { output, .. }
+        | Operation::CreateAttachment { output }
         | Operation::OpenEmbedded { output, .. }
         | Operation::AttachmentTable { output, .. } = self.op
         {
@@ -217,6 +230,8 @@ impl Request {
             }
             Operation::SeekStream { .. } => 14,
             Operation::AttachmentTable { .. } | Operation::OpenAttachment { .. } => 6,
+            Operation::CreateAttachment { .. } => 10,
+            Operation::DeleteAttachment { .. } | Operation::SaveAttachment { .. } => 6,
             Operation::ValidAttachments => 8,
             Operation::Properties { tags, .. } => 6 + Properties::minimum(tags),
             Operation::AllProperties { .. } => 6 + 2 + 128 * 8,
@@ -384,6 +399,20 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 flags: rops.byte()?,
                 number: rops.u32()?,
             },
+            0x23 => Operation::CreateAttachment {
+                output: rops.byte()?,
+            },
+            0x24 => Operation::DeleteAttachment {
+                number: rops.u32()?,
+            },
+            0x25 => {
+                let response = index;
+                index = rops.byte()?;
+                Operation::SaveAttachment {
+                    response,
+                    flags: rops.byte()?,
+                }
+            }
             0x52 => Operation::ValidAttachments,
             0x46 => Operation::OpenEmbedded {
                 output: rops.byte()?,
@@ -582,11 +611,32 @@ impl Prepared {
                                 context.release_logon(logon);
                                 None
                             }
-                            Object::EditableStream { editor, data, .. } => {
+                            Object::EditableStream {
+                                editor,
+                                data,
+                                attachment,
+                                ..
+                            } => {
                                 drop(data);
+                                drop(attachment);
                                 Some(editor)
                             }
-                            Object::Stream { editor, .. } => editor,
+                            Object::Stream {
+                                editor, attachment, ..
+                            } => {
+                                drop(attachment);
+                                editor
+                            }
+                            Object::EditableAttachment { attachment, .. } => {
+                                let root = attachment.lease.root.clone();
+                                drop(attachment);
+                                Some(root)
+                            }
+                            Object::Table { rows, .. } => {
+                                let root = tables::editing_root(&rows);
+                                drop(rows);
+                                root
+                            }
                             _ => None,
                         };
                         if let Some(editor) = editor {
@@ -726,6 +776,9 @@ async fn projected(
     object: &Object,
     defaults: &[u64; 13],
 ) -> Result<Properties> {
+    if let Object::EditableAttachment { attachment, .. } = object {
+        return attachment.properties(app, user).await;
+    }
     if let Object::Draft { editor, .. }
     | Object::Message {
         editor: Some(editor),
@@ -771,6 +824,72 @@ async fn projected(
     }
     Ok(props)
 }
+fn message_editor(
+    app: &App,
+    user: &User,
+    context: &Context,
+    handles: &[u32],
+    request: &Request,
+    write: bool,
+) -> Result<std::sync::Arc<editors::Editor>> {
+    match object(context, handles, request)? {
+        Object::Draft { editor, .. } => {
+            ensure!(!write || editor.writable()?, CoreError::Forbidden);
+            Ok(editor.clone())
+        }
+        Object::Message {
+            editor: Some(editor),
+            writable,
+            ..
+        } => {
+            ensure!(!write || *writable, CoreError::Forbidden);
+            Ok(editor.clone())
+        }
+        Object::Message {
+            folder,
+            id,
+            blob,
+            codepage,
+            version,
+            writable,
+            ..
+        } => {
+            ensure!(*writable, CoreError::Forbidden);
+            editors::Editor::new(
+                app,
+                user,
+                *folder,
+                *codepage,
+                *id,
+                Some(editors::Saved {
+                    mid: *id,
+                    blob: *blob,
+                    version: *version,
+                }),
+            )
+        }
+        _ => Err(Failure(0x4b9).into()),
+    }
+}
+fn check_stream_owner(
+    editor: &std::sync::Arc<editors::Editor>,
+    attachment: &Option<std::sync::Arc<attachment_state::Attachment>>,
+    data: &std::sync::Arc<streams::Editable>,
+) -> Result<()> {
+    if let Some(attachment) = attachment {
+        attachment.check_stream(data)
+    } else {
+        editor.check_stream(data)
+    }
+}
+fn keep_editor(context: &mut Context, handle: u32, editor: &std::sync::Arc<editors::Editor>) {
+    if let Some(Object::Message {
+        editor: pending, ..
+    }) = context.handles.get_mut(&handle)
+    {
+        *pending = Some(editor.clone());
+    }
+}
 fn message_source(object: &Object) -> Result<(attachments::Source, u32, bool)> {
     match object {
         Object::Message {
@@ -807,6 +926,23 @@ async fn single(
     request: &Request,
     out: &mut Writer,
 ) -> Result<()> {
+    if let Some(Object::Table { rows, .. }) = context.handles.get(&handles[request.index as usize])
+    {
+        if let Some(next) = tables::refresh(app, user, rows).await? {
+            if let Some(Object::Table { rows, position, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            {
+                *position = if let Some(row) = rows.rows.get(*position) {
+                    next.rows.partition_point(|new| new.0 < row.0)
+                } else if let Some(row) = rows.rows.last() {
+                    next.rows.partition_point(|new| new.0 <= row.0)
+                } else {
+                    0
+                };
+                *rows = next;
+            }
+        }
+    }
     match &request.op {
         Operation::Logon { flags, open, dn } => {
             ensure!(flags & 1 != 0, Failure(0x80040102));
@@ -922,6 +1058,8 @@ async fn single(
                 codepage
             } else if let Object::Draft { editor, .. } = selected {
                 editor.codepage
+            } else if let Object::EditableAttachment { attachment, .. } = selected {
+                attachment.lease.root.codepage
             } else {
                 context.codepage
             };
@@ -1043,6 +1181,16 @@ async fn single(
         }
         Operation::SetProperties { values } => {
             let selected = object(context, handles, request)?.clone();
+            if let Object::EditableAttachment { attachment, .. } = &selected {
+                let problems = attachment.set(app, user, values).await?;
+                out.u16(problems.len() as u16)?;
+                for (index, tag, error) in problems {
+                    out.u16(index)?;
+                    out.u32(tag)?;
+                    out.u32(error)?;
+                }
+                return Ok(());
+            }
             let editor = match selected {
                 Object::Draft { editor, .. }
                 | Object::Message {
@@ -1147,7 +1295,7 @@ async fn single(
             let saved = editor.save(app, user, flags == 4).await?;
             let writable = matches!(flags, 2 | 4);
             editor.set_writable(writable)?;
-            let retained = if writable && editor.retained()? {
+            let retained = if editor.retained()? {
                 Some(editor.clone())
             } else {
                 None
@@ -1362,9 +1510,14 @@ async fn single(
                     data,
                     editor,
                     position,
+                    attachment,
                     ..
                 } => {
-                    editor.validate(app, user).await?;
+                    if let Some(attachment) = attachment {
+                        attachment.validate(app, user).await?;
+                    } else {
+                        editor.validate(app, user).await?;
+                    }
                     (streams::Data::Write(data), position, Some(editor))
                 }
                 Object::Stream {
@@ -1374,9 +1527,12 @@ async fn single(
                     folder,
                     message,
                     version,
+                    attachment,
                     ..
                 } => {
-                    if let Some(editor) = &editor {
+                    if let Some(attachment) = attachment {
+                        attachment.validate(app, user).await?;
+                    } else if let Some(editor) = &editor {
                         editor.validate(app, user).await?;
                     } else {
                         let mut tx = app.pool.begin().await?;
@@ -1397,14 +1553,19 @@ async fn single(
                 editor,
                 position,
                 writable,
+                attachment,
                 ..
             } = destination
             else {
                 return Err(Failure(0x80030005).into());
             };
             ensure!(writable, Failure(0x80030005));
-            editor.validate(app, user).await?;
-            editor.check_stream(&destination)?;
+            if let Some(attachment) = &attachment {
+                attachment.validate(app, user).await?;
+            } else {
+                editor.validate(app, user).await?;
+            }
+            check_stream_owner(&editor, &attachment, &destination)?;
             let count = streams::copy(
                 app,
                 data,
@@ -1438,6 +1599,14 @@ async fn single(
             context.can_allocate()?;
             let source = object(context, handles, request)?.clone();
             match &source {
+                Object::EditableStream {
+                    attachment: Some(attachment),
+                    ..
+                }
+                | Object::Stream {
+                    attachment: Some(attachment),
+                    ..
+                } => attachment.validate(app, user).await?,
                 Object::EditableStream { editor, .. }
                 | Object::Stream {
                     editor: Some(editor),
@@ -1463,6 +1632,56 @@ async fn single(
             ensure!(*mode <= 2, Failure(0x80030057));
             context.can_allocate()?;
             let selected = object(context, handles, request)?.clone();
+            if let Object::EditableAttachment { attachment, .. } = &selected {
+                let root = attachment.lease.root.clone();
+                let props = attachment.properties(app, user).await?;
+                if *tag == 0x37010102 {
+                    ensure!(
+                        !matches!(
+                            props.value(0x37050003, true),
+                            Some((_, properties::Value::Int(5)))
+                        ),
+                        Failure(0x80040102)
+                    );
+                    let editable = if *mode != 0 {
+                        Some(attachment.open_stream(app, user, *mode).await?)
+                    } else {
+                        attachment.active_stream()?
+                    };
+                    if let Some(data) = editable {
+                        out.u32(data.length()? as u32)?;
+                        handles[*output as usize] = context.allocate(Object::EditableStream {
+                            logon: request.logon,
+                            editor: root,
+                            data,
+                            position: 0,
+                            writable: *mode != 0,
+                            attachment: Some(attachment.clone()),
+                        })?;
+                        return Ok(());
+                    }
+                } else {
+                    ensure!(*mode == 0, Failure(0x80040102));
+                    ensure!(props.value(*tag, true).is_some(), CoreError::NotFound);
+                }
+                let data = if *tag == 0x37010102 {
+                    attachment.buffer(app, user).await?
+                } else {
+                    streams::projected(app, user, props, *tag, root.codepage, root.clone()).await?
+                };
+                out.u32(data.length as u32)?;
+                handles[*output as usize] = context.allocate(Object::Stream {
+                    logon: request.logon,
+                    folder: root.folder,
+                    message: root.mid,
+                    version: None,
+                    data,
+                    position: 0,
+                    editor: Some(root),
+                    attachment: Some(attachment.clone()),
+                })?;
+                return Ok(());
+            }
             if *mode != 0 {
                 ensure!(
                     matches!(
@@ -1557,6 +1776,7 @@ async fn single(
                     data,
                     position: 0,
                     writable: true,
+                    attachment: None,
                 })?;
                 return Ok(());
             }
@@ -1577,6 +1797,7 @@ async fn single(
                         data,
                         position: 0,
                         writable: false,
+                        attachment: None,
                     })?;
                     return Ok(());
                 }
@@ -1633,6 +1854,7 @@ async fn single(
                 data,
                 position: 0,
                 editor: editing,
+                attachment: None,
             })?;
         }
         Operation::ReadStream { .. }
@@ -1646,10 +1868,15 @@ async fn single(
                 data,
                 position,
                 writable,
+                attachment,
                 ..
             } = object(context, handles, request)?.clone()
             {
-                editor.validate(app, user).await?;
+                if let Some(attachment) = &attachment {
+                    attachment.validate(app, user).await?;
+                } else {
+                    editor.validate(app, user).await?;
+                }
                 let mut next = position;
                 match &request.op {
                     Operation::ReadStream { count } => {
@@ -1674,14 +1901,14 @@ async fn single(
                         ensure!((0..=0x80000000).contains(&wanted), Failure(0x80030019));
                         next = wanted as u64;
                         if next > data.length()? && writable {
-                            editor.check_stream(&data)?;
+                            check_stream_owner(&editor, &attachment, &data)?;
                             data.resize(app, next, editor.clone()).await?;
                         }
                         out.u64(next)?;
                     }
                     Operation::WriteStream { bytes, extended } => {
                         ensure!(writable, Failure(0x80030005));
-                        editor.check_stream(&data)?;
+                        check_stream_owner(&editor, &attachment, &data)?;
                         data.write(app, position, bytes.clone(), editor.clone())
                             .await?;
                         next = position + bytes.len() as u64;
@@ -1693,12 +1920,12 @@ async fn single(
                     }
                     Operation::SetStreamSize { length } => {
                         ensure!(writable, Failure(0x80030005));
-                        editor.check_stream(&data)?;
+                        check_stream_owner(&editor, &attachment, &data)?;
                         data.resize(app, *length, editor.clone()).await?;
                     }
                     Operation::CommitStream => {
                         ensure!(writable, Failure(0x80030005));
-                        editor.check_stream(&data)?;
+                        check_stream_owner(&editor, &attachment, &data)?;
                     }
                     _ => unreachable!(),
                 }
@@ -1719,12 +1946,15 @@ async fn single(
                 position,
                 version,
                 editor,
+                attachment,
                 ..
             } = object(context, handles, request)?.clone()
             else {
                 return Err(Failure(0x80040102).into());
             };
-            if let Some(editor) = editor {
+            if let Some(attachment) = attachment {
+                attachment.validate(app, user).await?;
+            } else if let Some(editor) = editor {
                 editor.validate(app, user).await?;
             } else {
                 let mut tx = app.pool.begin().await?;
@@ -1776,17 +2006,64 @@ async fn single(
             };
             *position = next;
         }
+        Operation::CreateAttachment { output } => {
+            context.can_allocate()?;
+            let root = message_editor(app, user, context, handles, request, true)?;
+            let attachment = attachment_state::Attachment::create(&root, app, user).await?;
+            out.u32(attachment.number)?;
+            keep_editor(context, handles[request.index as usize], &root);
+            handles[*output as usize] = context.allocate(Object::EditableAttachment {
+                logon: request.logon,
+                attachment,
+            })?;
+        }
+        Operation::DeleteAttachment { number } => {
+            let root = message_editor(app, user, context, handles, request, true)?;
+            attachment_state::Set::remove(&root, app, user, *number).await?;
+            keep_editor(context, handles[request.index as usize], &root);
+        }
+        Operation::SaveAttachment { response, flags } => {
+            let Object::EditableAttachment { attachment, .. } =
+                object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            let parent = object_at(context, handles, request.logon, *response)?;
+            let root = match parent {
+                Object::Draft { editor, .. }
+                | Object::Message {
+                    editor: Some(editor),
+                    ..
+                } => editor,
+                _ => return Err(Failure(0x4b9).into()),
+            };
+            ensure!(
+                std::sync::Arc::ptr_eq(root, &attachment.lease.root),
+                Failure(0x80070057)
+            );
+            attachment.save(app, user, *flags).await?;
+        }
         Operation::AttachmentTable { output, flags } => {
-            if let Object::Draft { editor, .. } = object(context, handles, request)? {
-                ensure!(matches!(flags, 0 | 0x40), Failure(0x80070057));
-                ensure!(editor.saved()?.is_none(), Failure(0x80040102));
-                handles[*output as usize] = context.allocate(Object::Table {
+            if matches!(
+                object(context, handles, request)?,
+                Object::Draft { .. }
+                    | Object::Message { writable: true, .. }
+                    | Object::Message {
+                        editor: Some(_),
+                        ..
+                    }
+            ) {
+                let root = message_editor(app, user, context, handles, request, false)?;
+                let rows = tables::editing_attachments(app, user, &root, *flags).await?;
+                let handle = context.allocate(Object::Table {
                     logon: request.logon,
-                    rows: tables::empty(app)?,
+                    rows,
                     columns: Vec::new(),
                     position: 0,
                     unicode: flags & 0x40 != 0,
                 })?;
+                keep_editor(context, handles[request.index as usize], &root);
+                handles[*output as usize] = handle;
                 return Ok(());
             }
             let (source, _, writable) = message_source(object(context, handles, request)?)?;
@@ -1804,7 +2081,31 @@ async fn single(
             flags,
             number,
         } => {
-            let (source, codepage, writable) = message_source(object(context, handles, request)?)?;
+            let selected = object(context, handles, request)?.clone();
+            if matches!(
+                selected,
+                Object::Draft { .. }
+                    | Object::Message { writable: true, .. }
+                    | Object::Message {
+                        editor: Some(_),
+                        ..
+                    }
+            ) {
+                context.can_allocate()?;
+                ensure!(matches!(flags, 0 | 1 | 3), Failure(0x80070057));
+                let root = message_editor(app, user, context, handles, request, false)?;
+                ensure!(*flags != 1 || root.writable()?, CoreError::Forbidden);
+                let write = flags & 1 != 0 && root.writable()?;
+                let attachment =
+                    attachment_state::Attachment::open(&root, app, user, *number, write).await?;
+                keep_editor(context, handles[request.index as usize], &root);
+                handles[*output as usize] = context.allocate(Object::EditableAttachment {
+                    logon: request.logon,
+                    attachment,
+                })?;
+                return Ok(());
+            }
+            let (source, codepage, writable) = message_source(&selected)?;
             ensure!(matches!(flags, 0 | 1 | 3), Failure(0x80070057));
             ensure!(*flags != 1 || writable, Failure(0x80070005));
             let writable = writable && flags & 1 != 0;
@@ -1820,6 +2121,25 @@ async fn single(
             })?;
         }
         Operation::ValidAttachments => {
+            if matches!(
+                object(context, handles, request)?,
+                Object::Draft { .. }
+                    | Object::Message { writable: true, .. }
+                    | Object::Message {
+                        editor: Some(_),
+                        ..
+                    }
+            ) {
+                let root = message_editor(app, user, context, handles, request, false)?;
+                let ids = attachment_state::Set::numbers(&root, app, user).await?;
+                ensure!(out.remaining() >= 2 + ids.len() * 4, Failure(0x47d));
+                out.u16(ids.len() as u16)?;
+                for id in ids {
+                    out.u32(id)?;
+                }
+                keep_editor(context, handles[request.index as usize], &root);
+                return Ok(());
+            }
             if matches!(object(context, handles, request)?, Object::Draft { .. }) {
                 out.u16(0)?;
                 return Ok(());
@@ -1837,14 +2157,20 @@ async fn single(
             codepage,
             mode,
         } => {
-            let Object::Attachment {
-                source,
-                number,
-                writable,
-                ..
-            } = object(context, handles, request)?.clone()
-            else {
-                return Err(Failure(0x4b9).into());
+            let (source, number, writable) = match object(context, handles, request)?.clone() {
+                Object::Attachment {
+                    source,
+                    number,
+                    writable,
+                    ..
+                } => (source, number, writable),
+                Object::EditableAttachment { attachment, .. } => {
+                    attachment.validate(app, user).await?;
+                    let (source, ordinal) =
+                        attachment_state::Set::source(&attachment.lease.root, attachment.number)?;
+                    (source, ordinal, attachment.writable()?)
+                }
+                _ => return Err(Failure(0x4b9).into()),
             };
             ensure!(*mode <= 2, Failure(0x80070057));
             ensure!(*mode == 0 || writable, Failure(0x80070005));

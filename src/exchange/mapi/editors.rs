@@ -75,7 +75,7 @@ impl Budgets {
         })
     }
 }
-struct Memory {
+pub(super) struct Memory {
     global: OwnedSemaphorePermit,
     own: OwnedSemaphorePermit,
     global_bytes: Arc<Semaphore>,
@@ -103,7 +103,7 @@ impl Admission {
     }
 }
 impl Memory {
-    fn resize(&mut self, size: usize) -> Result<()> {
+    pub fn resize(&mut self, size: usize) -> Result<()> {
         let current = self.global.num_permits();
         if size > current {
             let size = u32::try_from(size - current).map_err(|_| CoreError::Quota)?;
@@ -126,7 +126,7 @@ impl Memory {
         Ok(())
     }
 }
-fn value_bytes(values: &BTreeMap<u16, Value>) -> usize {
+pub(super) fn value_bytes(values: &BTreeMap<u16, Value>) -> usize {
     values
         .values()
         .map(|value| {
@@ -187,6 +187,7 @@ pub(super) struct Editor {
     created: DateTime<Utc>,
     state: Mutex<State>,
     _admission: Admission,
+    pub attachments: super::attachment_state::Set,
 }
 impl Editor {
     pub fn new(
@@ -217,6 +218,7 @@ impl Editor {
                 writable: true,
             }),
             _admission: admission,
+            attachments: super::attachment_state::Set::default(),
         }))
     }
     pub fn saved(&self) -> Result<Option<Saved>> {
@@ -237,6 +239,7 @@ impl Editor {
         Ok(())
     }
     pub fn retained(&self) -> Result<bool> {
+        let attachments = self.attachments.retained()?;
         let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
         state
             .streams
@@ -244,10 +247,19 @@ impl Editor {
         let size =
             value_bytes(&state.values) + row_bytes(&state.recipients) + 512 * state.streams.len();
         state.memory.resize(size)?;
-        Ok(!state.streams.is_empty()
+        Ok(attachments
+            || !state.streams.is_empty()
             || !state.values.is_empty()
             || state.clear_recipients
             || !state.recipients.is_empty())
+    }
+    pub fn reserve_metadata(&self, size: usize) -> Result<Memory> {
+        let mut memory = self._admission.memory()?;
+        memory.resize(size)?;
+        Ok(memory)
+    }
+    pub fn record_id(&self) -> Uuid {
+        self.id
     }
     pub fn active_stream(&self, tag: u32) -> Result<Option<Arc<streams::Editable>>> {
         let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
@@ -316,11 +328,17 @@ impl Editor {
                 }
                 (0x1013, 0x102, Some(Value::Binary(value))) => !value.contains(&0),
                 (0x3fde, 3, Some(Value::Int(value))) => matches!(value, 1252 | 65001),
-                (0x0e07, 3, Some(Value::Int(value))) => value & !9 == 0,
+                (0x0e07, 3, Some(Value::Int(value))) => value & !0x3ff == 0,
                 _ => false,
             };
             if accepted {
-                pending.insert(id, normalized.unwrap());
+                let mut value = normalized.unwrap();
+                if id == 0x0e07 {
+                    if let Value::Int(flags) = &mut value {
+                        *flags &= 9;
+                    }
+                }
+                pending.insert(id, value);
             } else {
                 problems.push((index as u16, *tag, 0x80070005));
             }
@@ -503,6 +521,12 @@ impl Editor {
             if id == 0x0e07 {
                 if let Value::Int(flags) = value {
                     props.put(0x0e69, Value::Bool(flags & 1 != 0));
+                    let original = match props.value(0x0e070003, true) {
+                        Some((_, Value::Int(value))) => *value,
+                        _ => 0,
+                    };
+                    props.put(0x0e07, Value::Int((original & !9) | (flags & 9)));
+                    continue;
                 }
             }
             if id == 0x1013 {
@@ -513,12 +537,24 @@ impl Editor {
         if saved.is_none() || recipient_changed {
             self.recipients(app, user).await?.display(&mut props);
         }
+        if let Some(has) = self.attachments.has_attachments()? {
+            props.put(0x0e1b, Value::Bool(has));
+            let flags = match props.value(0x0e070003, true) {
+                Some((_, Value::Int(value))) => *value,
+                _ => 0,
+            };
+            props.put(
+                0x0e07,
+                Value::Int(if has { flags | 16 } else { flags & !16 }),
+            );
+        }
         props.put(0x0ff4, Value::Int(if writable { 7 } else { 2 }));
         props.put(0x0ff7, Value::Int(u32::from(writable)));
         Ok(props)
     }
     pub async fn save(self: &Arc<Self>, app: &App, user: &User, force: bool) -> Result<Saved> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
+        let mut attachment_plan = self.attachments.plan()?;
         let (saved, mut values, clear, changes, files) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
             ensure!(state.writable, CoreError::Forbidden);
@@ -575,15 +611,36 @@ impl Editor {
                 force || current.change_number == saved.version,
                 Failure(0x80040109)
             );
-            if values.is_empty() && !recipient_changed {
+            if let Some(plan) = &mut attachment_plan {
+                plan.rebase(
+                    app,
+                    &mut tx,
+                    user.id,
+                    current.id,
+                    current.blob_id,
+                    hold.clone(),
+                )
+                .await?;
+            }
+            if values.is_empty()
+                && !recipient_changed
+                && !attachment_plan.as_ref().is_some_and(|plan| plan.changed())
+            {
                 let saved = Saved {
                     mid: self.mid,
                     blob: current.blob_id,
                     version: current.change_number,
                 };
                 sqlx::query("UPDATE messages SET mapi_committed_at=clock_timestamp() WHERE owner_id=$1 AND id=$2").bind(user.id).bind(current.id).execute(&mut *tx).await?;
+                let attachments = attachment_plan
+                    .as_ref()
+                    .map(|plan| plan.ready_without_changes(self))
+                    .transpose()?;
                 tx.commit().await?;
                 connection.complete = true;
+                if let Some(ready) = attachments {
+                    self.attachments.commit(ready, saved.blob)?;
+                }
                 self.state.lock().map_err(|_| CoreError::RateLimited)?.saved = Some(saved);
                 return Ok(saved);
             }
@@ -650,6 +707,11 @@ impl Editor {
                 }
             }
         }
+        let (attachment_blobs, attachment_order) = if let Some(plan) = &attachment_plan {
+            plan.apply(app, &mut value, hold.clone()).await?
+        } else {
+            (BTreeMap::new(), Vec::new())
+        };
         if value.get("bodyStructure").is_some() {
             value.as_object_mut().unwrap().remove("attachments");
             crate::exchange::ews::composition_part(&mut value["bodyStructure"]);
@@ -673,7 +735,20 @@ impl Editor {
             .as_str()
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.with_timezone(&Utc));
-        let raw = interop::compose_held(app, &mut tx, user, &value, hold.clone()).await?;
+        let raw = if attachment_plan.is_some() {
+            interop::compose_with_blobs(app, &mut tx, user, &value, attachment_blobs, hold.clone())
+                .await?
+        } else {
+            interop::compose_held(app, &mut tx, user, &value, hold.clone()).await?
+        };
+        let (raw, ready) = if let Some(plan) = &attachment_plan {
+            let (raw, ready) = plan
+                .inspect(self, app, raw, attachment_order, hold.clone())
+                .await?;
+            (raw, Some(ready))
+        } else {
+            (raw, None)
+        };
         let id = if let Some(source) = source {
             interop::replace_held(
                 app,
@@ -712,6 +787,9 @@ impl Editor {
         if recipient_changed {
             recipient_rows.save(&mut tx, user.id, id).await?;
         }
+        if let Some(ready) = &ready {
+            ready.persist(&mut tx, user.id, id, blob).await?;
+        }
         sqlx::query(
             "UPDATE messages SET mapi_committed_at=clock_timestamp() WHERE owner_id=$1 AND id=$2",
         )
@@ -727,6 +805,9 @@ impl Editor {
         .await?;
         tx.commit().await?;
         connection.complete = true;
+        if let Some(ready) = ready {
+            self.attachments.commit(ready, blob)?;
+        }
         let saved = Saved {
             mid: self.mid,
             blob,

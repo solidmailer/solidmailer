@@ -13,6 +13,25 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 /// A caller-owned allocation reservation follows every blocking MIME worker.
 pub(crate) type Hold = std::sync::Arc<dyn Send + Sync>;
+pub(crate) fn mime_part(part: mail_parser::MessagePart<'_>, root: Uuid) -> Result<Value> {
+    let properties = [
+        "partId",
+        "blobId",
+        "size",
+        "name",
+        "type",
+        "charset",
+        "disposition",
+        "cid",
+        "language",
+        "location",
+        "subParts",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    super::mime::part(part, &super::types::BlobId::whole(root), &properties, 0)
+}
 
 fn context(app: &App) -> Context {
     Context {

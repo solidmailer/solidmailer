@@ -145,9 +145,21 @@ pub(super) fn windows_1252(character: char) -> u8 {
             .unwrap_or(b'?'),
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Properties(BTreeMap<u32, Value>);
 impl Properties {
+    pub fn memory(&self) -> usize {
+        self.0
+            .values()
+            .map(|value| {
+                64 + match value {
+                    Value::Text(value) => value.len(),
+                    Value::Binary(value) => value.len(),
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
     pub fn remove(&mut self, id: u16) {
         self.0.retain(|tag, _| *tag >> 16 != u32::from(id));
     }
