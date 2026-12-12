@@ -185,16 +185,34 @@ pub(crate) async fn replace_held(
     let mapping: Option<(Uuid,Value)> = sqlx::query_as("SELECT public_id,properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
         .bind(owner).bind(source).fetch_optional(&mut **tx).await?;
     let (public, properties) = mapping.unwrap_or((source, serde_json::json!({})));
+    let notification_start: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT current_seq FROM exchange_event_states WHERE owner_id=$1),0)",
+    )
+    .bind(owner)
+    .fetch_one(&mut **tx)
+    .await?;
     remove(tx, owner, source).await?;
     let saved = if let Some(hold) = hold {
         insert_held(app, tx, owner, raw, boxes, flags, received, hold).await?
     } else {
         insert(app, tx, owner, raw, boxes, flags, received).await?
     };
-    for (mailbox, instance) in instances {
+    for (mailbox, instance) in &instances {
         sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4")
             .bind(instance).bind(owner).bind(mailbox).bind(saved).execute(&mut **tx).await?;
     }
+    // Immutable MIME replacement retains the logical MAPI object. Rewrite
+    // only this transaction's fresh journal records, after final IDs are known;
+    // existing EWS creation/deletion history keeps its original semantics.
+    let retained = instances
+        .iter()
+        .filter(|(mailbox, _)| boxes.contains(mailbox))
+        .map(|(mailbox, _)| *mailbox)
+        .collect::<Vec<_>>();
+    sqlx::query("UPDATE exchange_events e SET mapi_mid=mm.mapi_id,mapi_operation=CASE WHEN mm.mailbox_id=ANY($4::uuid[]) THEN 'updated' ELSE 'created' END FROM mailbox_messages mm WHERE e.owner_id=$1 AND e.source_id=$2 AND e.kind='message' AND e.operation='created' AND e.seq>$3 AND mm.owner_id=e.owner_id AND mm.message_id=e.source_id AND mm.mailbox_id=e.collection_id")
+        .bind(owner).bind(saved).bind(notification_start).bind(&retained).execute(&mut **tx).await?;
+    sqlx::query("UPDATE exchange_events SET mapi_folder=NULL WHERE owner_id=$1 AND source_id=$2 AND kind='message' AND operation='destroyed' AND seq>$3 AND collection_id=ANY($4::uuid[])")
+        .bind(owner).bind(source).bind(notification_start).bind(&retained).execute(&mut **tx).await?;
     let generated: Uuid =
         sqlx::query_scalar("SELECT thread_id FROM messages WHERE owner_id=$1 AND id=$2")
             .bind(owner)

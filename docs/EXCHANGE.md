@@ -202,6 +202,23 @@ Canceled or incomplete operations invalidate their context, including when an
 HTTP body is abandoned after earlier operations have allocated handles or
 committed changes. Admission also follows chunks retained by the socket writer.
 A client must establish a fresh context after such a failure.
+Native object subscriptions receive folder creation, deletion, modification and
+reparenting, message creation, deletion and modification, and transport NewMail
+events from the durable account journal. Deleted folder parents and per-view
+message IDs remain available after their source rows disappear. MIME replacement
+retains the native message ID and reports a modification. Empty Execute batches
+drain pending details; bounded replies retain unsent records and include
+`RopPending` when it fits. A record producing both NewMail and ObjectCreated may
+span two replies without losing the second detail. Expired journal cursors fail
+explicitly and require a fresh context.
+`NotificationWait` streams the shared progress framing for up to five minutes.
+It permits concurrent Execute requests and has a separate long-poll admission
+limit. Idle waits retain no database connection, poll for writes from other
+processes, and recheck active accounts, domains and application credentials.
+Canceling a wait releases its lease and preserves the ordinary mailbox context;
+duplicate waits fail without invalidating the first. Automatic table-view
+notifications, informative move/copy events for message transfers, search-folder
+events and incremental synchronization remain release work.
 Retained stream data uses anonymous files created with mode `0600`, reclaimed
 when handles or contexts are released. Limits apply across all contexts: 32 files
 and 256 MiB per account, 256 files and 512 MiB server-wide. Admission precedes
@@ -215,7 +232,7 @@ Embedded-message writes, stream region locking,
 distribution-list recipient forms, additional property types, client spooler modes,
 deferred/expiry/resend processing, transport non-delivery reports, additional
 address-book reference relationships and additional template locales/types,
-notifications and synchronization are still
+the remaining notification and synchronization operations are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.
 Force-saving pending attachment edits currently requires the previously opened

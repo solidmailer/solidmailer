@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from dissect.util.compression import lzxpress
 
 
-def run(port, fixture, tls):
+def run(port, fixture, tls, notifications_only=False):
     # Validate the published DIRECT2 patterns with a separate decoder as well
     # as the native Rust codec's structured property tests.
     for data, expected in [(b"\0\0\0\x11ABC\x10\0DEF", b"ABCABCDEF"),
@@ -105,6 +105,12 @@ def run(port, fixture, tls):
         url = urlsplit(published[-1])
         paths.append(url.path + "?" + url.query)
     mail, address_book = Client(paths[0]), Client(paths[1])
+    if notifications_only:
+        connect = dn.encode("ascii") + b"\0" + struct.pack("<5I", 0, 1252, 1033, 1033, 0)
+        logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(dn) + 1) + dn.encode("ascii") + b"\0"
+        import mapi_notifications
+        mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
+        return
     server_dn = document.find(f".//{{{result_ns}}}ServerDN").text
     database_dn = document.find(f".//{{{result_ns}}}MdbDN").text
 
@@ -1862,4 +1868,6 @@ def run(port, fixture, tls):
     assert mail.call("Disconnect", b"\0" * 4)[0] == 0
     assert mail.call("PING")[0] == 10
     assert mail.call("Connect", b"\xff")[0] == 12
+    import mapi_notifications
+    mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
     print("Independent MAPI/HTTP discovery, binary context lifecycle, isolation, credential binding and framing checks passed.")

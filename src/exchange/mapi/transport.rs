@@ -11,12 +11,17 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes, HttpBody},
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
+use std::{
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -187,6 +192,9 @@ async fn handle(
             ensure!(endpoint == Endpoint::AddressBook, Fault(5));
             return referral(state, actor, &headers, &body, kind);
         }
+        if endpoint == Endpoint::Mail && kind == "NotificationWait" {
+            return notification_wait(state, actor, &headers, &body, client);
+        }
         if (endpoint == Endpoint::Mail && kind == "Execute")
             || (endpoint == Endpoint::AddressBook && super::nspi::supports(kind))
         {
@@ -220,6 +228,121 @@ async fn handle(
             }
         }
     }
+}
+// The body lease closes immediately on disconnect, independently of when Tokio
+// next polls the canceled worker. A replacement wait cannot overlap its lease.
+struct NotificationBody {
+    body: Body,
+    _wait: super::session::WaitGuard,
+}
+impl HttpBody for NotificationBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+fn notification_wait(
+    state: HttpState,
+    actor: Actor,
+    headers: &HeaderMap,
+    body: &[u8],
+    client: Uuid,
+) -> Result<Response> {
+    let mut input = Reader::new(body);
+    input.u32().map_err(|_| Fault(12))?; // Flags are ignored by MS-OXCMAPIHTTP.
+    auxiliary(&mut input).map_err(|_| Fault(12))?;
+    input.finish().map_err(|_| Fault(12))?;
+    let token = cookie(headers)?.ok_or(Fault(13))?;
+    let session =
+        state
+            .app
+            .mapi_sessions
+            .get(token, actor.user.id, actor.credential, Endpoint::Mail)?;
+    let admission = state
+        .app
+        .long_polls
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| CoreError::RateLimited)?;
+    let body_wait = session.begin_wait(client)?;
+    let execution_wait = body_wait.clone();
+    let execution = async move {
+        let _wait = execution_wait;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        let mut changes = state.app.changes.subscribe();
+        let pending = loop {
+            _wait.valid()?;
+            let changed = session.notifications.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let result = tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + Duration::from_secs(3)),
+                super::notifications::pending(
+                    &state.app,
+                    actor.user.id,
+                    &session.notifications,
+                    actor.credential,
+                ),
+            )
+            .await;
+            match result {
+                Ok(Ok(true)) => break true,
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => {
+                    if error
+                        .downcast_ref::<Fault>()
+                        .is_some_and(|fault| matches!(fault.0, 11 | 15))
+                    {
+                        session.invalidate();
+                    }
+                    return Err(error);
+                }
+                Err(_) if tokio::time::Instant::now() >= deadline => break false,
+                Err(_) => return Err(Fault(1).into()),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break false,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = &mut changed => {},
+                _ = async {
+                    // This is only an optimization: another process can write
+                    // the journal, so the one-second database poll is required.
+                    loop {
+                        match changes.recv().await {
+                            Ok(notice) if notice.owner == actor.user.id => break,
+                            Ok(_) => {},
+                            Err(_) => break,
+                        }
+                    }
+                } => {},
+            }
+        };
+        _wait.valid()?;
+        let mut out = Writer::new(16);
+        out.u32(0)?;
+        out.u32(0)?;
+        out.u32(u32::from(pending))?;
+        out.u32(0)?;
+        Ok(out.finish())
+    };
+    let mut response = super::progress::response(execution, None, admission);
+    let body = std::mem::replace(response.body_mut(), Body::empty());
+    *response.body_mut() = Body::new(NotificationBody {
+        body,
+        _wait: body_wait,
+    });
+    response_headers(&mut response, headers, 0, None, Endpoint::Mail);
+    Ok(response)
 }
 fn validate<'a>(
     actor: &Actor,

@@ -16,6 +16,10 @@ from cryptography import x509
 fixture = json.load(sys.stdin)
 port = int(sys.argv[1])
 tls = ssl._create_unverified_context()  # Ephemeral test fixture certificate only.
+if len(sys.argv) > 2 and sys.argv[2] == "notifications":
+    import mapi_clients
+    mapi_clients.run(port, fixture, tls, notifications_only=True)
+    sys.exit(0)
 OUTLOOK = "http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006"
 RESULT = "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a"
 

@@ -6,6 +6,7 @@ mod editors;
 mod embedded;
 mod identifiers;
 mod messages;
+mod notifications;
 mod nspi;
 mod progress;
 mod properties;

@@ -118,8 +118,12 @@ pub(crate) async fn persist(
                 .bind(owner)
                 .fetch_one(&mut **tx)
                 .await?;
-        let (_, _, seq) =
+        let (message, _, seq) =
             core::append_tx(tx, *owner, inbox, blob, parsed, raw.len() as i64, &[], None).await?;
+        // Transport delivery is distinguishable from imports and ordinary
+        // mailbox copies. Keep that fact in the same committed journal entry.
+        sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
+            .bind(owner).bind(inbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;
         outcome.notices.push((*owner, seq));
     }
     if save_sent {

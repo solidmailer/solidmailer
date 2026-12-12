@@ -30,10 +30,15 @@ pub(super) struct Context {
     pub client: Uuid,
     pub handles: HashMap<u32, Object>,
     pub logons: HashMap<u8, [u64; 13]>,
+    pub notifications: Arc<super::notifications::State>,
     next_handle: u32,
 }
 #[derive(Clone)]
 pub(super) enum Object {
+    Notification {
+        logon: u8,
+        subscription: Arc<super::notifications::Subscription>,
+    },
     Store {
         logon: u8,
     },
@@ -104,7 +109,8 @@ pub(super) enum Object {
 impl Object {
     pub fn logon(&self) -> u8 {
         match self {
-            Self::Store { logon }
+            Self::Notification { logon, .. }
+            | Self::Store { logon }
             | Self::Folder { logon, .. }
             | Self::Message { logon, .. }
             | Self::Draft { logon, .. }
@@ -151,7 +157,15 @@ impl Context {
     }
     pub fn release_logon(&mut self, logon: u8) {
         self.logons.remove(&logon);
-        self.handles.retain(|_, object| object.logon() != logon);
+        self.handles.retain(|_, object| {
+            if object.logon() == logon {
+                super::notifications::cancel(object);
+                false
+            } else {
+                true
+            }
+        });
+        self.notifications.changed.notify_waiters();
     }
 }
 pub(super) struct Session {
@@ -162,10 +176,42 @@ pub(super) struct Session {
     expires: AtomicU64,
     invalid: AtomicBool,
     context: Arc<AsyncMutex<Context>>,
+    pub client: Uuid,
+    pub notifications: Arc<super::notifications::State>,
+    waiting: Mutex<std::sync::Weak<WaitState>>,
+    started: Instant,
 }
 impl Session {
+    pub fn valid(&self) -> Result<()> {
+        ensure!(!self.invalid.load(Ordering::Acquire), Fault(15));
+        let now = self.started.elapsed().as_secs();
+        ensure!(
+            self.expires.load(Ordering::Acquire) > now
+                && now.saturating_sub(self.created) < LIFETIME,
+            Fault(10)
+        );
+        Ok(())
+    }
+    pub fn begin_wait(self: &Arc<Self>, client: Uuid) -> Result<WaitGuard> {
+        self.valid()?;
+        ensure!(self.client == client, Fault(4));
+        let mut waiting = self.waiting.lock().map_err(|_| Fault(1))?;
+        ensure!(
+            !waiting
+                .upgrade()
+                .is_some_and(|wait| !wait.closed.load(Ordering::Acquire)),
+            Fault(15)
+        );
+        let state = Arc::new(WaitState {
+            session: self.clone(),
+            closed: AtomicBool::new(false),
+        });
+        *waiting = Arc::downgrade(&state);
+        Ok(WaitGuard(state))
+    }
     pub fn invalidate(&self) {
         self.invalid.store(true, Ordering::Release);
+        self.notifications.close();
     }
     pub fn operation(self: &Arc<Self>) -> Operation {
         Operation {
@@ -181,9 +227,38 @@ impl Session {
         match self.context.clone().try_lock_owned() {
             Ok(guard) => Ok(guard),
             Err(_) => {
-                self.invalid.store(true, Ordering::Release);
+                self.invalidate();
                 Err(Fault(15).into())
             }
+        }
+    }
+}
+struct WaitState {
+    session: Arc<Session>,
+    closed: AtomicBool,
+}
+#[derive(Clone)]
+pub(super) struct WaitGuard(Arc<WaitState>);
+impl WaitGuard {
+    pub fn valid(&self) -> Result<()> {
+        ensure!(!self.0.closed.load(Ordering::Acquire), Fault(15));
+        self.0.session.valid()
+    }
+}
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if !self.0.closed.swap(true, Ordering::AcqRel) {
+            let session = &self.0.session;
+            let now = session.started.elapsed().as_secs();
+            if !session.invalid.load(Ordering::Acquire)
+                && now.saturating_sub(session.created) < LIFETIME
+            {
+                session.expires.store(
+                    (now + IDLE).min(session.created + LIFETIME),
+                    Ordering::Release,
+                );
+            }
+            session.notifications.changed.notify_waiters();
         }
     }
 }
@@ -201,7 +276,7 @@ impl Operation {
 impl Drop for Operation {
     fn drop(&mut self) {
         if !self.complete {
-            self.session.invalid.store(true, Ordering::Release);
+            self.session.invalidate();
         }
     }
 }
@@ -274,6 +349,7 @@ impl Registry {
         let mut bytes = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut bytes);
         let token = URL_SAFE_NO_PAD.encode(bytes);
+        let notifications = Arc::new(super::notifications::State::default());
         sessions.insert(
             digest(&token)?,
             Arc::new(Session {
@@ -283,11 +359,16 @@ impl Registry {
                 created: now,
                 expires: AtomicU64::new(now + IDLE),
                 invalid: AtomicBool::new(false),
+                client,
+                notifications: notifications.clone(),
+                waiting: Mutex::new(std::sync::Weak::new()),
+                started: self.started,
                 context: Arc::new(AsyncMutex::new(Context {
                     codepage,
                     client,
                     handles: HashMap::new(),
                     logons: HashMap::new(),
+                    notifications,
                     next_handle: 0,
                 })),
             }),
@@ -339,7 +420,7 @@ impl Registry {
                     && session.endpoint == endpoint,
                 Fault(11)
             );
-            session.invalid.store(true, Ordering::Release);
+            session.invalidate();
         }
         sessions.remove(&id);
         Ok(())
@@ -349,6 +430,36 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_waits_have_independent_cancelable_leases() {
+        let registry = Registry::default();
+        let owner = Uuid::new_v4();
+        let client = Uuid::new_v4();
+        let token = registry
+            .create(owner, None, Endpoint::Mail, 1252, client)
+            .unwrap();
+        let session = registry.get(&token, owner, None, Endpoint::Mail).unwrap();
+        assert!(session.begin_wait(Uuid::new_v4()).is_err());
+        let body = session.begin_wait(client).unwrap();
+        let worker = body.clone();
+        assert!(session.begin_wait(client).is_err());
+        // A waiting request neither takes the ordinary mutex nor invalidates
+        // its session when a second wait violates sequencing.
+        drop(session.enter().unwrap());
+        session.valid().unwrap();
+        drop(body);
+        let replacement = session.begin_wait(client).unwrap();
+        assert!(worker.valid().is_err());
+        drop(worker);
+        replacement.valid().unwrap();
+        assert!(
+            session.begin_wait(client).is_err(),
+            "an old worker released a replacement wait"
+        );
+        session.invalidate();
+        assert!(replacement.valid().is_err());
+        assert!(session.notifications.snapshot().is_err());
+    }
     #[test]
     fn contexts_are_scoped_bounded_expiring_and_invalidated_on_overlap() {
         let registry = Registry::default();

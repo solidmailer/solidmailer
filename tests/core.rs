@@ -2174,6 +2174,16 @@ async fn exchange_reads_and_sync_work_with_one_runtime_connection() {
 }
 
 async fn exchange_clients(connections: u32) {
+    exchange_clients_mode(connections, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies native notifications over actual TLS with one runtime connection"]
+async fn native_notifications_preserve_ids_scope_and_separate_wait_admission() {
+    exchange_clients_mode(1, true).await;
+}
+
+async fn exchange_clients_mode(connections: u32, notifications_only: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
         .with_test_writer()
@@ -2235,6 +2245,11 @@ async fn exchange_clients(connections: u32) {
         "/tests/exchange_clients.py"
     ))
     .arg(port.to_string())
+    .arg(if notifications_only {
+        "notifications"
+    } else {
+        "all"
+    })
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
@@ -2302,6 +2317,13 @@ fn message(from: &str) -> Vec<u8> {
 async fn copied_messages_keep_exchange_metadata_and_permanent_deletion_reclaims_its_quota() {
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
+    let baseline: i64 = sqlx::query_scalar(
+        "SELECT exchange_property_bytes FROM account_resources WHERE owner_id=$1",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
     let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
     let drafts = fixture.app.mailbox_named(admin.id, "Drafts").await.unwrap();
     let (source, _) = fixture
@@ -2363,7 +2385,8 @@ async fn copied_messages_keep_exchange_metadata_and_permanent_deletion_reclaims_
     .await
     .unwrap();
     assert_eq!(
-        bytes, 4,
+        bytes,
+        baseline + 4,
         "retired message metadata continued consuming quota"
     );
     fixture.close().await;

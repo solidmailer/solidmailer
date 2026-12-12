@@ -1,7 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
-    attachment_state, attachments, editors, embedded, messages,
+    attachment_state, attachments, editors, embedded, messages, notifications,
     properties::{self, Properties},
     read_flags, recipients, rpc,
     session::{Context, Fault, Object},
@@ -23,6 +23,10 @@ struct Unsupported;
 pub(super) struct Failure(pub u32);
 enum Operation {
     Release,
+    RegisterNotification {
+        output: u8,
+        registration: notifications::Registration,
+    },
     Logon {
         flags: u8,
         open: u32,
@@ -185,6 +189,7 @@ impl Request {
             return response;
         }
         if let Operation::Open { output, .. }
+        | Operation::RegisterNotification { output, .. }
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
         | Operation::OpenMessage { output, .. }
@@ -204,6 +209,7 @@ impl Request {
     fn reserved_response(&self) -> usize {
         match &self.op {
             Operation::Release => 0,
+            Operation::RegisterNotification { .. } => 6,
             Operation::Logon { .. } => 166,
             Operation::State => 10,
             Operation::Submit { transport, .. } => {
@@ -273,6 +279,10 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
         let mut index = rops.byte()?;
         let op = match tag {
             1 => Operation::Release,
+            0x29 => Operation::RegisterNotification {
+                output: rops.byte()?,
+                registration: notifications::Registration::read(&mut rops)?,
+            },
             0xfe => {
                 let flags = rops.byte()?;
                 let open = rops.u32()?;
@@ -580,7 +590,14 @@ pub(super) fn prepare(body: &[u8]) -> Result<Prepared> {
     let maximum = input.u32().map_err(|_| Fault(12))? as usize;
     transport::auxiliary(&mut input).map_err(|_| Fault(12))?;
     input.finish().map_err(|_| Fault(12))?;
-    let blocks = rpc::unpack(raw, 262144).map_err(|_| Fault(12))?;
+    // Notification retrieval has no ROP payload. Both a framed empty ROP list
+    // and a zero-length RopBuffer are valid Execute requests.
+    let empty = [2, 0];
+    let blocks = if raw.is_empty() {
+        vec![std::borrow::Cow::Borrowed(empty.as_slice())]
+    } else {
+        rpc::unpack(raw, 262144).map_err(|_| Fault(12))?
+    };
     if blocks.len() != 1 {
         return Ok(Prepared(Plan::Reply(reply(0x80040102, &[])?)));
     }
@@ -631,6 +648,8 @@ impl Prepared {
                     .is_some_and(|object| object.logon() == request.logon)
                 {
                     if let Some(object) = context.handles.remove(&handle) {
+                        notifications::cancel(&object);
+                        context.notifications.changed.notify_waiters();
                         let editor = match object {
                             Object::Store { logon } => {
                                 context.release_logon(logon);
@@ -734,6 +753,7 @@ impl Prepared {
                 }
             }
         }
+        notifications::drain(app, user.id, context, &mut output).await?;
         let mut buffer = Writer::new(u16::MAX as usize);
         let output = output.finish();
         buffer.u16((output.len() + 2) as u16)?;
@@ -969,6 +989,58 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::RegisterNotification {
+            output,
+            registration,
+        } => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Store { .. }),
+                Failure(0x80040108)
+            );
+            context.can_allocate()?;
+            ensure!(
+                context.notifications.snapshot()?.len() < 32,
+                CoreError::Quota
+            );
+            let mut tx = app.pool.begin().await?;
+            core::lock_owner(&mut tx, user.id).await?;
+            if let Some((folder, message)) = registration.scope {
+                ensure!(
+                    store::exists(&mut tx, user.id, folder).await?,
+                    CoreError::NotFound
+                );
+                if message != 0 {
+                    let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailbox_messages mm JOIN exchange_objects f ON f.owner_id=mm.owner_id AND f.kind='folder' AND f.source_id=mm.mailbox_id WHERE mm.owner_id=$1 AND f.id=$2 AND mm.mapi_id=$3)")
+                        .bind(user.id).bind(super::identifiers::counter(folder)?).bind(super::identifiers::counter(message)?).fetch_one(&mut *tx).await?;
+                    ensure!(found, CoreError::NotFound);
+                }
+            }
+            let head: i64 = sqlx::query_scalar("SELECT COALESCE((SELECT current_seq FROM exchange_event_states WHERE owner_id=$1),0)")
+                .bind(user.id).fetch_one(&mut *tx).await?;
+            // Allocate only after validation; the handle is then included in all
+            // RopNotify records belonging to this subscription.
+            let placeholder = std::sync::Arc::new(notifications::Subscription::new(
+                request.logon,
+                0,
+                *registration,
+                context.logons[&request.logon][3],
+                head,
+            )?);
+            tx.commit().await?;
+            let handle = context.allocate(Object::Notification {
+                logon: request.logon,
+                subscription: placeholder,
+            })?;
+            let Some(Object::Notification { subscription, .. }) = context.handles.get_mut(&handle)
+            else {
+                unreachable!("new notification handle")
+            };
+            std::sync::Arc::get_mut(subscription)
+                .expect("new notification has one owner")
+                .handle = handle;
+            context.notifications.insert(subscription)?;
+            handles[*output as usize] = handle;
+        }
         Operation::Logon { flags, open, dn } => {
             ensure!(flags & 1 != 0, Failure(0x80040102));
             ensure!(

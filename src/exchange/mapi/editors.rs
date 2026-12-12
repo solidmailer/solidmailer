@@ -805,6 +805,8 @@ impl Editor {
             )
             .await?;
             sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4").bind(identifiers::counter(self.mid)?).bind(user.id).bind(mailbox).bind(id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE exchange_events SET mapi_mid=$1 WHERE owner_id=$2 AND collection_id=$3 AND source_id=$4 AND kind='message' AND operation='created'")
+                .bind(identifiers::counter(self.mid)?).bind(user.id).bind(mailbox).bind(id).execute(&mut *tx).await?;
             id
         };
         let (blob, version): (Uuid, i64) = sqlx::query_as(
