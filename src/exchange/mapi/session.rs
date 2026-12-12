@@ -102,6 +102,12 @@ pub(super) struct Session {
     context: Arc<AsyncMutex<Context>>,
 }
 impl Session {
+    pub fn operation(self: &Arc<Self>) -> Operation {
+        Operation {
+            session: self.clone(),
+            complete: false,
+        }
+    }
     /// MS-OXCMAPIHTTP permits one active ordinary request per context. A
     /// sequencing violation invalidates that context; NotificationWait will
     /// use a separate path without taking this request guard.
@@ -113,6 +119,24 @@ impl Session {
                 self.invalid.store(true, Ordering::Release);
                 Err(Fault(15).into())
             }
+        }
+    }
+}
+/// A canceled operation can have allocated handles or committed earlier ROPs
+/// without delivering their response. Such a context must never be resumed.
+pub(super) struct Operation {
+    session: Arc<Session>,
+    complete: bool,
+}
+impl Operation {
+    pub fn complete(&mut self) {
+        self.complete = true;
+    }
+}
+impl Drop for Operation {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.session.invalid.store(true, Ordering::Release);
         }
     }
 }
@@ -151,6 +175,7 @@ impl Registry {
         sessions.retain(|_, session| {
             session.expires.load(Ordering::Acquire) > now
                 && now.saturating_sub(session.created) < LIFETIME
+                && !session.invalid.load(Ordering::Acquire)
         });
         ensure!(
             sessions.len() < 1024

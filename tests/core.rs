@@ -275,6 +275,319 @@ async fn certificate_coordination_does_not_hold_the_runtime_pool_during_network_
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies aggregate MAPI cancellation and context recovery"]
+async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidated() {
+    use axum::http::HeaderMap;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use solidmailer::{
+        http::{HttpState, Transport},
+        net::Wire,
+        tls::TlsManager,
+    };
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let mut config = fixture.app.config.clone();
+    config.database_lock_timeout_secs = 1;
+    config.database_connections = 2;
+    let app = App::open(config).await.unwrap();
+    let tls = TlsManager::open(&app.config).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: app.clone(),
+        tls: tls.clone(),
+    });
+    async fn start(
+        router: axum::Router,
+        tls: Arc<TlsManager>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted=listener.accept()=>{
+                        let (stream,peer)=accepted.unwrap();let tls=tls.clone();let router=router.clone();
+                        connections.spawn(async move {
+                            if let Ok(wire)=Wire::plain(stream,peer).upgrade(tls.server_config(true).await).await {
+                                let _=solidmailer::server::serve_http(wire.reader.into_inner(),router,Transport {peer,secure:true,channel_binding:None}).await;
+                            }
+                        });
+                    }
+                    _=connections.join_next(),if !connections.is_empty()=>{}
+                }
+            }
+        });
+        (port, server)
+    }
+    let (port, server) = start(router.clone(), tls.clone()).await;
+    let url = format!("https://127.0.0.1:{port}/mapi/emsmdb/");
+    // Only the disposable fixture's self-signed certificate is bypassed.
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let authorization = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{}:{}", admin.email, Fixture::setup().password))
+    );
+    let client = Uuid::new_v4();
+    async fn call(
+        http: &reqwest::Client,
+        url: &str,
+        auth: &str,
+        client: Uuid,
+        kind: &str,
+        cookie: Option<&str>,
+        body: Vec<u8>,
+    ) -> (HeaderMap, Vec<u8>) {
+        let mut builder = http
+            .post(url)
+            .header("content-type", "application/mapi-http")
+            .header("authorization", auth)
+            .header("X-RequestType", kind)
+            .header("X-RequestId", format!("{client}:1"))
+            .header("X-ClientInfo", client.to_string());
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        let response = builder.body(body).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await.unwrap();
+        let offset = bytes
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        (headers, bytes[offset..].to_vec())
+    }
+    fn execute(rops: &[u8], handles: &[u32]) -> Vec<u8> {
+        let mut data = ((rops.len() + 2) as u16).to_le_bytes().to_vec();
+        data.extend_from_slice(rops);
+        for handle in handles {
+            data.extend_from_slice(&handle.to_le_bytes());
+        }
+        let mut packet = Vec::new();
+        for value in [0u16, 4, data.len() as u16, data.len() as u16] {
+            packet.extend_from_slice(&value.to_le_bytes());
+        }
+        packet.extend(data);
+        let mut body = 0u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+        body.extend(packet);
+        body.extend_from_slice(&262144u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body
+    }
+    let dn = format!(
+        "/o=solidMailer/ou=Servers/cn=Recipients/cn={}",
+        admin.id.simple()
+    );
+    let mut connect = dn.as_bytes().to_vec();
+    connect.push(0);
+    for value in [0u32, 1252, 1033, 1033, 0] {
+        connect.extend_from_slice(&value.to_le_bytes());
+    }
+    let (headers, _) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "Connect",
+        None,
+        connect.clone(),
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    let cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut logon = vec![0xfe, 0, 0, 1];
+    logon.extend_from_slice(&[0u8; 8]);
+    logon.extend_from_slice(&((dn.len() + 1) as u16).to_le_bytes());
+    logon.extend_from_slice(dn.as_bytes());
+    logon.push(0);
+    let (headers, opened) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "Execute",
+        Some(&cookie),
+        execute(&logon, &[u32::MAX]),
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    assert_eq!(&opened[..8], &[0u8; 8]);
+    let store = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let inbox = u64::from_le_bytes(
+        opened[24 + 2 + 7 + 4 * 8..24 + 2 + 7 + 5 * 8]
+            .try_into()
+            .unwrap(),
+    );
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    solidmailer::core::lock_owner(&mut lock, admin.id)
+        .await
+        .unwrap();
+    // Opening a folder succeeds before the remaining property ROPs block.
+    // Each individual query has a one-second lock deadline, but a long batch
+    // must not multiply that deadline into several minutes of occupied slots.
+    let mut rops = vec![2, 0, 0, 1];
+    rops.extend_from_slice(&inbox.to_le_bytes());
+    rops.push(0);
+    let mut properties = vec![7, 0, 0];
+    for value in [0u16, 1, 1] {
+        properties.extend_from_slice(&value.to_le_bytes());
+    }
+    properties.extend_from_slice(&0x3001001fu32.to_le_bytes());
+    for _ in 0..45 {
+        rops.extend_from_slice(&properties);
+    }
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(35),
+        call(
+            &http,
+            &url,
+            &authorization,
+            client,
+            "Execute",
+            Some(&cookie),
+            execute(&rops, &[store, u32::MAX]),
+        ),
+    )
+    .await;
+    let (headers, _) =
+        result.expect("individual query deadlines failed to bound the complete MAPI batch");
+    assert_eq!(headers["X-ResponseCode"], "1");
+    assert!(started.elapsed() < Duration::from_secs(35));
+    let (headers, _) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "PING",
+        Some(&cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        headers["X-ResponseCode"], "10",
+        "a partially executed batch left its old context usable"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query("SELECT 1").execute(&app.pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    lock.rollback().await.unwrap();
+    let (headers, _) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "Connect",
+        Some(&cookie),
+        connect.clone(),
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    // Also cover cancellation by an upstream HTTP future, not just the native
+    // deadline: the operation might already have allocated unreturned handles.
+    let cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, opened) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "Execute",
+        Some(&cookie),
+        execute(&logon, &[u32::MAX]),
+    )
+    .await;
+    let store = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    solidmailer::core::lock_owner(&mut lock, admin.id)
+        .await
+        .unwrap();
+    let short = router.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+        axum::http::StatusCode::REQUEST_TIMEOUT,
+        Duration::from_secs(5),
+    ));
+    let (short_port, short_server) = start(short, tls).await;
+    let response = http
+        .post(format!("https://127.0.0.1:{short_port}/mapi/emsmdb/"))
+        .header("content-type", "application/mapi-http")
+        .header("authorization", &authorization)
+        .header("X-RequestType", "Execute")
+        .header("X-RequestId", format!("{client}:2"))
+        .header("X-ClientInfo", client.to_string())
+        .header("cookie", &cookie)
+        .body(execute(&rops, &[store, u32::MAX]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 408);
+    lock.rollback().await.unwrap();
+    let (headers, _) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "PING",
+        Some(&cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        headers["X-ResponseCode"], "0",
+        "an abandoned Execute kept its context live"
+    );
+    let (headers, _) = call(
+        &http,
+        &url,
+        &authorization,
+        client,
+        "Connect",
+        Some(&cookie),
+        connect,
+    )
+    .await;
+    assert_eq!(
+        headers["X-ResponseCode"], "0",
+        "a fresh context did not recover after cancellation"
+    );
+    short_server.abort();
+    server.abort();
+    let _ = short_server.await;
+    let _ = server.await;
+    app.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the independent Python NTLM client"]
 async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
     let _ = tracing_subscriber::fmt()

@@ -67,6 +67,10 @@ use indexed reads and bounded metadata batches instead of loading mailbox MIME.
 Snapshots share the global mail snapshot budget; each context also has
 handle and table limits. MIME replacement and backup/restore preserve the native
 membership IDs reserved for MAPI message instances.
+An Execute batch has a 30-second deadline in addition to the database deadlines.
+Canceled or incomplete operations invalidate their context, including when an
+outer HTTP timeout interrupts a batch after some handles have been allocated.
+A client must establish a fresh context after such a failure.
 
 Message bodies and attachments, mail mutations and delivery, address-book queries,
 notifications and synchronization are still unfinished.

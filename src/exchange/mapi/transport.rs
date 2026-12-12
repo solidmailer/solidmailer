@@ -293,10 +293,26 @@ async fn execute(
     let mut context = session.enter()?;
     ensure!(context.client == client, Fault(4));
     if endpoint == Endpoint::Mail && kind == "Execute" {
-        return Ok((
-            super::rop::execute(&state.app, &actor.user, &mut context, body).await?,
-            None,
-        ));
+        let mut operation = session.operation();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            super::rop::execute(&state.app, &actor.user, &mut context, body),
+        )
+        .await;
+        return match result {
+            Ok(Ok(bytes)) => {
+                operation.complete();
+                Ok((bytes, None))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                state
+                    .app
+                    .mapi_sessions
+                    .remove(token, actor.user.id, actor.credential, endpoint)?;
+                Err(Fault(1).into())
+            }
+        };
     }
     if kind == "PING" {
         ensure!(body.is_empty(), Fault(12));
