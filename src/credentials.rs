@@ -99,14 +99,23 @@ impl Key {
             bytes.len() == 32,
             "Application credential key is incomplete"
         );
-        let cipher = Aes256Gcm::new_from_slice(&bytes)
+        let result = Self::from_bytes(&bytes);
+        bytes.fill(0);
+        result
+    }
+    /// Validate already-captured key bytes without reopening a mutable path.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() == 32,
+            "Application credential key must contain exactly 32 bytes"
+        );
+        let cipher = Aes256Gcm::new_from_slice(bytes)
             .map_err(|_| anyhow::anyhow!("Application credential key is invalid"))?;
         use hmac::{Hmac, Mac};
-        let mut derivation = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&bytes)
+        let mut derivation = <Hmac<sha2::Sha256> as Mac>::new_from_slice(bytes)
             .expect("HMAC accepts every key length");
         derivation.update(b"solidmailer.activesync.cursor.key.v1");
         let mac_key = zeroize::Zeroizing::new(derivation.finalize().into_bytes().into());
-        bytes.fill(0);
         Ok(Self(cipher, mac_key))
     }
     fn associated(owner: Uuid, credential: Uuid) -> Vec<u8> {

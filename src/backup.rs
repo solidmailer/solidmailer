@@ -5,12 +5,14 @@ use rustix::{
     fs::{self as unixfs, Mode, OFlags},
 };
 use sha2::{Digest, Sha256};
+use sqlx::Connection;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::Stdio,
+    time::Duration,
 };
 use tokio::process::Command;
 
@@ -212,7 +214,7 @@ pub fn postgres_command(program: &str, database_url: &str) -> Result<Command> {
 }
 
 /// Back up durable PostgreSQL data and the private configuration/certificate pair.
-pub async fn create(config: &Config, config_path: &Path, output: &Path) -> Result<()> {
+pub async fn create(config: &Config, _config_path: &Path, output: &Path) -> Result<()> {
     ensure!(!output.exists(), "Backup destination already exists");
     let parent = output
         .parent()
@@ -227,6 +229,46 @@ pub async fn create(config: &Config, config_path: &Path, output: &Path) -> Resul
         .write(true)
         .mode(0o600)
         .open(&dump_path)?;
+    let mut connection = crate::db::maintenance(config).await?;
+    let mut transaction = connection.begin().await?;
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL statement_timeout='60s'; SET LOCAL lock_timeout='60s'; SET LOCAL idle_in_transaction_session_timeout=0")
+        .execute(&mut *transaction).await?;
+    // Export at the top transaction level, before the file-capture savepoint.
+    // Rolling back the savepoint releases its settings lock while retaining
+    // this same exported database snapshot for pg_dump.
+    let snapshot: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
+        .fetch_one(&mut *transaction)
+        .await?;
+    sqlx::query("SAVEPOINT solidmailer_backup_files")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("SELECT singleton FROM settings WHERE singleton FOR SHARE")
+        .fetch_one(&mut *transaction)
+        .await?;
+    let config_bytes = toml::to_string(config)?.into_bytes();
+    let private_files = runtime_files(config)?;
+    let credential_key = private_files
+        .iter()
+        .find(|(name, _)| name == "keys/app-credentials-v1.key")
+        .map(|(_, bytes)| crate::credentials::Key::from_bytes(bytes))
+        .transpose()?;
+    let verifier:Option<(uuid::Uuid,uuid::Uuid,Vec<u8>)>=sqlx::query_as("SELECT owner_id,id,ntlm_verifier FROM app_passwords WHERE ntlm_verifier IS NOT NULL ORDER BY id LIMIT 1")
+        .fetch_optional(&mut *transaction).await?;
+    if let Some((owner, credential, encrypted)) = verifier {
+        let key = credential_key.as_ref().context(
+            "Backup requires the application credential key used by its database snapshot",
+        )?;
+        let mut secret = key
+            .open_secret(owner, credential, &encrypted)
+            .context("Backup application credential key does not match its database snapshot")?;
+        secret.fill(0);
+    }
+    sqlx::query("ROLLBACK TO SAVEPOINT solidmailer_backup_files")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT solidmailer_backup_files")
+        .execute(&mut *transaction)
+        .await?;
     let pg_dump = if Path::new("/opt/solidmailer/pg_dump").is_file() {
         "/opt/solidmailer/pg_dump"
     } else {
@@ -238,18 +280,23 @@ pub async fn create(config: &Config, config_path: &Path, output: &Path) -> Resul
             "--no-owner",
             "--no-acl",
             "--lock-wait-timeout=60s",
+            "--snapshot",
         ])
+        .arg(&snapshot)
         .stdout(Stdio::from(dump))
         .stderr(Stdio::piped())
         .spawn()
         .context("Cannot execute pg_dump; install the matching PostgreSQL client tools")?;
     // Command::output replaces stdout with a pipe in Tokio. Keep the explicit
     // dump-file redirection, then collect only the diagnostic pipe.
-    let status = child.wait_with_output().await?;
+    let status = tokio::time::timeout(Duration::from_secs(3600), child.wait_with_output())
+        .await
+        .context("PostgreSQL backup exceeded the one-hour deadline")??;
     ensure!(
         status.status.success(),
         "PostgreSQL backup failed; check connectivity, privileges and client/server versions"
     );
+    transaction.commit().await?;
     let mut dump = fs::File::open(&dump_path)?;
     let mut magic = [0; 5];
     dump.read_exact(&mut magic)
@@ -258,8 +305,6 @@ pub async fn create(config: &Config, config_path: &Path, output: &Path) -> Resul
         &magic == b"PGDMP",
         "PostgreSQL produced an invalid custom-format backup"
     );
-    let config_bytes = fs::read(config_path)?;
-    let private_files = runtime_files(config)?;
     let archive_path = temporary.path().join("backup.tar.gz");
     let archive_file = OpenOptions::new()
         .create_new(true)

@@ -1260,6 +1260,193 @@ async fn concurrent_role_updates_keep_an_active_administrator() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL and pg_dump; verifies a real concurrent backup snapshot"]
+async fn live_backups_keep_identity_tls_and_resolved_configuration_together() {
+    use std::{io::Read, time::Duration};
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let tls = solidmailer::tls::TlsManager::open(&fixture.app.config)
+        .await
+        .unwrap();
+    let original = rcgen::generate_simple_self_signed(vec!["mail.example.test".into()]).unwrap();
+    let original_pem = original.cert.pem();
+    tls.install(
+        &original_pem,
+        &original.signing_key.serialize_pem(),
+        "mail.example.test",
+    )
+    .await
+    .unwrap();
+    let config = fixture._directory.path().join("source-config.toml");
+    let output = fixture._directory.path().join("concurrent-backup.tar.gz");
+    std::fs::write(&config, toml::to_string(&fixture.app.config).unwrap()).unwrap();
+    let mut blocker = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE blobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let backup_config = fixture.app.config.clone();
+    let backup_path = config.clone();
+    let backup_output = output.clone();
+    let backup = tokio::spawn(async move {
+        solidmailer::backup::create(&backup_config, &backup_path, &backup_output).await
+    });
+    let limit = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut dumping = false;
+    while tokio::time::Instant::now() < limit {
+        dumping=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='pg_dump' AND wait_event_type='Lock')").fetch_one(&fixture.app.pool).await.unwrap();
+        if dumping {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if !dumping {
+        backup.abort();
+        blocker.rollback().await.unwrap();
+        let _ = backup.await;
+        fixture.close().await;
+        panic!("pg_dump did not reach the controlled table lock");
+    }
+    let app = fixture.app.clone();
+    let changing_tls = tls.clone();
+    let updated = rcgen::generate_simple_self_signed(vec!["new.example.test".into()]).unwrap();
+    let cert = updated.cert.pem();
+    let key = updated.signing_key.serialize_pem();
+    let change = tokio::spawn(async move {
+        app.update_identity(
+            &admin,
+            solidmailer::management::IdentityUpdate {
+                hostname: "new.example.test".into(),
+                acme_email: "postmaster@example.test".into(),
+                tls_mode: "manual".into(),
+                accept_acme_terms: false,
+            },
+        )
+        .await?;
+        changing_tls.install(&cert, &key, "new.example.test").await
+    });
+    // The short file-capture fence must not block identity administration for
+    // the whole database dump. The table lock keeps that dump definitely live.
+    let limit = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < limit && !change.is_finished() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let administration_available = change.is_finished();
+    let mut edited = fixture.app.config.clone();
+    edited.http_bind = "127.0.0.1:19090".parse().unwrap();
+    std::fs::write(&config, toml::to_string(&edited).unwrap()).unwrap();
+    blocker.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), backup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), change)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(
+        std::fs::File::open(&output).unwrap(),
+    ));
+    let mut certificate = Vec::new();
+    let mut saved_config = Vec::new();
+    let dump = fixture._directory.path().join("concurrent.dump");
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().into_owned();
+        if name == std::path::Path::new("tls/certificate.pem") {
+            entry.read_to_end(&mut certificate).unwrap();
+        } else if name == std::path::Path::new("config.toml") {
+            entry.read_to_end(&mut saved_config).unwrap();
+        } else if name == std::path::Path::new("database.dump") {
+            let mut file = std::fs::File::create(&dump).unwrap();
+            std::io::copy(&mut entry, &mut file).unwrap();
+        }
+    }
+    let data =
+        solidmailer::backup::postgres_command("pg_restore", &fixture.app.config.database_url)
+            .unwrap()
+            .args(["--data-only", "--table=settings", "--file=-"])
+            .arg(dump)
+            .output()
+            .await
+            .unwrap();
+    assert!(
+        data.status.success(),
+        "the captured database dump could not be decoded"
+    );
+    let old_identity = String::from_utf8_lossy(&data.stdout)
+        .lines()
+        .any(|line| line.split('\t').any(|field| field == "mail.example.test"));
+    let restored: Config = toml::from_str(std::str::from_utf8(&saved_config).unwrap()).unwrap();
+    let config_matches = restored.http_bind == fixture.app.config.http_bind;
+    let certificate_matches = certificate == original_pem.as_bytes();
+    fixture.close().await;
+    assert!(
+        old_identity && certificate_matches,
+        "database identity and TLS files came from different backup states"
+    );
+    assert!(
+        config_matches,
+        "backup copied a later config edit instead of its resolved input configuration"
+    );
+    assert!(
+        administration_available,
+        "backup blocked identity administration for the entire database dump"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and pg_dump; verifies backup encryption-key admission"]
+async fn backups_refuse_missing_or_mismatched_application_keys() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    fixture
+        .app
+        .create_app_password(admin.id, "backup key admission")
+        .await
+        .unwrap();
+    let key = fixture
+        .app
+        .config
+        .data_dir
+        .join("keys/app-credentials-v1.key");
+    let original = std::fs::read(&key).unwrap();
+    let source = fixture._directory.path().join("source-config.toml");
+    std::fs::write(&source, toml::to_string(&fixture.app.config).unwrap()).unwrap();
+    let wrong = fixture._directory.path().join("wrong-key-backup.tar.gz");
+    std::fs::write(&key, [0x55; 32]).unwrap();
+    let wrong_result = solidmailer::backup::create(&fixture.app.config, &source, &wrong).await;
+    std::fs::remove_file(&key).unwrap();
+    let missing = fixture._directory.path().join("missing-key-backup.tar.gz");
+    let missing_result = solidmailer::backup::create(&fixture.app.config, &source, &missing).await;
+    let mut restored = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    restored.write_all(&original).unwrap();
+    drop(restored);
+    let no_invalid_archive = !wrong.exists() && !missing.exists();
+    fixture.close().await;
+    assert!(
+        wrong_result.is_err(),
+        "backup accepted a key that cannot decrypt its application credentials"
+    );
+    assert!(
+        missing_result.is_err(),
+        "backup accepted encrypted credentials without their key"
+    );
+    assert!(
+        no_invalid_archive,
+        "a refused backup must not publish a completed archive"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     use std::{
