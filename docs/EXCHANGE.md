@@ -63,6 +63,15 @@ hierarchy and mail contents tables, message opening and recipient reads.
 Read-only property streams support plain/HTML bodies, transport headers and
 large metadata, with byte reads, size queries and signed-offset seeking. Body
 format discovery follows the best-body properties; decoded HTML uses UTF-8.
+Attachment tables, numbered attachment handles, metadata and byte streams retain
+the original binary bytes and text attachment charset. Attached emails open as
+native embedded message objects with their own recipients, body streams and
+nested attachment tables. Their persistent IDs survive reconnecting; replacing
+the containing MIME invalidates handles tied to its earlier version.
+Per-message and folder-level read/unread operations share native flags and the
+EWS/EAS membership journal. They preserve the content change key, change number
+and modification time while still advancing read-state synchronization. Content
+versions survive journal compaction; repeated read-state requests are no-ops.
 Independent TLS checks cover account and credential isolation, native JMAP
 messages, Unicode recipients, typed property errors, response limits, live read
 flags, forward/backward paging and deletion between pages. Contents projections
@@ -83,8 +92,10 @@ and transfer permits through cancellation. Body-format hints live outside the
 large search index; legacy metadata is rebuilt without changing message IDs,
 UIDs or synchronization state.
 
-Attachments, write streams, mail mutations and delivery, address-book queries,
-notifications and synchronization are still unfinished.
+Attachment editing, embedded-message writes, write streams, mail creation/editing
+and delivery, address-book queries, notifications and synchronization are still
+unfinished. Embedded-message read-status mutation is also unfinished; it is
+refused rather than applied to the containing message.
 EWS calendar/contact operations also remain unfinished. The original v0.0.1 scope
 still includes these paths.
 Classic Outlook for Microsoft 365 on Windows must complete the real-client test
