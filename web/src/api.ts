@@ -89,6 +89,7 @@ export class RequestError extends Error {
   constructor(
     message: string,
     public status = 0,
+    public retryAfter = 0,
   ) {
     super(message);
   }
@@ -129,6 +130,13 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event('solidmailer:unauthorized'));
     const data = await response.json().catch(() => ({}));
+    const retry = response.headers.get('Retry-After') || '';
+    const seconds = Number(retry);
+    const retryAfter =
+      Math.max(
+        0,
+        Math.min(5000, Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - Date.now()),
+      ) || 0;
     throw new RequestError(
       data.message ||
         (
@@ -141,6 +149,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
         )[response.status] ||
         'The server could not complete this request.',
       response.status,
+      retryAfter,
     );
   }
   const content = await response.text();
@@ -150,12 +159,69 @@ export const CORE = 'urn:ietf:params:jmap:core';
 export const MAIL = 'urn:ietf:params:jmap:mail';
 export const SUBMISSION = 'urn:ietf:params:jmap:submission';
 export type Call = [string, Record<string, unknown>, string];
+const readMethods = new Set([
+  'Core/echo',
+  'Identity/get',
+  'Mailbox/get',
+  'Mailbox/query',
+  'Mailbox/changes',
+  'Mailbox/queryChanges',
+  'Email/get',
+  'Email/query',
+  'Email/changes',
+  'Email/queryChanges',
+  'EmailSubmission/get',
+  'EmailSubmission/query',
+  'EmailSubmission/changes',
+  'EmailSubmission/queryChanges',
+  'Thread/get',
+  'Thread/changes',
+]);
+let activeBatches = 0;
+const waitingBatches: (() => void)[] = [];
+async function requestBatch(calls: Call[]): Promise<Call[]> {
+  // Each server request reserves parsing and response memory. Keep enough room
+  // for two ordinary batches, and bound work queued by rapid UI refreshes.
+  if (activeBatches >= 2) {
+    if (waitingBatches.length >= 32)
+      throw new RequestError('The server is busy. Please try again shortly.', 503);
+    await new Promise<void>((resolve) => waitingBatches.push(resolve));
+  } else {
+    activeBatches++;
+  }
+  try {
+    const response = await api<{ methodResponses: Call[] }>('/jmap', 'POST', {
+      using: [CORE, MAIL, SUBMISSION],
+      methodCalls: calls,
+    });
+    return response.methodResponses;
+  } finally {
+    const next = waitingBatches.shift();
+    if (next) next();
+    else activeBatches--;
+  }
+}
 export async function batch(calls: Call[]): Promise<Call[]> {
-  const response = await api<{ methodResponses: Call[] }>('/jmap', 'POST', {
-    using: [CORE, MAIL, SUBMISSION],
-    methodCalls: calls,
-  });
-  return response.methodResponses;
+  const attempts = calls.every(([name]) => readMethods.has(name)) ? 3 : 1;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    let delay = 250 * (attempt + 1);
+    try {
+      const responses = await requestBatch(calls);
+      if (
+        attempt + 1 === attempts ||
+        !responses.some(([name, value]) => name === 'error' && value.type === 'serverUnavailable')
+      )
+        return responses;
+    } catch (reason) {
+      if (attempt + 1 === attempts || !(reason instanceof RequestError) || reason.status !== 503)
+        throw reason;
+      delay = Math.max(delay, reason.retryAfter);
+    }
+    // Reads can safely repeat after temporary admission failures. Sends and
+    // other mutations get one attempt, including when their outcome is unknown.
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  throw new RequestError('The server is busy. Please try again shortly.', 503);
 }
 export async function jmap<T>(
   owner: string,

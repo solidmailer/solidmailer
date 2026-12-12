@@ -549,6 +549,13 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
     use std::time::{Duration, Instant};
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
+    // Transport timing must not include repeated Argon2 password work from
+    // this fixture and other concurrent tests on a small development VPS.
+    let (_, transport_password) = fixture
+        .app
+        .create_app_password(admin.id, "MAPI cancellation fixture")
+        .await
+        .unwrap();
     let mut config = fixture.app.config.clone();
     config.database_lock_timeout_secs = 1;
     config.database_connections = 2;
@@ -592,7 +599,7 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         .unwrap();
     let authorization = format!(
         "Basic {}",
-        STANDARD.encode(format!("{}:{}", admin.email, Fixture::setup().password))
+        STANDARD.encode(format!("{}:{transport_password}", admin.email))
     );
     let client = Uuid::new_v4();
     async fn open_request(

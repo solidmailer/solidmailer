@@ -52,70 +52,78 @@ export function Mail({
   const [page, setPage] = useState(0);
   const [compose, setCompose] = useState<'new' | 'reply' | 'edit'>();
   const [folderAction, setFolderAction] = useState<'new' | 'rename'>();
-  const folders = useLoad(() => mailboxes(user.id), [user.id, epoch]);
+  const folders = useLoad(() => mailboxes(user.id), [user.id, epoch], [user.id]);
   const active =
     folders.data?.find((item) => item.id === folder) ||
     folders.data?.find((item) => item.role === 'inbox');
-  const emails = useLoad(async () => {
-    if (!active) return { list: [] as Email[], total: 0 };
-    const filter: Record<string, unknown> = { inMailbox: active.id };
-    if (query) filter.text = query;
-    const responses = await batch([
-      [
-        'Email/query',
-        {
-          accountId: user.id,
-          filter,
-          sort: [{ property: 'receivedAt', isAscending: false }],
-          position: page * 50,
-          limit: 50,
-          calculateTotal: true,
-        },
-        'query',
-      ],
-      [
-        'Email/get',
-        {
-          accountId: user.id,
-          '#ids': { resultOf: 'query', name: 'Email/query', path: '/ids' },
-          properties: summary,
-        },
-        'messages',
-      ],
-    ]);
-    if (responses[0]?.[0] !== 'Email/query' || responses[1]?.[0] !== 'Email/get')
-      throw new Error(
-        fault(responses.find((item) => item[0] === 'error')?.[1] as unknown as Fault),
-      );
-    return {
-      list: (responses[1][1] as unknown as Get<Email>).list,
-      total: (responses[0][1] as unknown as Query).total || 0,
-    };
-  }, [user.id, active?.id, epoch, query, page]);
-  const message = useLoad(async () => {
-    if (!selected) return undefined;
-    return (
-      await jmap<Get<Email>>(user.id, 'Email/get', {
-        ids: [selected],
-        properties: [
-          ...summary,
-          'cc',
-          'bcc',
-          'replyTo',
-          'messageId',
-          'references',
-          'textBody',
-          'htmlBody',
-          'attachments',
-          'bodyStructure',
-          'bodyValues',
+  const emails = useLoad(
+    async () => {
+      if (!active) return { list: [] as Email[], total: 0 };
+      const filter: Record<string, unknown> = { inMailbox: active.id };
+      if (query) filter.text = query;
+      const responses = await batch([
+        [
+          'Email/query',
+          {
+            accountId: user.id,
+            filter,
+            sort: [{ property: 'receivedAt', isAscending: false }],
+            position: page * 50,
+            limit: 50,
+            calculateTotal: true,
+          },
+          'query',
         ],
-        fetchTextBodyValues: true,
-        fetchHTMLBodyValues: true,
-        maxBodyValueBytes: 512 * 1024,
-      })
-    ).list[0];
-  }, [user.id, selected, epoch]);
+        [
+          'Email/get',
+          {
+            accountId: user.id,
+            '#ids': { resultOf: 'query', name: 'Email/query', path: '/ids' },
+            properties: summary,
+          },
+          'messages',
+        ],
+      ]);
+      if (responses[0]?.[0] !== 'Email/query' || responses[1]?.[0] !== 'Email/get')
+        throw new Error(
+          fault(responses.find((item) => item[0] === 'error')?.[1] as unknown as Fault),
+        );
+      return {
+        list: (responses[1][1] as unknown as Get<Email>).list,
+        total: (responses[0][1] as unknown as Query).total || 0,
+      };
+    },
+    [user.id, active?.id, epoch, query, page],
+    [user.id, active?.id, query, page],
+  );
+  const message = useLoad(
+    async () => {
+      if (!selected) return undefined;
+      return (
+        await jmap<Get<Email>>(user.id, 'Email/get', {
+          ids: [selected],
+          properties: [
+            ...summary,
+            'cc',
+            'bcc',
+            'replyTo',
+            'messageId',
+            'references',
+            'textBody',
+            'htmlBody',
+            'attachments',
+            'bodyStructure',
+            'bodyValues',
+          ],
+          fetchTextBodyValues: true,
+          fetchHTMLBodyValues: true,
+          maxBodyValueBytes: 512 * 1024,
+        })
+      ).list[0];
+    },
+    [user.id, selected, epoch],
+    [user.id, selected],
+  );
   useEffect(() => {
     const events = new EventSource('/jmap/events?types=Email,Mailbox,EmailSubmission&ping=60');
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -370,6 +378,7 @@ export function Mail({
       </div>
       {compose && (
         <Compose
+          key={user.id}
           user={user}
           folders={ordered}
           reply={compose === 'reply' ? message.data : undefined}

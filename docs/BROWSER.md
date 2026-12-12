@@ -13,6 +13,14 @@ certificates, queue retries, passwords and credentials. Webmail and sender
 preferences use JMAP. SMTP and JMAP submission share the same transactional
 delivery and queue operations. Saving a draft and submitting it are separate
 operations, and a failed Sent-folder follow-up never triggers an automatic resend.
+The client admits two concurrent JMAP batches and bounds queued work. Read-only
+batches retry temporary HTTP or JMAP busy responses up to three attempts with
+backoff and a bounded `Retry-After` delay. Mutations and submissions use one
+attempt. Refreshing a mailbox retains its loaded folders, message list and reader
+for the same account and resource; changing account or resource clears that cache.
+Replacing a draft reloads its attachment blob identifiers before retiring older
+versions, so an explicit send retry can still read the saved files. The composer
+keeps its initial sender and reply metadata while the editor remains open.
 
 Authentication uses a Secure, HttpOnly, SameSite=Strict cookie. Credentials are
 never written to browser storage. Generated app credentials appear once and are
@@ -33,6 +41,9 @@ adds an account and alias, reads DNS guidance, saves and edits a draft, delivers
 an attachment, signs in as the recipient, tests administrator isolation and
 imports hostile HTML. Tracking requests are intercepted so they never leave the
 test machine. The test verifies sandbox isolation and mobile navigation.
+It also pauses a refresh, injects both kinds of busy response, checks retained
+folders and reader, and verifies a rejected send is repeated only after an
+explicit user action with its attachment bytes preserved.
 
 Set `SOLIDMAILER_TEST_DATABASE_URL` to an isolated PostgreSQL server and install
 Playwright Chromium with `pnpm --dir web exec playwright install --with-deps chromium`.

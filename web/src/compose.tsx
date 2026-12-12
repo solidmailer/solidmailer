@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { batch, checkSet, fault, jmap, upload } from './api';
 import type { Email, Fault, Get, Identity, Mailbox, SetResult, User } from './api';
@@ -7,8 +7,8 @@ import { Field, Icon, Loading, Modal, Notice, useLoad } from './ui';
 export function Compose({
   user,
   folders,
-  reply,
-  initial,
+  reply: replySource,
+  initial: initialSource,
   close,
   sent,
 }: {
@@ -19,6 +19,9 @@ export function Compose({
   close: () => void;
   sent: (message: string) => void;
 }) {
+  // Keep the editor's source snapshot throughout its lifetime.
+  const [reply] = useState(replySource);
+  const [initial] = useState(initialSource);
   const identities = useLoad(() => jmap<Get<Identity>>(user.id, 'Identity/get'), [user.id]);
   const [identity, setIdentity] = useState('');
   const [to, setTo] = useState(
@@ -60,6 +63,7 @@ export function Compose({
     })) || [],
   );
   const [draft, setDraft] = useState<string | undefined>(initial?.id);
+  const retiredDrafts = useRef(new Set<string>());
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   function addresses(value: string) {
@@ -118,13 +122,43 @@ export function Compose({
       }
       const created = await jmap<SetResult>(user.id, 'Email/set', {
         create: { draft: value },
-        destroy: draft ? [draft] : [],
       });
       const emailId = created.created?.draft.id;
-      if (emailId) setDraft(emailId);
       checkSet(created);
       if (!emailId) throw new Error('The draft could not be saved.');
+      if (draft && draft !== emailId) retiredDrafts.current.add(draft);
+      retiredDrafts.current.delete(emailId);
       setDraft(emailId);
+      if (attachments.length) {
+        // Part blob IDs belong to the immutable source message. Resolve the
+        // replacement's IDs before deleting that source so another save or an
+        // explicit send retry can still read every attachment.
+        const saved = await jmap<Get<Email>>(user.id, 'Email/get', {
+          ids: [emailId],
+          properties: ['attachments'],
+        });
+        const parts = saved.list[0]?.attachments;
+        if (!parts || parts.length !== attachments.length)
+          throw new Error('The saved attachments could not be reloaded.');
+        setAttachments(
+          parts.map((part) => ({
+            blobId: part.blobId,
+            type: part.type,
+            name: part.name || 'attachment',
+            size: part.size,
+          })),
+        );
+      }
+      if (retiredDrafts.current.size) {
+        const retired = await jmap<SetResult>(user.id, 'Email/set', {
+          destroy: [...retiredDrafts.current],
+        });
+        for (const id of retired.destroyed || []) retiredDrafts.current.delete(id);
+        for (const [id, error] of Object.entries(retired.notDestroyed || {})) {
+          if (error.type === 'notFound') retiredDrafts.current.delete(id);
+          else throw new Error(fault(error));
+        }
+      }
       if (!send) {
         sent('Draft saved.');
         close();

@@ -146,34 +146,56 @@ export function Modal({
     </dialog>
   );
 }
-export function useLoad<T>(load: () => Promise<T>, dependencies: DependencyList) {
+export function useLoad<T>(
+  load: () => Promise<T>,
+  dependencies: DependencyList,
+  retainDependencies?: DependencyList,
+) {
   const token = useMemo(() => ({}), dependencies);
+  const identity = useMemo(() => ({}), retainDependencies ?? dependencies);
   const [result, setResult] = useState<{
     token: object;
-    data?: T;
+    identity: object;
+    cache?: { value: T };
     error: string;
     loading: boolean;
-  }>({ token, error: '', loading: true });
+  }>({ token, identity, error: '', loading: true });
   useEffect(() => {
     let active = true;
-    setResult({ token, error: '', loading: true });
+    setResult((previous) => {
+      const cache =
+        retainDependencies !== undefined && previous.identity === identity
+          ? previous.cache
+          : undefined;
+      return { token, identity, cache, error: '', loading: !cache };
+    });
     load()
       .then((data) => {
-        if (active) setResult({ token, data, error: '', loading: false });
+        if (active)
+          setResult({ token, identity, cache: { value: data }, error: '', loading: false });
       })
       .catch((reason) => {
         if (active)
-          setResult({
+          setResult((previous) => ({
             token,
+            identity,
+            cache:
+              retainDependencies !== undefined && previous.identity === identity
+                ? previous.cache
+                : undefined,
             error: reason instanceof Error ? reason.message : 'The request failed.',
             loading: false,
-          });
+          }));
       });
     return () => {
       active = false;
     };
   }, dependencies);
-  return result.token === token ? result : { data: undefined, error: '', loading: true };
+  if (result.token === token)
+    return { data: result.cache?.value, error: result.error, loading: result.loading };
+  const cache =
+    retainDependencies !== undefined && result.identity === identity ? result.cache : undefined;
+  return { data: cache?.value, error: '', loading: !cache };
 }
 export function ActionForm({
   action,

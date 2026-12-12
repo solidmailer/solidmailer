@@ -20,6 +20,13 @@ const context = await browser.newContext({
 const page = await context.newPage();
 const errors = [];
 const external = [];
+let holdMailboxReload = false;
+let releaseMailboxReload;
+let rejectedMailboxReloads = 0;
+let recoveredMailboxReloads = 0;
+let rejectedMethodReloads = 0;
+let failSubmission = false;
+let submissionAttempts = 0;
 const plainBody = 'A real message with an attachment. <b>literal markup</b>.';
 page.on('pageerror', (error) => errors.push(error.message));
 await page.route('**/*', (route) => {
@@ -31,6 +38,51 @@ await page.route('**/*', (route) => {
   ) {
     external.push(route.request().url());
     return route.abort();
+  }
+  if (route.request().url() === `${base}/jmap` && route.request().method() === 'POST') {
+    const calls = route.request().postDataJSON()?.methodCalls || [];
+    if (calls.some(([name]) => name === 'EmailSubmission/set')) {
+      submissionAttempts++;
+      if (failSubmission) {
+        failSubmission = false;
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/problem+json',
+          body: JSON.stringify({ type: 'serverUnavailable', status: 503 }),
+        });
+      }
+    }
+    if (calls.some(([name]) => name === 'Mailbox/query')) {
+      if (holdMailboxReload) {
+        holdMailboxReload = false;
+        return new Promise((resolve) => {
+          releaseMailboxReload = () => {
+            rejectedMailboxReloads++;
+            releaseMailboxReload = undefined;
+            resolve(
+              route.fulfill({
+                status: 503,
+                contentType: 'application/problem+json',
+                headers: { 'Retry-After': '1' },
+                body: JSON.stringify({ type: 'serverUnavailable', status: 503 }),
+              }),
+            );
+          };
+        });
+      }
+      if (rejectedMailboxReloads && !rejectedMethodReloads) {
+        rejectedMethodReloads++;
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessionState: 'busy-fixture',
+            methodResponses: calls.map(([, , id]) => ['error', { type: 'serverUnavailable' }, id]),
+          }),
+        });
+      }
+      if (rejectedMethodReloads) recoveredMailboxReloads++;
+    }
   }
   return route.continue();
 });
@@ -101,11 +153,42 @@ try {
     .getByRole('button', { name: /^Drafts/ })
     .click();
   await page.getByRole('button', { name: /Hello from the browser/ }).click();
+  await expect(page.getByRole('button', { name: 'Edit draft', exact: true })).toBeVisible();
+  holdMailboxReload = true;
+  await page.getByRole('button', { name: 'Refresh mail', exact: true }).click();
+  await expect.poll(() => Boolean(releaseMailboxReload)).toBe(true);
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  assert.equal(
+    await page.getByRole('button', { name: /^Drafts/ }).count(),
+    1,
+    'refresh discarded the loaded folder list',
+  );
+  assert.equal(
+    await page.getByRole('button', { name: 'Edit draft', exact: true }).count(),
+    1,
+    'refresh unmounted the selected message',
+  );
+  releaseMailboxReload();
+  await expect.poll(() => rejectedMailboxReloads).toBe(1);
+  await expect.poll(() => rejectedMethodReloads).toBe(1);
+  await expect.poll(() => recoveredMailboxReloads).toBeGreaterThan(0);
+  await expect(
+    page.getByText('The server is busy. Please try again shortly.', { exact: true }),
+  ).not.toBeVisible();
   await page.getByRole('button', { name: 'Edit draft', exact: true }).click();
   compose = page.getByRole('dialog', { name: 'New message', exact: true });
   await expect(compose.getByLabel('Message', { exact: true })).toHaveValue(plainBody);
+  failSubmission = true;
+  await compose.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(
+    compose.getByRole('alert').filter({ hasText: 'The server is busy. Please try again shortly.' }),
+  ).toBeVisible();
+  assert.equal(submissionAttempts, 1, 'a failed send was automatically retried');
   await compose.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect(compose).not.toBeVisible({ timeout: 30000 });
+  assert.equal(submissionAttempts, 2, 'the explicit send retry was lost');
   await expect(
     page.getByRole('status').filter({ hasText: 'Message submitted for delivery.' }),
   ).toBeVisible();
@@ -145,19 +228,31 @@ try {
   await page.evaluate(async (raw) => {
     const owner = (await (await fetch('/api/me')).json()).id;
     const request = async (name, args) => {
-      const response = await (
-        await fetch('/jmap', {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const wire = await fetch('/jmap', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
             methodCalls: [[name, { accountId: owner, ...args }, 'seed']],
           }),
-        })
-      ).json();
-      if (response.methodResponses[0][0] !== name)
-        throw new Error('Unable to prepare browser fixture');
-      return response.methodResponses[0][1];
+        });
+        const response = await wire.json();
+        const result = response.methodResponses?.[0];
+        const busyRead =
+          name === 'Mailbox/get' &&
+          (wire.status === 503 ||
+            (result?.[0] === 'error' && result[1]?.type === 'serverUnavailable'));
+        if (busyRead && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          continue;
+        }
+        if (!wire.ok || result?.[0] !== name)
+          throw new Error(
+            `Unable to prepare browser fixture: HTTP ${wire.status}, ${result?.[1]?.type || response.type || 'missing response'}`,
+          );
+        return result[1];
+      }
     };
     const boxes = await request('Mailbox/get', {});
     const inbox = boxes.list.find((folder) => folder.role === 'inbox').id;
@@ -222,6 +317,7 @@ try {
     'Browser setup, administration, draft, delivery, attachment, isolation, hostile HTML, tracking and mobile checks passed.',
   );
 } catch (error) {
+  releaseMailboxReload?.();
   await page
     .screenshot({ path: path.join(artifacts, 'failure.png'), fullPage: true })
     .catch(() => undefined);
