@@ -2396,6 +2396,12 @@ async fn native_client_id_reservations_cannot_overlap_server_changes_or_failed_w
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies durable per-folder unused ID ranges and private upload races over TLS"]
+async fn native_unused_ids_are_scoped_durable_and_cannot_resurrect_through_open_uploads() {
+    exchange_clients_mode(1, "replica-holes").await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies the imported-history reader boundary against live leases and lost backends"]
 async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old_pools() {
     let fixture = Fixture::new().await;
@@ -2414,13 +2420,17 @@ async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old
         .fetch_one(&fixture.app.pool)
         .await
         .unwrap();
-    // Model the last additive generation-3 schema with an already-live reader.
+    // Remove this generation's additive objects to model its actual predecessor,
+    // rather than rerunning CREATE statements on an already migrated fixture.
+    sqlx::raw_sql("DROP TABLE mapi_folder_holes; ALTER TABLE mapi_client_ids DROP COLUMN issued_ids; DROP FUNCTION sm_mapi_issued_ranges_valid(int8multirange); DROP FUNCTION sm_mapi_range_count(int8multirange)")
+        .execute(&fixture.app.pool).await.unwrap();
+    // Model the last additive generation-4 schema with an already-live reader.
     // Its database lease and reconnect guard are the same cooperative protocol.
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=35")
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=36")
         .execute(&fixture.app.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE settings SET database_schema=3 WHERE singleton")
+    sqlx::query("UPDATE settings SET database_schema=4 WHERE singleton")
         .execute(&fixture.app.pool)
         .await
         .unwrap();
@@ -2440,7 +2450,7 @@ async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old
             .await
             .unwrap();
     assert_eq!(
-        generation, 3,
+        generation, 4,
         "failed reader exclusion changed the compatibility generation"
     );
     // Kill only backends in this fixture's unique, disposable database. Keep
@@ -2748,6 +2758,23 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         let remaining: i64 = sqlx::query_scalar("SELECT COALESCE(sum(upper(r)-lower(r)),0)::bigint FROM mapi_client_ids c CROSS JOIN LATERAL unnest(c.free_ids) r WHERE owner_id=$1")
             .bind(admin.id).fetch_one(&app.pool).await.unwrap();
         assert_eq!(remaining, 65536 + 512 + 17 + 8 * 512);
+    }
+    if mode == "replica-holes" {
+        let bounds: (i64,i64,i64) = sqlx::query_as("SELECT count(*)::bigint,COALESCE(sum(sm_mapi_range_count(ranges)),0)::bigint,COALESCE(sum((SELECT sum(upper(r)-lower(r)) FROM unnest(ranges) r)),0)::bigint FROM mapi_folder_holes WHERE owner_id=$1")
+            .bind(admin.id).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(
+            bounds,
+            (2, 2, 65536 + 8192),
+            "declared ranges were not compressed and durable"
+        );
+        let free: bool = sqlx::query_scalar(
+            "SELECT free_ids <@ issued_ids FROM mapi_client_ids WHERE owner_id=$1",
+        )
+        .bind(admin.id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert!(free);
     }
     if mode == "table-budget" {
         assert_eq!(

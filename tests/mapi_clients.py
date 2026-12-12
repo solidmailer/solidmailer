@@ -132,6 +132,9 @@ def run(port, fixture, tls, mode=None):
         elif mode == "replica-ids":
             import mapi_replica_ids
             mapi_replica_ids.run(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "replica-holes":
+            import mapi_replica_holes
+            mapi_replica_holes.run(port, fixture, tls, Client, paths[0], connect, logon)
         elif mode == "collector-read":
             import mapi_collector
             mapi_collector.run(port, fixture, tls, Client, paths[0], connect, logon)

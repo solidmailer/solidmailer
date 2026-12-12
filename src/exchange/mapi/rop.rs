@@ -57,6 +57,9 @@ enum Operation {
     ReserveIds {
         count: u32,
     },
+    DeletedIds {
+        declaration: replicas::Deleted,
+    },
     Synchronization {
         output: u8,
         configuration: sync::Configuration,
@@ -290,6 +293,7 @@ impl Request {
             Operation::FastTransfer { .. }
             | Operation::Collector { .. }
             | Operation::ImportRead { .. }
+            | Operation::DeletedIds { .. }
             | Operation::CopyMessages { .. }
             | Operation::Synchronization { .. }
             | Operation::StateBegin { .. }
@@ -474,6 +478,9 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
             }
             0x7b => Operation::State,
             0x7f => Operation::ReserveIds { count: rops.u32()? },
+            0x93 => Operation::DeletedIds {
+                declaration: replicas::Deleted::read(rops.binary16(65535)?)?,
+            },
             0x73 => {
                 let mut arrays = Vec::with_capacity(2);
                 for _ in 0..2 {
@@ -1294,6 +1301,12 @@ async fn single(
             let first = replicas::reserve(app, user, *count).await?;
             out.guid(user.sync_id)?;
             out.raw(&first.to_be_bytes()[2..])?;
+        }
+        Operation::DeletedIds { declaration } => {
+            let Object::Folder { id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x80040108).into());
+            };
+            replicas::deleted(app, user, *id, declaration).await?;
         }
         Operation::Synchronization {
             output,

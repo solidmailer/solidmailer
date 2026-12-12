@@ -75,8 +75,8 @@ and `solidmailer doctor` using the destination configuration before accepting ma
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
 
-The first release uses database compatibility generation 4. Older private binaries
-cannot safely interpret imported message and folder history and are refused as update or
+The first release uses database compatibility generation 5. Older private binaries
+cannot safely interpret imported history and folder-scoped unused-ID declarations and are refused as update or
 rollback targets. The generation boundary requires other database readers to
 stop, and changes the internal connection-admission identity so a surviving old
 process cannot reconnect after losing its backends. Mailbox synchronization

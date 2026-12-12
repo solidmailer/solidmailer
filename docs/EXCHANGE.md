@@ -172,8 +172,17 @@ foreign change key; direct server edits create a native key and retain imported
 predecessors. Server namespace rotation also retains foreign predecessor history.
 NoForeignIdentifiers affects source identifiers, without replacing change history.
 
-Database compatibility generation 4 excludes older readers that do not understand
-this history. Its migration requires other processes to stop and changes the internal
+Clients can report unused reserved IDs through RopSetLocalReplicaMidsetDeleted.
+These compressed ranges are durable and apply to one folder. The server verifies
+allocation provenance and rejects a declaration covering a live object before
+changing any range. Private uploads recheck the declaration when they save, so
+an already open handle cannot bring an excluded ID back into that folder. A
+declaration does not delete mail or consume the ID in other folders. The remaining
+unused reservations from older private databases seed the allocation ledger;
+already consumed IDs from those databases have no provable reservation history.
+
+Database compatibility generation 5 excludes older readers that do not understand
+this history and the unused-ID declarations. Its migration requires other processes to stop and changes the internal
 connection-admission identity, preserving mailbox and address-book namespaces.
 Native message creation, property edits and SaveChanges now share the same mail
 store. Unsaved changes remain private to their handle. Saving preserves each

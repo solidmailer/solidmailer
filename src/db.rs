@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 use uuid::Uuid;
-pub const DATABASE_SCHEMA: u32 = 4;
+pub const DATABASE_SCHEMA: u32 = 5;
 
 pub(crate) async fn maintenance(config: &Config) -> Result<PgConnection> {
     let mut connection = unfenced(config).await?;

@@ -726,6 +726,13 @@ impl Editor {
                 }
             } else {
                 ensure!(import.base.is_none(), Failure(0x80040800));
+                super::replicas::usable(
+                    &mut tx,
+                    user,
+                    self.folder,
+                    identifiers::counter(self.mid)?,
+                )
+                .await?;
                 super::replicas::claim(&mut tx, user, identifiers::counter(self.mid)?).await?;
             }
         }

@@ -116,6 +116,7 @@ impl Collector {
                 version: current.change_number,
             })
         } else {
+            replicas::usable(&mut tx, user, self.folder, counter).await?;
             let free:bool=sqlx::query_scalar("SELECT COALESCE((SELECT free_ids @> $3::bigint FROM mapi_client_ids WHERE owner_id=$1 AND replica_id=$2),false)").bind(user.id).bind(user.sync_id).bind(counter).fetch_one(&mut *tx).await?;
             ensure!(free, Failure(0x80040800));
             None
