@@ -97,6 +97,14 @@ export class RequestError extends Error {
 let session = 0;
 let authentication: number | undefined;
 const sessionRequests = new Set<AbortController>();
+const downloadUrls = new Map<string, ReturnType<typeof setTimeout>>();
+function releaseDownloadUrl(url: string): void {
+  const timer = downloadUrls.get(url);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  downloadUrls.delete(url);
+  URL.revokeObjectURL(url);
+}
 export function sessionVersion(): number {
   return session;
 }
@@ -107,6 +115,7 @@ export function invalidateSession(): void {
   session++;
   for (const controller of sessionRequests) controller.abort();
   sessionRequests.clear();
+  for (const url of downloadUrls.keys()) releaseDownloadUrl(url);
 }
 function ensureSession(version: number): void {
   if (!isCurrentSession(version)) throw new RequestError('Your sign-in changed. Please try again.');
@@ -249,15 +258,12 @@ function drainBatches(): void {
     next.ready();
   }
 }
-async function requestBatch(calls: Call[], version: number): Promise<Call[]> {
+async function requestWork<T>(
+  exclusive: boolean,
+  version: number,
+  work: () => Promise<T>,
+): Promise<T> {
   ensureSession(version);
-  // Result references require additional server memory beyond an ordinary
-  // envelope. Keep them and mutations exclusive; admit two ordinary reads.
-  // FIFO prevents background refreshes from starving a pending mutation.
-  const exclusive = calls.some(
-    ([name, args]) =>
-      !readMethods.has(name) || Object.keys(args).some((key) => key.startsWith('#')),
-  );
   if (waitingBatches.length || !canStart(exclusive)) {
     if (waitingBatches.length >= 32)
       throw new RequestError('The server is busy. Please try again shortly.', 503);
@@ -267,16 +273,27 @@ async function requestBatch(calls: Call[], version: number): Promise<Call[]> {
   }
   try {
     ensureSession(version);
-    const response = await api<{ methodResponses: Call[] }>('/jmap', 'POST', {
-      using: [CORE, MAIL, SUBMISSION],
-      methodCalls: calls,
-    });
-    return response.methodResponses;
+    return await work();
   } finally {
     activeBatches--;
     if (exclusive) exclusiveBatch = false;
     drainBatches();
   }
+}
+async function requestBatch(calls: Call[], version: number): Promise<Call[]> {
+  // Result references and mutations stay exclusive. FIFO prevents background
+  // reads, including file preparation, from starving a pending mutation.
+  const exclusive = calls.some(
+    ([name, args]) =>
+      !readMethods.has(name) || Object.keys(args).some((key) => key.startsWith('#')),
+  );
+  return requestWork(exclusive, version, async () => {
+    const response = await api<{ methodResponses: Call[] }>('/jmap', 'POST', {
+      using: [CORE, MAIL, SUBMISSION],
+      methodCalls: calls,
+    });
+    return response.methodResponses;
+  });
 }
 export async function batch(calls: Call[]): Promise<Call[]> {
   const version = sessionVersion();
@@ -344,6 +361,145 @@ export function download(
   type = 'application/octet-stream',
 ): string {
   return `/jmap/download/${encodeURIComponent(owner)}/${encodeURIComponent(blob)}/${encodeURIComponent(name || 'attachment')}?type=${encodeURIComponent(type)}`;
+}
+let downloading = false;
+const waitingDownloads: (() => void)[] = [];
+function retryAfter(response: Response): number {
+  const value = response.headers.get('Retry-After') || '';
+  const seconds = Number(value);
+  return (
+    Math.max(
+      0,
+      Math.min(5000, Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now()),
+    ) || 0
+  );
+}
+function pause(milliseconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const canceled = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', canceled);
+      resolve();
+    }, milliseconds);
+    signal.addEventListener('abort', canceled, { once: true });
+  });
+}
+function saveDownload(blob: Blob, name: string): void {
+  // Keep HTML/SVG and other active attachments inert if a browser treats the
+  // download attribute as a hint. The slice preserves the attachment bytes.
+  const url = URL.createObjectURL(blob.slice(0, blob.size, 'application/octet-stream'));
+  // Allow the browser to acquire its own blob reference before retiring the
+  // URL. Bound retained URLs and clear them immediately at account changes.
+  downloadUrls.set(
+    url,
+    setTimeout(() => releaseDownloadUrl(url), 5000),
+  );
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name || 'attachment';
+    document.body.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+    }
+  } catch (reason) {
+    releaseDownloadUrl(url);
+    throw reason;
+  }
+}
+export async function downloadFile(
+  owner: string,
+  blob: string,
+  name: string,
+  type = 'application/octet-stream',
+): Promise<void> {
+  if (authentication !== undefined)
+    throw new RequestError('Please wait for the account change to finish.');
+  const version = sessionVersion();
+  if (downloading) {
+    if (waitingDownloads.length >= 8)
+      throw new RequestError(
+        'The browser is handling several downloads. Please try again shortly.',
+      );
+    await new Promise<void>((ready) => waitingDownloads.push(ready));
+  } else {
+    downloading = true;
+  }
+  try {
+    ensureSession(version);
+    if (downloadUrls.size >= 8)
+      throw new RequestError(
+        'The browser is handling several downloads. Please try again shortly.',
+      );
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      sessionRequests.add(controller);
+      try {
+        const response = await requestWork(false, version, async () => {
+          const response = await fetch(download(owner, blob, name, type), {
+            credentials: 'same-origin',
+            redirect: 'error',
+            signal: controller.signal,
+          });
+          ensureResponseSession(version, response);
+          if (!response.ok) {
+            void response.body?.cancel().catch(() => undefined);
+            if (response.status === 401)
+              window.dispatchEvent(
+                new CustomEvent('solidmailer:unauthorized', { detail: version }),
+              );
+            throw new RequestError(
+              response.status === 401
+                ? 'Please sign in again.'
+                : response.status === 429 || response.status === 503
+                  ? 'The server is busy. Please try again shortly.'
+                  : response.status === 404
+                    ? 'This file is no longer available. Refresh the message and try again.'
+                    : 'The file could not be downloaded. Please try again.',
+              response.status,
+              retryAfter(response),
+            );
+          }
+          return response;
+        });
+        // Server preparation is complete at the headers. Slow file bodies
+        // have a separate one-download limit and must not block sending mail.
+        const file = await response.blob();
+        ensureSession(version);
+        saveDownload(file, name);
+        return;
+      } catch (reason) {
+        ensureSession(version);
+        if (
+          !(reason instanceof RequestError) ||
+          ![429, 503].includes(reason.status) ||
+          attempt === 2
+        )
+          throw reason;
+        try {
+          await pause(Math.max(250 * (attempt + 1), reason.retryAfter), controller.signal);
+        } catch (reason) {
+          ensureSession(version);
+          throw reason;
+        }
+      } finally {
+        sessionRequests.delete(controller);
+      }
+    }
+  } finally {
+    const next = waitingDownloads.shift();
+    if (next) next();
+    else downloading = false;
+  }
 }
 export async function upload(owner: string, file: File): Promise<{ blobId: string; size: number }> {
   if (authentication !== undefined)

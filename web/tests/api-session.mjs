@@ -30,6 +30,224 @@ const response = (value, status = 200) =>
 const read = [['Mailbox/get', { accountId: 'old-account' }, 'read']];
 const changed = (error) => error.status === 0 && /sign-in changed/.test(error.message);
 
+async function downloadFixture(t, abortable = true) {
+  const state = await fixture(t, abortable);
+  const previousDocument = globalThis.document;
+  const previousCreate = URL.createObjectURL;
+  const previousRevoke = URL.revokeObjectURL;
+  const files = new Map();
+  const downloads = [];
+  let next = 0;
+  URL.createObjectURL = (blob) => {
+    const url = `blob:test-${next++}`;
+    files.set(url, blob);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => files.delete(url);
+  globalThis.document = {
+    body: {
+      append: (link) => {
+        link.attached = true;
+      },
+    },
+    createElement: () => ({
+      href: '',
+      download: '',
+      attached: false,
+      click() {
+        assert(this.attached);
+        downloads.push({ name: this.download, file: files.get(this.href) });
+      },
+      remove() {
+        this.attached = false;
+      },
+    }),
+  };
+  t.after(() => {
+    state.api.invalidateSession();
+    assert.equal(files.size, 0, 'download URLs survived account cleanup');
+    globalThis.document = previousDocument;
+    URL.createObjectURL = previousCreate;
+    URL.revokeObjectURL = previousRevoke;
+  });
+  return { ...state, downloads, files };
+}
+async function requested(requests, count) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (requests.length >= count) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`Expected ${count} requests, got ${requests.length}`);
+}
+
+test('download capacity errors retry, preserve bytes, and release URL references at sign-out', async (t) => {
+  const { api, requests, downloads, files } = await downloadFixture(t);
+  const pending = api.downloadFile('owner', 'blob', 'mail.bin');
+  requests[0].resolve(response({}, 429));
+  await requested(requests, 2);
+  requests[1].resolve(new Response(new Uint8Array([0, 1, 2, 255])));
+  await pending;
+  assert.equal(requests.length, 2);
+  assert.equal(downloads[0].name, 'mail.bin');
+  assert.deepEqual([...new Uint8Array(await downloads[0].file.arrayBuffer())], [0, 1, 2, 255]);
+  assert.equal(files.size, 1);
+  api.invalidateSession();
+  assert.equal(files.size, 0);
+});
+
+test('active attachment content is saved with an inert MIME type and unchanged bytes', async (t) => {
+  const { api, requests, downloads } = await downloadFixture(t);
+  const pending = api.downloadFile('owner', 'blob', 'attachment.html', 'text/html');
+  const html = '<script>privateAccount()</script>';
+  requests[0].resolve(new Response(html, { headers: { 'Content-Type': 'text/html' } }));
+  await pending;
+  assert.equal(downloads[0].name, 'attachment.html');
+  assert.equal(downloads[0].file.type, 'application/octet-stream');
+  assert.equal(await downloads[0].file.text(), html);
+});
+
+test('a slow download body does not block a queued mail mutation', async (t) => {
+  const { api, requests, downloads } = await downloadFixture(t);
+  let body;
+  const pending = api.downloadFile('owner', 'blob', 'slow.bin');
+  requests[0].resolve(
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          body = controller;
+        },
+      }),
+    ),
+  );
+  await setImmediate();
+  const mutation = api.batch([['Email/set', { accountId: 'owner', destroy: ['old'] }, 'write']]);
+  assert.equal(requests.length, 2, 'file body retained the mutation queue');
+  requests[1].resolve(
+    response({ methodResponses: [['Email/set', { destroyed: ['old'] }, 'write']] }),
+  );
+  await mutation;
+  assert.equal(downloads.length, 0);
+  body.enqueue(new Uint8Array([1, 2, 3]));
+  body.close();
+  await pending;
+  assert.equal(downloads.length, 1);
+});
+
+for (const status of [200, 401]) {
+  test(`a late download ${status} cannot save or sign out a replacement account`, async (t) => {
+    const { api, requests, downloads } = await downloadFixture(t, false);
+    let expired = 0;
+    window.addEventListener('solidmailer:unauthorized', () => expired++);
+    const pending = assert.rejects(api.downloadFile('old', 'blob', 'private.bin'), changed);
+    const login = api.api('/api/login', 'POST', {});
+    requests[1].resolve(response({ user: { id: 'new' } }));
+    await login;
+    requests[0].resolve(new Response(new Uint8Array([1, 2, 3]), { status }));
+    await pending;
+    assert.equal(downloads.length, 0);
+    assert.equal(expired, 0);
+  });
+}
+
+test('an account change while consuming a download discards its private body', async (t) => {
+  const { api, requests, downloads } = await downloadFixture(t, false);
+  let body;
+  const pending = assert.rejects(api.downloadFile('old', 'blob', 'private.bin'), changed);
+  requests[0].resolve(
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          body = controller;
+        },
+      }),
+    ),
+  );
+  await setImmediate();
+  const login = api.api('/api/login', 'POST', {});
+  requests[1].resolve(response({ user: { id: 'new' } }));
+  await login;
+  body.enqueue(new Uint8Array([4, 5, 6]));
+  body.close();
+  await pending;
+  assert.equal(downloads.length, 0);
+});
+
+test('download attempts and waiting work are bounded and cancel without stranding admission', async (t) => {
+  const { api, requests, downloads } = await downloadFixture(t);
+  const pending = assert.rejects(
+    api.downloadFile('owner', 'blob', 'busy.bin'),
+    (error) => error.status === 503,
+  );
+  for (let index = 0; index < 3; index++) {
+    await requested(requests, index + 1);
+    requests[index].resolve(response({}, 503));
+  }
+  await pending;
+  assert.equal(downloads.length, 0);
+  const waiting = Array.from({ length: 9 }, (_, i) =>
+    assert.rejects(api.downloadFile('old', 'blob', `${i}.bin`), changed),
+  );
+  assert.equal(requests.length, 4, 'more than one file body started');
+  await assert.rejects(api.downloadFile('old', 'blob', 'overflow.bin'), /several downloads/);
+  api.invalidateSession();
+  await Promise.all(waiting);
+  const current = api.downloadFile('new', 'blob', 'current.bin');
+  assert.equal(requests.length, 5);
+  requests[4].resolve(new Response(new Uint8Array([9])));
+  await current;
+  assert.equal(downloads[0].name, 'current.bin');
+});
+
+test('a current download 401 expires its session without saving its body', async (t) => {
+  const { api, requests, downloads } = await downloadFixture(t);
+  const expired = [];
+  window.addEventListener('solidmailer:unauthorized', (event) => expired.push(event.detail));
+  const version = api.sessionVersion();
+  const pending = assert.rejects(
+    api.downloadFile('owner', 'blob', 'private.bin'),
+    (error) => error.status === 401,
+  );
+  requests[0].resolve(response({}, 401));
+  await pending;
+  assert.deepEqual(expired, [version]);
+  assert.equal(downloads.length, 0);
+  assert.equal(requests.length, 1);
+});
+
+test('switching accounts cancels download backoff and immediately frees the next file', async (t) => {
+  const { api, requests, downloads } = await downloadFixture(t);
+  const pending = assert.rejects(api.downloadFile('old', 'blob', 'private.bin'), changed);
+  requests[0].resolve(new Response('{}', { status: 429, headers: { 'Retry-After': '5' } }));
+  await setImmediate();
+  const login = api.api('/api/login', 'POST', {});
+  requests[1].resolve(response({ user: { id: 'new' } }));
+  await login;
+  await pending;
+  assert.equal(requests.length, 2, 'old download retried with the replacement cookie');
+  const current = api.downloadFile('new', 'blob', 'current.bin');
+  assert.equal(requests.length, 3, 'canceled backoff retained download admission');
+  requests[2].resolve(new Response(new Uint8Array([9])));
+  await current;
+  assert.equal(downloads[0].name, 'current.bin');
+});
+
+test('ready download references are bounded and account cleanup frees their admission', async (t) => {
+  const { api, requests, files } = await downloadFixture(t);
+  for (let index = 0; index < 8; index++) {
+    const pending = api.downloadFile('owner', 'blob', `${index}.bin`);
+    requests[index].resolve(new Response(new Uint8Array([index])));
+    await pending;
+  }
+  assert.equal(files.size, 8);
+  await assert.rejects(api.downloadFile('owner', 'blob', 'overflow.bin'), /several downloads/);
+  assert.equal(requests.length, 8, 'a retained-file limit fetched another body');
+  api.invalidateSession();
+  assert.equal(files.size, 0);
+  const current = api.downloadFile('new', 'blob', 'current.bin');
+  requests[8].resolve(new Response(new Uint8Array([9])));
+  await current;
+});
+
 for (const status of [200, 401]) {
   test(`late ${status} belongs to the old session`, async (t) => {
     const { api, requests } = await fixture(t, false);

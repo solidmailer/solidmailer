@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { address, bytes, date, download } from './api';
+import { address, bytes, date } from './api';
 import type { Email, Mailbox, User } from './api';
 import { Icon } from './ui';
 import { MessageHtml } from './message-html';
+import { DownloadLink } from './download-link';
 
 export function Reader({
   user,
@@ -124,9 +125,15 @@ export function Reader({
             )}
           </div>
           <div className="message-links">
-            <a href={download(user.id, email.blobId, 'message.eml', 'message/rfc822')}>
+            <DownloadLink
+              key={`${user.id}:${email.blobId}`}
+              owner={user.id}
+              blob={email.blobId}
+              name="message.eml"
+              type="message/rfc822"
+            >
               Download original
-            </a>
+            </DownloadLink>
             {rich && (
               <button className="text-button" onClick={() => setPlain(!plain)}>
                 {plain ? 'Formatted view' : 'Plain text'}
@@ -157,11 +164,13 @@ export function Reader({
             </h3>
             <div>
               {email.attachments.map((part) => (
-                <a
-                  key={part.blobId}
+                <DownloadLink
+                  key={`${user.id}:${part.blobId}`}
                   className="attachment"
-                  href={download(user.id, part.blobId, part.name || 'attachment', part.type)}
-                  download={part.name || 'attachment'}
+                  owner={user.id}
+                  blob={part.blobId}
+                  name={part.name || 'attachment'}
+                  type={part.type}
                 >
                   <Icon name="file" size={24} />
                   <span>
@@ -169,7 +178,7 @@ export function Reader({
                     <small>{bytes(part.size)}</small>
                   </span>
                   <Icon name="chevron" size={16} />
-                </a>
+                </DownloadLink>
               ))}
             </div>
           </section>

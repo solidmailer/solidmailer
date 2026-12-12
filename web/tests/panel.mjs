@@ -62,6 +62,8 @@ let recoveredMailboxReloads = 0;
 let rejectedMethodReloads = 0;
 let failSubmission = false;
 let submissionAttempts = 0;
+let rejectedDownloads = 0;
+let delayOriginal = true;
 const plainBody = 'A real message with an attachment. <b>literal markup</b>.';
 page.on('pageerror', (error) => errors.push(error.message));
 await page.route('**/*', (route) => {
@@ -73,6 +75,22 @@ await page.route('**/*', (route) => {
   ) {
     external.push(route.request().url());
     return route.abort();
+  }
+  if (route.request().url().startsWith(`${base}/jmap/download/`)) {
+    if (rejectedDownloads > 0) {
+      rejectedDownloads--;
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({ type: 'serverUnavailable', status: 503 }),
+      });
+    }
+    if (delayOriginal && new URL(route.request().url()).pathname.endsWith('/message.eml')) {
+      delayOriginal = false;
+      // The eventual blob download must still work after transient user
+      // activation has expired, without weakening the browser's policies.
+      return new Promise((resolve) => setTimeout(() => resolve(route.continue()), 6000));
+    }
   }
   if (route.request().url() === `${base}/jmap` && route.request().method() === 'POST') {
     const calls = route.request().postDataJSON()?.methodCalls || [];
@@ -256,6 +274,37 @@ try {
     throw error;
   }
   assert.deepEqual(await fs.readFile(downloadedPath), Buffer.from([0, 1, 2, 255]));
+  const attachment = page.locator('.download-control').filter({ hasText: 'tiny.bin' });
+  const attachmentError = attachment.getByRole('alert');
+  let extraDownloads = 0;
+  const counted = () => extraDownloads++;
+  page.on('download', counted);
+  rejectedDownloads = 3;
+  await attachment.getByRole('link').click();
+  await expect(attachmentError).toHaveText('The server is busy. Please try again shortly.');
+  assert.equal(rejectedDownloads, 0);
+  assert.equal(extraDownloads, 0, 'an error response was saved as an attachment');
+  const retryDownload = page.waitForEvent('download');
+  await attachment.getByRole('link').click();
+  const retryFile = await retryDownload;
+  const retryPath = path.join(artifacts, 'tiny-retry.bin');
+  await retryFile.saveAs(retryPath);
+  assert.deepEqual(await fs.readFile(retryPath), Buffer.from([0, 1, 2, 255]));
+  await expect(attachmentError).not.toBeVisible();
+  page.off('download', counted);
+  const originalDownload = page.waitForEvent('download');
+  await page.getByRole('link', { name: 'Download original', exact: true }).click();
+  await expect(
+    page.getByRole('status', { name: '' }).filter({ hasText: 'Preparing download' }),
+  ).toBeVisible();
+  const original = await originalDownload;
+  assert.equal(original.suggestedFilename(), 'message.eml');
+  const originalPath = path.join(artifacts, 'message.eml');
+  await original.saveAs(originalPath);
+  assert.match(
+    (await fs.readFile(originalPath)).toString(),
+    /^subject:\s*Hello from the browser\r?$/im,
+  );
   assert.equal(external.length, 0, 'Unexpected external network request');
   // Fixture imports bypass the UI's bounded request queue. Leave the mail
   // view and finish its reads before preparing another message, so seeding

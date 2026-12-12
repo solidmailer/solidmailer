@@ -28,10 +28,40 @@ async fn web_panel_works_in_a_real_browser() {
     let token =
         std::fs::read_to_string(fixture.app.config.data_dir.join("bootstrap-token")).unwrap();
     let tls = TlsManager::open(&fixture.app.config).await.unwrap();
+    let download_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_downloads = download_attempts.clone();
+    let limited_downloads = fixture.app.clone();
     let router = solidmailer::http::router(HttpState {
         app: fixture.app.clone(),
         tls: tls.clone(),
-    });
+    })
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let app = limited_downloads.clone();
+            let attempts = counted_downloads.clone();
+            async move {
+                // Chromium's native downloads bypass page routing. Exercise real
+                // server admission, not a Playwright response substitute.
+                let busy = request.uri().path().starts_with("/jmap/download/")
+                    && request.uri().path().ends_with("/tiny.bin")
+                    && attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                let held = if busy {
+                    Some(
+                        app.transfer_slots
+                            .clone()
+                            .acquire_many_owned(app.transfer_capacity as u32)
+                            .await
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                let response = next.run(request).await;
+                drop(held);
+                response
+            }
+        },
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -71,6 +101,11 @@ async fn web_panel_works_in_a_real_browser() {
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        download_attempts.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "busy recovery and the explicit attachment retry did not reach the server"
     );
     fixture.close().await;
 }
