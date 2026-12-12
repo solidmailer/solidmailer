@@ -225,10 +225,13 @@ try {
   await expect(
     page.getByRole('heading', { name: 'Make yourself at home.', exact: true }),
   ).toBeVisible();
-  await expect(page.locator('.identity-settings summary strong')).toHaveText([
-    'bob@example.test',
-    'team@example.test',
-  ]);
+  // Identity/get sorts opaque IDs derived from the random account UUID.
+  // Readiness requires the exact addresses, independently of their order.
+  await expect
+    .poll(async () =>
+      (await page.locator('.identity-settings summary strong').allTextContents()).sort(),
+    )
+    .toEqual(['bob@example.test', 'team@example.test']);
   await expect.poll(() => pendingJmap.size).toBe(0);
   const raw =
     'From: Attacker <attacker@remote.example>\r\nTo: bob@example.test\r\nSubject: An untrusted HTML message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=browser-mail\r\n\r\n' +
