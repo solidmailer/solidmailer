@@ -6,6 +6,7 @@ use instant_acme::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Serialize;
+use sqlx::Connection;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
@@ -198,6 +199,24 @@ impl TlsManager {
     }
 }
 
+/// A session lock on a dedicated connection survives an ACME network wait
+/// without holding a runtime pool slot or an idle transaction open.
+pub async fn try_order_lock(app: &App) -> Result<Option<sqlx::PgConnection>> {
+    let mut connection = crate::db::maintenance(&app.config).await?;
+    let locked: bool = tokio::time::timeout(
+        Duration::from_secs(10),
+        sqlx::query_scalar("SELECT pg_try_advisory_lock(833742913)").fetch_one(&mut connection),
+    )
+    .await
+    .context("certificate coordination timed out")??;
+    if locked {
+        Ok(Some(connection))
+    } else {
+        connection.close().await?;
+        Ok(None)
+    }
+}
+
 pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
     let mut failures = 0u32;
     let mut retry_at = tokio::time::Instant::now();
@@ -224,14 +243,9 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             if settings.tls_status != "pending" && tokio::time::Instant::now() < retry_at {
                 return Ok(false);
             }
-            // Hold a PostgreSQL advisory lock so only one running process orders a certificate.
-            let mut transaction = app.pool.begin().await?;
-            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(833742913)")
-                .fetch_one(&mut *transaction)
-                .await?;
-            if !locked {
+            let Some(mut coordination) = try_order_lock(&app).await? else {
                 return Ok(false);
-            }
+            };
             let issued = tokio::time::timeout(
                 Duration::from_secs(300),
                 tls.obtain(&settings.hostname, &settings.acme_email),
@@ -242,9 +256,14 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             let issued = issued
                 .context("certificate order timed out")
                 .and_then(|result| result);
+            tokio::time::timeout(Duration::from_secs(10), coordination.ping())
+                .await
+                .context("certificate coordination check timed out")??;
+            let mut transaction = app.pool.begin().await?;
             let result = finalize_order(&mut transaction, &tls, &settings, issued).await;
             // Persist an error status too; rolling back would hide it from the panel.
             transaction.commit().await?;
+            coordination.close().await?;
             result
         }
         .await;

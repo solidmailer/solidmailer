@@ -1190,8 +1190,17 @@ pub fn is_quota(error: &anyhow::Error) -> bool {
 }
 pub fn classify_error(error: &anyhow::Error) -> Option<&CoreError> {
     static QUOTA: CoreError = CoreError::Quota;
+    static BUSY: CoreError = CoreError::RateLimited;
     if is_quota(error) {
         Some(&QUOTA)
+    } else if error.downcast_ref::<sqlx::Error>().is_some_and(|error| {
+        matches!(error, sqlx::Error::PoolTimedOut)
+            || error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .is_some_and(|code| matches!(code.as_ref(), "57014" | "55P03"))
+    }) {
+        Some(&BUSY)
     } else {
         error.downcast_ref::<CoreError>()
     }

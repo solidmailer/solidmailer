@@ -326,6 +326,7 @@ pub(super) async fn execute(
                         Some(CoreError::NotFound) => 0x8004010f,
                         Some(CoreError::Unauthorized | CoreError::Forbidden) => 0x80070005,
                         Some(CoreError::Quota) => 0x8004060c,
+                        Some(CoreError::RateLimited) => 0x8004010b,
                         Some(CoreError::Invalid(_)) => 0x80070057,
                         _ => {
                             tracing::error!(error=%error,"MAPI operation failed");

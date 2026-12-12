@@ -40,6 +40,13 @@ byte budget; stalled bodies cannot occupy all handler slots. Login/setup bodies
 are limited to 16 KiB, Autodiscover to 64 KiB and MAPI to 256 KiB, including
 chunked requests.
 
+Runtime PostgreSQL connections default to a 60-second statement deadline,
+15-second lock wait and 60-second idle transaction limit. Statement and lock
+deadlines are configurable with `database_statement_timeout_secs` and
+`database_lock_timeout_secs`. Statement and lock timeouts abort the transaction
+and return a retryable busy response. New pool connections receive the same limits. Schema
+migrations use a separate connection so runtime deadlines do not interrupt them.
+
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or
 attachment continues to use its original bytes.

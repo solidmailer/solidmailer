@@ -141,6 +141,140 @@ impl Fixture {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies real query cancellation and lock recovery"]
+async fn database_timeouts_release_connections_and_rollback_partial_changes() {
+    use std::time::Duration;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let mut config = fixture.app.config.clone();
+    config.database_connections = 2;
+    config.database_statement_timeout_secs = 2;
+    config.database_lock_timeout_secs = 1;
+    let limited = App::open(config).await.unwrap();
+    let mut tx = limited.pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET display_name='must roll back after timeout' WHERE id=$1")
+        .bind(admin.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let canceled = tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query("SELECT pg_sleep(10)").execute(&mut *tx),
+    )
+    .await;
+    assert!(
+        matches!(&canceled,Ok(Err(sqlx::Error::Database(error))) if error.code().as_deref()==Some("57014")),
+        "a slow database statement did not hit its configured deadline"
+    );
+    let error: anyhow::Error = canceled.unwrap().unwrap_err().into();
+    assert!(matches!(
+        solidmailer::core::classify_error(&error),
+        Some(solidmailer::core::CoreError::RateLimited)
+    ));
+    tx.rollback().await.unwrap();
+    let name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id=$1")
+        .bind(admin.id)
+        .fetch_one(&limited.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        name, admin.display_name,
+        "a canceled transaction committed a partial change"
+    );
+
+    let mut blocker = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(admin.id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(4),
+        limited.create_mailbox(admin.id, "must not survive a lock timeout"),
+    )
+    .await;
+    assert!(
+        matches!(&blocked,Ok(Err(error)) if matches!(solidmailer::core::classify_error(error),Some(solidmailer::core::CoreError::RateLimited))),
+        "a blocked mutation did not return a retryable timeout"
+    );
+    blocker.rollback().await.unwrap();
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailboxes WHERE owner_id=$1 AND name=$2)")
+            .bind(admin.id)
+            .bind("must not survive a lock timeout")
+            .fetch_one(&limited.pool)
+            .await
+            .unwrap();
+    assert!(!exists);
+    limited
+        .create_mailbox(admin.id, "usable after a database timeout")
+        .await
+        .unwrap();
+    // Closing a physical connection must not remove the protection from the
+    // replacement connection created by the pool.
+    limited.pool.acquire().await.unwrap().close().await.unwrap();
+    let replacement = tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query("SELECT pg_sleep(10)").execute(&limited.pool),
+    )
+    .await;
+    assert!(
+        matches!(&replacement,Ok(Err(sqlx::Error::Database(error))) if error.code().as_deref()==Some("57014")),
+        "replacement connections lost their statement deadline"
+    );
+    limited.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies ACME coordination with one runtime connection"]
+async fn certificate_coordination_does_not_hold_the_runtime_pool_during_network_waits() {
+    use sqlx::Connection;
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let mut config = fixture.app.config.clone();
+    config.database_connections = 1;
+    let single = App::open(config).await.unwrap();
+    let held = solidmailer::tls::try_order_lock(&single)
+        .await
+        .unwrap()
+        .expect("first process must own the order lock");
+    let count = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        single.create_mailbox(admin.id, "usable during certificate issuance"),
+    )
+    .await;
+    assert!(
+        matches!(count, Ok(Ok(_))),
+        "certificate coordination occupied the only runtime connection"
+    );
+    assert!(
+        solidmailer::tls::try_order_lock(&single)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut other = single.pool.begin().await.unwrap();
+    let old_style: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(833742913)")
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    assert!(
+        !old_style,
+        "coordination must also exclude older transaction-based order locks"
+    );
+    other.rollback().await.unwrap();
+    held.close().await.unwrap();
+    let next = solidmailer::tls::try_order_lock(&single)
+        .await
+        .unwrap()
+        .expect("closing the owner connection must release the order lock");
+    next.close().await.unwrap();
+    single.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the independent Python NTLM client"]
 async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
     let _ = tracing_subscriber::fmt()

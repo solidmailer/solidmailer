@@ -60,6 +60,8 @@ pub struct Config {
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
     pub database_connections: u32,
+    pub database_statement_timeout_secs: u32,
+    pub database_lock_timeout_secs: u32,
     pub allow_insecure_auth_on_loopback: bool,
     pub outbound_require_tls: bool,
     /// Direct delivery uses IPv4 until the operator configures IPv6 mail identity.
@@ -124,6 +126,8 @@ impl Default for Config {
             max_connections: 256,
             max_connections_per_ip: 64,
             database_connections: 16,
+            database_statement_timeout_secs: 60,
+            database_lock_timeout_secs: 15,
             allow_insecure_auth_on_loopback: false,
             outbound_require_tls: false,
             outbound_ipv6: false,
@@ -224,6 +228,15 @@ impl Config {
         ensure!(
             (1..=128).contains(&self.database_connections),
             "database_connections must be between 1 and 128"
+        );
+        ensure!(
+            (1..=3600).contains(&self.database_statement_timeout_secs),
+            "database_statement_timeout_secs must be between 1 and 3600"
+        );
+        ensure!(
+            (1..=60).contains(&self.database_lock_timeout_secs)
+                && self.database_lock_timeout_secs <= self.database_statement_timeout_secs,
+            "database_lock_timeout_secs must be between 1 and 60 and no larger than the statement timeout"
         );
         if self.allow_insecure_auth_on_loopback {
             ensure!(
