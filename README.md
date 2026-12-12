@@ -25,6 +25,12 @@ are configured through the browser after the initial installation. The CLI updat
 verifies an Ed25519-signed manifest, creates a backup and activates a versioned
 binary with a health check and a compatible fallback.
 
+Direct outbound SMTP uses IPv4 by default. To enable IPv6, configure the sending
+IPv6 address, the mail hostname's AAAA and reverse DNS records, and SPF authorization,
+then set `outbound_ipv6 = true` in the server configuration. An IPv6-only destination
+stays queued while IPv6 delivery is disabled. A configured relay manages its own
+delivery identity; this setting applies to direct delivery.
+
 For development, install Rust 1.100.1, Node.js 26, pnpm 12.29.0, the native build
 prerequisites and PostgreSQL 19. Build the browser application before compiling
 Rust; its assets are embedded in the resulting binary. Node.js is a build tool

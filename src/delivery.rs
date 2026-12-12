@@ -298,7 +298,7 @@ async fn send(
         };
         for address in addresses
             .iter()
-            .filter(|ip| public_destination(*ip))
+            .filter(|ip| direct_destination(*ip, app.config.outbound_ipv6))
             .take(8)
         {
             let mut builder = SmtpClientBuilder::new(host.clone(), 25)
@@ -380,6 +380,10 @@ pub fn public_destination(ip: IpAddr) -> bool {
     }
 }
 
+fn direct_destination(ip: IpAddr, ipv6: bool) -> bool {
+    public_destination(ip) && (ip.is_ipv4() || ipv6)
+}
+
 fn sanitize(value: &str) -> String {
     value
         .chars()
@@ -432,5 +436,41 @@ mod tests {
         }
         assert!(public_destination("8.8.8.8".parse().unwrap()));
         assert!(public_destination("2606:4700:4700::1111".parse().unwrap()));
+    }
+    #[test]
+    fn direct_mail_uses_only_configured_ip_families_and_keeps_private_routes_blocked() {
+        let defaults = crate::config::Config::default();
+        assert!(!defaults.outbound_ipv6);
+        assert!(direct_destination(
+            "8.8.8.8".parse().unwrap(),
+            defaults.outbound_ipv6
+        ));
+        let ipv6 = "2606:4700:4700::1111".parse().unwrap();
+        assert!(!direct_destination(ipv6, defaults.outbound_ipv6));
+        assert!(direct_destination(ipv6, true));
+        for address in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            for enabled in [false, true] {
+                assert!(
+                    !direct_destination(address.parse().unwrap(), enabled),
+                    "{address}"
+                );
+            }
+        }
+        let mut configured = defaults;
+        configured.outbound_ipv6 = true;
+        let loaded: crate::config::Config =
+            toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert!(
+            loaded.outbound_ipv6,
+            "IPv6 delivery configuration did not survive serialization"
+        );
     }
 }

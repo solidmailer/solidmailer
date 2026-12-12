@@ -353,6 +353,7 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 .fetch_one(&app.pool)
                 .await?;
             let mut output = json!({"version":solidmailer::VERSION,"settings":settings,"database_version":version,"pending_deliveries":pending,"failed_deliveries":failed});
+            output["direct_delivery_ipv6"] = json!(app.config.outbound_ipv6);
             if matches!(command, Command::Doctor) && settings.configured {
                 let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
                 let mx = resolver
