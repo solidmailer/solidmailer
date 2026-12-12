@@ -400,7 +400,7 @@ def run(port, fixture, tls):
     values, _ = get_properties(message_handle, [0x0037001f, 0x0e1d001f, 0x003d001f, 0x0e04001f, 0x0e03001f, 0x0e02001f, 0x0e070003, 0x0e69000b])
     assert values == ["Re: Native café 📨", "Native café 📨", "Re: ", "Alice 📨", "Carbon", "Hidden", 24, False], values
     assert get_properties(message_handle, [0x0ff40003, 0x0ff70003])[0] == [2, 0]
-    versions = [0x30080040, 0x67a40014, 0x65e20102]
+    versions = [0x30080040, 0x67a40014, 0x65e20102, 0x67090040]
     version = get_properties(message_handle, versions)[0]
     assert len(version[2]) == 22 and version[2] == uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", version[1])[2:]
     source_key = uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", mid)[2:]
@@ -699,6 +699,156 @@ def run(port, fixture, tls):
     fresh_embedded_attachment = open_attachment(message_handle, 2)
     fresh_embedded, fresh_embedded_mid = open_embedded(fresh_embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"))
     assert fresh_embedded_mid != embedded_mid, "a replaced MIME version reused an embedded identity"
+
+    # Native draft transactions are private until save and replace immutable
+    # MIME without changing the server-assigned MID on subsequent saves.
+    drafts_fid = by_name["Drafts"][1]
+    _, _, opened_drafts = mail.rops(b"\2\0\0\1" + struct.pack("<Q", drafts_fid) + b"\0", [store, 0xffffffff])
+    drafts_handle = opened_drafts[1]
+    create_request = b"\6\0\0\1" + struct.pack("<HQB", 0x0fff, drafts_fid, 0)
+    assert mail.rops(create_request, [store, 0xffffffff], maximum=32)[0] == 0x47d
+    _, created_draft, draft_handles = mail.rops(create_request, [store, 0xffffffff])
+    assert created_draft[:7] == b"\6\1" + b"\0" * 4 + b"\1" and len(created_draft) == 15
+    draft_mid = struct.unpack_from("<Q", created_draft, 7)[0]
+    draft_handle = draft_handles[1]
+
+    def set_properties(handle, values, maximum=262144):
+        encoded = struct.pack("<H", len(values)) + b"".join(struct.pack("<I", tag) + raw for tag, raw in values)
+        return mail.rops(b"\x0a\0\0" + struct.pack("<H", len(encoded)) + encoded, [handle], maximum=maximum)
+
+    def unicode_property(identifier, value):
+        return identifier << 16 | 0x1f, (value + "\0").encode("utf-16le")
+
+    def save_draft(handle, flags=2):
+        return mail.rops(b"\x0c\0\0\1" + bytes([flags]), [drafts_handle, handle])
+
+    _, changed, _ = set_properties(draft_handle, [unicode_property(0x0037, "Native unsaved draft"), unicode_property(0x1000, "Draft café 📨 body.")])
+    assert changed == b"\x0a\0" + b"\0" * 6, changed
+    assert get_properties(draft_handle, [0x0037001f, 0x1000001f])[0] == ["Native unsaved draft", "Draft café 📨 body."]
+    assert set_properties(draft_handle, [unicode_property(0x0037, "Must not change")], maximum=30)[0] == 0x47d
+    assert get_properties(draft_handle, [0x0037001f])[0] == ["Native unsaved draft"]
+    stream, length = open_stream(draft_handle, 0x1000001f)
+    assert all_stream(stream, length).decode("utf-16le") == "Draft café 📨 body."
+    mail.rops(b"\1\0\0", [stream])
+    assert jmap("Email/query", {"filter": {"subject": "Native unsaved draft"}})["ids"] == []
+    assert struct.unpack_from("<I", open_message(mail, store, drafts_fid, draft_mid)[1], 2)[0] == 0x8004010f
+    _, saved, _ = save_draft(draft_handle)
+    assert saved == b"\x0c\0" + b"\0" * 4 + b"\1" + struct.pack("<Q", draft_mid), saved
+    first_saved_id, = jmap("Email/query", {"filter": {"subject": "Native unsaved draft"}})["ids"]
+    first_saved = jmap("Email/get", {"ids": [first_saved_id], "properties": ["keywords", "textBody", "bodyValues"], "fetchAllBodyValues": True})["list"][0]
+    assert first_saved["keywords"]["$draft"] is True
+    assert any(body["value"].rstrip("\r\n") == "Draft café 📨 body." for body in first_saved["bodyValues"].values())
+    _, _, other_draft = open_message(mail, store, drafts_fid, draft_mid, mode=1)
+    other_handle = other_draft[1]
+    assert set_properties(other_handle, [unicode_property(0x0037, "Native forced draft")])[1] == b"\x0a\0" + b"\0" * 6
+    assert get_properties(other_handle, [0x0037001f])[0] == ["Native forced draft"]
+    assert get_properties(draft_handle, [0x0037001f])[0] == ["Native unsaved draft"], "uncommitted change leaked between handles"
+
+    # Unsaved HTML properties retain their declared charset; saved MIME uses
+    # the native UTF-8 body representation. Empty attachment/recipient tables
+    # are available even before the first save.
+    _, html_created, html_drafts = mail.rops(create_request, [store, 0xffffffff])
+    html_draft = html_drafts[1]
+    assert mail.rops(b"\x52\0\0", [html_draft])[1] == b"\x52\0" + b"\0" * 6
+    assert mail.rops(b"\x0f\0\0" + struct.pack("<IH", 0, 0), [html_draft])[1] == b"\x0f\0" + b"\0" * 5
+    _, empty_result, empty_handles = mail.rops(b"\x21\0\0\1\x40", [html_draft, 0xffffffff])
+    assert empty_result == b"\x21\1" + b"\0" * 4
+    empty_table = empty_handles[1]
+    mail.rops(b"\x12\0\0\0" + struct.pack("<HI", 1, 0x0e210003), [empty_table])
+    _, empty_rows, _ = mail.rops(b"\x15\0\0\0\1\1\0", [empty_table])
+    assert empty_rows[:6] == b"\x15\0" + b"\0" * 4 and len(empty_rows) == 9 and empty_rows[7:] == b"\0\0"
+    mail.rops(b"\1\0\0", [empty_table])
+    html_pending = '<html><body><p>HTML café body.</p></body></html>'.encode('cp1252')
+    subject8 = "Native café HTML draft".encode('cp1252') + b"\0"
+    _, property_problems, _ = set_properties(html_draft, [(0x0037001e, subject8), (0x0fff0102, struct.pack("<H", 1) + b"x"),
+                                                        (0x3fde0003, struct.pack("<I", 1252)), (0x10130102, struct.pack("<H", len(html_pending)) + html_pending)])
+    assert property_problems == b"\x0a\0" + b"\0" * 4 + struct.pack("<HHII", 1, 1, 0x0fff0102, 0x80070005)
+    assert get_properties(html_draft, [0x0037001f, 0x10160003])[0] == ["Native café HTML draft", 3]
+    assert "HTML café body." in get_properties(html_draft, [0x1000001f])[0][0]
+    stream, length = open_stream(html_draft, 0x10130102)
+    assert all_stream(stream, length) == html_pending
+    mail.rops(b"\1\0\0", [stream])
+    assert save_draft(html_draft, 1)[1][:6] == b"\x0c\0" + b"\0" * 4
+    assert get_properties(html_draft, [0x3fde0003])[0] == [65001]
+    stream, length = open_stream(html_draft, 0x10130102)
+    assert "HTML café body." in all_stream(stream, length).decode('utf-8')
+    mail.rops(b"\1\0\0", [stream])
+    html_draft_id, = jmap("Email/query", {"filter": {"subject": "Native café HTML draft"}})["ids"]
+    assert jmap("Email/set", {"destroy": [html_draft_id]})["destroyed"] == [html_draft_id]
+    mail.rops(b"\1\0\0", [html_draft])
+
+    assert set_properties(draft_handle, [unicode_property(0x0037, "Native saved draft"), unicode_property(0x1000, "Second draft body.")])[1] == b"\x0a\0" + b"\0" * 6
+    stream, length = open_stream(draft_handle, 0x1000001f)
+    assert all_stream(stream, length).decode("utf-16le") == "Second draft body.", "stream ignored pending edits"
+    mail.rops(b"\1\0\0", [stream])
+    assert save_draft(draft_handle)[1] == saved
+    assert jmap("Email/get", {"ids": [first_saved_id], "properties": ["id"]})["notFound"] == [first_saved_id]
+    _, conflict, _ = save_draft(other_handle)
+    assert struct.unpack_from("<I", conflict, 2)[0] == 0x80040109, conflict
+    assert save_draft(other_handle, 4)[1] == saved
+    final_saved_id, = jmap("Email/query", {"filter": {"subject": "Native forced draft"}})["ids"]
+    final_saved = jmap("Email/get", {"ids": [final_saved_id], "properties": ["textBody", "bodyValues"], "fetchAllBodyValues": True})["list"][0]
+    assert any(body["value"].rstrip("\r\n") == "Second draft body." for body in final_saved["bodyValues"].values()), "force save lost an unrelated edit"
+    commit_tags = [0x67090040, 0x30080040, 0x65e20102]
+    before_commit = get_properties(other_handle, commit_tags)[0]
+    assert save_draft(other_handle, 1)[1] == saved
+    after_commit = get_properties(other_handle, commit_tags)[0]
+    assert after_commit[0] > before_commit[0] and after_commit[1:] == before_commit[1:], "no-op save did not separate commit and content timestamps"
+    assert get_properties(other_handle, [0x0ff70003])[0] == [0]
+    _, denied, _ = set_properties(other_handle, [unicode_property(0x0037, "Must not be saved")])
+    assert struct.unpack_from("<I", denied, 2)[0] == 0x80070005
+    mail.rops(b"\1\0\0", [other_handle])
+    assert jmap("Email/set", {"destroy": [final_saved_id]})["destroyed"] == [final_saved_id]
+
+    # Editing admission is per account across contexts, not reset by reconnect.
+    held_editors = []
+    for _ in range(16):
+        _, created, retained = mail.rops(create_request, [store, 0xffffffff])
+        assert created[:7] == b"\6\1" + b"\0" * 4 + b"\1", created
+        held_editors.append(retained[1])
+    editor_client = Client(paths[0])
+    assert editor_client.call("Connect", connect)[0] == 0
+    _, _, editor_store = editor_client.rops(logon, [0xffffffff])
+    _, busy, _ = editor_client.rops(create_request, [editor_store[0], 0xffffffff])
+    assert struct.unpack_from("<I", busy, 2)[0] == 0x8004010b
+    mail.rops(b"\1\0\0", [held_editors.pop()])
+    _, recovered, recovered_handles = editor_client.rops(create_request, [editor_store[0], 0xffffffff])
+    assert recovered[:7] == b"\6\1" + b"\0" * 4 + b"\1", recovered
+    editor_client.rops(b"\1\0\0", [recovered_handles[1]])
+    assert editor_client.call("Disconnect", b"\0" * 4)[0] == 0
+    for handle in held_editors:
+        mail.rops(b"\1\0\0", [handle])
+    mail.rops(b"\1\0\0", [draft_handle])
+    _, _, quota_handles = mail.rops(create_request, [store, 0xffffffff])
+    quota_handle = quota_handles[1]
+    wide_text = "漢" * 22000
+    assert set_properties(quota_handle, [unicode_property(0x0037, wide_text)])[1] == b"\x0a\0" + b"\0" * 6
+    _, oversized, _ = set_properties(quota_handle, [unicode_property(0x1000, wide_text)])
+    assert struct.unpack_from("<I", oversized, 2)[0] == 0x8004060c
+    assert get_properties(quota_handle, [0x1000001f])[0] == [""], "failed property write partially mutated the draft"
+    stream, length = open_stream(quota_handle, 0x0037001f)
+    assert all_stream(stream, length).decode("utf-16le") == wide_text
+    mail.rops(b"\1\0\0", [stream])
+    mail.rops(b"\1\0\0", [quota_handle])
+
+    # The same immutable-replacement path retains an existing EWS identity and
+    # attachment bytes when a MAPI handle edits an already mapped draft.
+    _, _, writable_message = open_message(mail, store, folders[4], mid, mode=1)
+    assert set_properties(writable_message[1], [unicode_property(0x0037, "MAPI native header edit")])[1] == b"\x0a\0" + b"\0" * 6
+    _, edited, _ = mail.rops(b"\x0c\0\0\1\1", [inbox_handle, writable_message[1]])
+    assert edited == b"\x0c\0" + b"\0" * 4 + b"\1" + struct.pack("<Q", mid)
+    native_ids[0], = jmap("Email/query", {"filter": {"subject": "MAPI native header edit"}})["ids"]
+    checked = soap("GetItem", '<m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id=' + quoteattr(item.attrib["Id"]) + '/></m:ItemIds>')
+    assert checked.find(".//t:Subject", namespaces).text == "MAPI native header edit"
+    _, _, refreshed = open_message(mail, store, folders[4], mid)
+    message_handle = refreshed[1]
+    fresh_embedded_attachment = open_attachment(message_handle, 2)
+    fresh_embedded, fresh_embedded_mid = open_embedded(fresh_embedded_attachment, "Re: Embedded café 📨", (0, 1, "reader@example.test", "Nested Reader"))
+    preserved_attachment = open_attachment(message_handle, 0)
+    stream, length = open_stream(preserved_attachment, 0x37010102)
+    assert all_stream(stream, length) == binary_attachment
+    mail.rops(b"\1\0\0", [stream])
+    mail.rops(b"\1\0\0", [drafts_handle])
 
     # Valid short RFC 2047 words can expand a 253-KiB Latin-1 header to a
     # 300-KiB Unicode subject. Reopening its bounded metadata cell as a stream

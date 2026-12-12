@@ -72,6 +72,18 @@ Per-message and folder-level read/unread operations share native flags and the
 EWS/EAS membership journal. They preserve the content change key, change number
 and modification time while still advancing read-state synchronization. Content
 versions survive journal compaction; repeated read-state requests are no-ops.
+Native message creation, property edits and SaveChanges now share the same mail
+store. Unsaved changes remain private to their handle. Saving preserves each
+MAPI folder-view ID and any existing EWS public identity while replacing the
+native Email and IMAP UID. Conflicting content edits fail unless the client
+requests a force save; an unrelated read-state update does not cause a conflict.
+The current writable properties include subject, plain/HTML bodies, message
+class, body codepage and read/draft flags. Saved HTML is normalized to UTF-8.
+A clean save advances LocalCommitTime without changing the content version or
+last modification time. Draft attachment and recipient tables can be read before
+the first save. Fixed editing limits apply across an account's contexts: 16
+editors and 128 KiB of retained property changes per editor; the server admits
+64 editors. Clean saved handles release their editing admission.
 Independent TLS checks cover account and credential isolation, native JMAP
 messages, Unicode recipients, typed property errors, response limits, live read
 flags, forward/backward paging and deletion between pages. Contents projections
@@ -92,8 +104,9 @@ and transfer permits through cancellation. Body-format hints live outside the
 large search index; legacy metadata is rebuilt without changing message IDs,
 UIDs or synchronization state.
 
-Attachment editing, embedded-message writes, write streams, mail creation/editing
-and delivery, address-book queries, notifications and synchronization are still
+Attachment editing, embedded-message writes, write streams, recipient changes,
+additional writable properties, native delivery, address-book queries,
+notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.
 EWS calendar/contact operations also remain unfinished. The original v0.0.1 scope

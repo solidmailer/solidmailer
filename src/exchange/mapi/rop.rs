@@ -1,7 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
-    attachments, embedded, messages,
+    attachments, editors, embedded, messages,
     properties::{self, Properties},
     read_flags, rpc,
     session::{Context, Fault, Object},
@@ -43,6 +43,19 @@ enum Operation {
         folder: u64,
         mode: u8,
         message: u64,
+    },
+    CreateMessage {
+        output: u8,
+        codepage: u16,
+        folder: u64,
+        associated: bool,
+    },
+    SetProperties {
+        values: Vec<(u32, properties::Input)>,
+    },
+    Save {
+        response: u8,
+        flags: u8,
     },
     Recipients {
         start: u32,
@@ -130,13 +143,15 @@ struct Request {
 }
 impl Request {
     fn response_index(&self) -> u8 {
-        if let Operation::ReadMessage { response, .. } = self.op {
+        if let Operation::ReadMessage { response, .. } | Operation::Save { response, .. } = self.op
+        {
             return response;
         }
         if let Operation::Open { output, .. }
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
         | Operation::OpenMessage { output, .. }
+        | Operation::CreateMessage { output, .. }
         | Operation::OpenStream { output, .. }
         | Operation::OpenAttachment { output, .. }
         | Operation::OpenEmbedded { output, .. }
@@ -155,6 +170,8 @@ impl Request {
             Operation::Receive { .. } => 15,
             Operation::Open { .. } => 8,
             Operation::OpenMessage { .. } => 14,
+            Operation::CreateMessage { .. } | Operation::Save { .. } => 15,
+            Operation::SetProperties { values } => 8 + values.len() * 10,
             Operation::OpenEmbedded { .. } => 23,
             Operation::Recipients { .. } => 7,
             Operation::ReadMessage { .. } | Operation::ReadMessages { .. } => 7,
@@ -230,6 +247,34 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 mode: rops.byte()?,
                 message: rops.u64()?,
             },
+            6 => Operation::CreateMessage {
+                output: rops.byte()?,
+                codepage: rops.u16()?,
+                folder: rops.u64()?,
+                associated: rops.boolean()?,
+            },
+            0xa => {
+                let bytes = rops.binary16(65535)?;
+                let mut values = Reader::new(bytes);
+                let count = values.u16()? as usize;
+                ensure!(count <= 256, Fault(9));
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let tag = values.u32()?;
+                    let value = properties::input(&mut values, tag as u16)?;
+                    items.push((tag, value));
+                }
+                values.finish()?;
+                Operation::SetProperties { values: items }
+            }
+            0xc => {
+                let response = index;
+                index = rops.byte()?;
+                Operation::Save {
+                    response,
+                    flags: rops.byte()?,
+                }
+            }
             0xf => {
                 let start = rops.u32()?;
                 ensure!(rops.u16()? == 0, Fault(12));
@@ -521,6 +566,14 @@ async fn projected(
     object: &Object,
     defaults: &[u64; 13],
 ) -> Result<Properties> {
+    if let Object::Draft { editor, .. }
+    | Object::Message {
+        editor: Some(editor),
+        ..
+    } = object
+    {
+        return editor.properties(app, user).await;
+    }
     if let Object::Embedded {
         source,
         mid,
@@ -689,7 +742,10 @@ async fn single(
             let selected = object(context, handles, request)?.clone();
             let mut props =
                 projected(app, user, &selected, &context.logons[&request.logon]).await?;
-            if matches!(selected, Object::Message { .. } | Object::Embedded { .. }) {
+            if matches!(
+                selected,
+                Object::Message { .. } | Object::Embedded { .. } | Object::Draft { .. }
+            ) {
                 if let Operation::Properties { tags, .. } = &request.op {
                     // Best body must fit a body type the client requested.
                     if tags.iter().any(|tag| tag >> 16 == 0x1000)
@@ -704,6 +760,8 @@ async fn single(
             | Object::Attachment { codepage, .. } = selected
             {
                 codepage
+            } else if let Object::Draft { editor, .. } = selected {
+                editor.codepage
             } else {
                 context.codepage
             };
@@ -775,9 +833,165 @@ async fn single(
                 blob: item.blob_id,
                 codepage,
                 writable: mode & 1 != 0,
+                version: item.change_number,
+                editor: None,
             })?;
         }
+        Operation::CreateMessage {
+            output,
+            codepage,
+            folder,
+            associated,
+        } => {
+            ensure!(
+                matches!(
+                    object(context, handles, request)?,
+                    Object::Store { .. } | Object::Folder { .. }
+                ),
+                Failure(0x4b9)
+            );
+            ensure!(!associated, Failure(0x80040102));
+            let codepage = if *codepage == 0x0fff {
+                context.codepage
+            } else {
+                u32::from(*codepage)
+            };
+            ensure!(matches!(codepage, 1252 | 65001), Failure(0x3ef));
+            let mut tx = app.pool.begin().await?;
+            core::lock_owner(&mut tx, user.id).await?;
+            ensure!(
+                messages::mailbox(&mut tx, user.id, *folder)
+                    .await?
+                    .is_some(),
+                CoreError::NotFound
+            );
+            let counter: i64 = sqlx::query_scalar("SELECT nextval('exchange_objects_id_seq')")
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            let mid = super::identifiers::short(counter)?;
+            let editor = editors::Editor::new(app, user, *folder, codepage, mid, None)?;
+            let handle = context.allocate(Object::Draft {
+                logon: request.logon,
+                editor,
+            })?;
+            out.byte(1)?;
+            out.u64(mid)?;
+            handles[*output as usize] = handle;
+        }
+        Operation::SetProperties { values } => {
+            let selected = object(context, handles, request)?.clone();
+            let editor = match selected {
+                Object::Draft { editor, .. }
+                | Object::Message {
+                    editor: Some(editor),
+                    writable: true,
+                    ..
+                } => editor,
+                Object::Message {
+                    folder,
+                    id,
+                    blob,
+                    codepage,
+                    writable: true,
+                    version,
+                    ..
+                } => editors::Editor::new(
+                    app,
+                    user,
+                    folder,
+                    codepage,
+                    id,
+                    Some(editors::Saved {
+                        mid: id,
+                        blob,
+                        version,
+                    }),
+                )?,
+                Object::Message {
+                    writable: false, ..
+                } => return Err(CoreError::Forbidden.into()),
+                _ => return Err(Failure(0x80040102).into()),
+            };
+            let problems = editor.set(values)?;
+            if let Some(Object::Message {
+                editor: pending, ..
+            }) = context.handles.get_mut(&handles[request.index as usize])
+            {
+                *pending = if editor.dirty()? { Some(editor) } else { None };
+            }
+            out.u16(problems.len() as u16)?;
+            for (index, tag, error) in problems {
+                out.u16(index)?;
+                out.u32(tag)?;
+                out.u32(error)?;
+            }
+        }
+        Operation::Save { response, flags } => {
+            let flags = flags & 7;
+            ensure!(matches!(flags, 0 | 1 | 2 | 4), Failure(0x80070057));
+            let selected = object(context, handles, request)?.clone();
+            let editor = match selected {
+                Object::Draft { editor, .. }
+                | Object::Message {
+                    editor: Some(editor),
+                    writable: true,
+                    ..
+                } => editor,
+                Object::Message {
+                    folder,
+                    id,
+                    blob,
+                    codepage,
+                    writable: true,
+                    version,
+                    ..
+                } => editors::Editor::new(
+                    app,
+                    user,
+                    folder,
+                    codepage,
+                    id,
+                    Some(editors::Saved {
+                        mid: id,
+                        blob,
+                        version,
+                    }),
+                )?,
+                Object::Message {
+                    writable: false, ..
+                } => return Err(CoreError::Forbidden.into()),
+                _ => return Err(Failure(0x80040102).into()),
+            };
+            let Object::Folder { id: parent, .. } =
+                object_at(context, handles, request.logon, *response)?
+            else {
+                return Err(Failure(0x4b9).into());
+            };
+            ensure!(*parent == editor.folder, Failure(0x80070057));
+            let saved = editor.save(app, user, flags == 4).await?;
+            let writable = matches!(flags, 2 | 4);
+            let object = Object::Message {
+                logon: request.logon,
+                folder: editor.folder,
+                id: saved.mid,
+                blob: saved.blob,
+                codepage: editor.codepage,
+                writable,
+                version: saved.version,
+                editor: None,
+            };
+            context
+                .handles
+                .insert(handles[request.index as usize], object);
+            out.byte(request.index)?;
+            out.u64(saved.mid)?;
+        }
         Operation::Recipients { start } => {
+            if matches!(object(context, handles, request)?, Object::Draft { .. }) {
+                out.byte(0)?;
+                return Ok(());
+            }
             if let Object::Embedded {
                 source,
                 mid,
@@ -850,44 +1064,69 @@ async fn single(
         }
         Operation::OpenStream { output, tag, mode } => {
             ensure!(*mode == 0, Failure(0x80040102));
-            let (folder, id, version, data) = match object(context, handles, request)?.clone() {
-                Object::Message {
-                    folder,
-                    id,
-                    codepage,
+            let selected = object(context, handles, request)?.clone();
+            let editing = match &selected {
+                Object::Draft { editor, .. }
+                | Object::Message {
+                    editor: Some(editor),
                     ..
-                } => (
-                    folder,
-                    id,
-                    None,
-                    streams::open(app, user, folder, id, *tag, codepage).await?,
-                ),
-                Object::Attachment {
-                    source,
-                    number,
-                    codepage,
-                    writable,
-                    ..
-                } => (
-                    source.folder,
-                    source.mid,
-                    Some(source.blob),
-                    streams::attachment(app, user, source, number, *tag, codepage, writable)
-                        .await?,
-                ),
-                Object::Embedded {
-                    source,
-                    mid,
-                    codepage,
-                    writable,
-                    ..
-                } => (
-                    source.folder,
-                    source.mid,
-                    Some(source.blob),
-                    streams::embedded(app, user, source, mid, *tag, codepage, writable).await?,
-                ),
-                _ => return Err(Failure(0x80040102).into()),
+                } => Some(editor.clone()),
+                _ => None,
+            };
+            let (folder, id, version, data) = if let Some(editor) = &editing {
+                let props = editor.properties(app, user).await?;
+                let data = if props
+                    .value(*tag, true)
+                    .is_some_and(|(_, value)| matches!(value, properties::Value::TooLarge(_)))
+                {
+                    let saved = editor.saved()?.ok_or(CoreError::NotFound)?;
+                    streams::open(app, user, editor.folder, saved.mid, *tag, editor.codepage)
+                        .await?
+                } else {
+                    streams::projected(app, user, props, *tag, editor.codepage, editor.clone())
+                        .await?
+                };
+                (editor.folder, editor.mid, None, data)
+            } else {
+                match selected {
+                    Object::Message {
+                        folder,
+                        id,
+                        codepage,
+                        ..
+                    } => (
+                        folder,
+                        id,
+                        None,
+                        streams::open(app, user, folder, id, *tag, codepage).await?,
+                    ),
+                    Object::Attachment {
+                        source,
+                        number,
+                        codepage,
+                        writable,
+                        ..
+                    } => (
+                        source.folder,
+                        source.mid,
+                        Some(source.blob),
+                        streams::attachment(app, user, source, number, *tag, codepage, writable)
+                            .await?,
+                    ),
+                    Object::Embedded {
+                        source,
+                        mid,
+                        codepage,
+                        writable,
+                        ..
+                    } => (
+                        source.folder,
+                        source.mid,
+                        Some(source.blob),
+                        streams::embedded(app, user, source, mid, *tag, codepage, writable).await?,
+                    ),
+                    _ => return Err(Failure(0x80040102).into()),
+                }
             };
             out.u32(u32::try_from(data.length).map_err(|_| CoreError::Quota)?)?;
             handles[*output as usize] = context.allocate(Object::Stream {
@@ -897,6 +1136,7 @@ async fn single(
                 version,
                 data,
                 position: 0,
+                editor: editing,
             })?;
         }
         Operation::ReadStream { .. } | Operation::SeekStream { .. } | Operation::StreamSize => {
@@ -906,14 +1146,19 @@ async fn single(
                 data,
                 position,
                 version,
+                editor,
                 ..
             } = object(context, handles, request)?.clone()
             else {
                 return Err(Failure(0x80040102).into());
             };
-            let mut tx = app.pool.begin().await?;
-            messages::check(&mut tx, user.id, folder, message, version).await?;
-            tx.commit().await?;
+            if let Some(editor) = editor {
+                editor.validate(app, user).await?;
+            } else {
+                let mut tx = app.pool.begin().await?;
+                messages::check(&mut tx, user.id, folder, message, version).await?;
+                tx.commit().await?;
+            }
             let next = match &request.op {
                 Operation::ReadStream { count } => {
                     ensure!(*count <= 0x80000000, Failure(0x80070057));
@@ -956,6 +1201,18 @@ async fn single(
             *position = next;
         }
         Operation::AttachmentTable { output, flags } => {
+            if let Object::Draft { editor, .. } = object(context, handles, request)? {
+                ensure!(matches!(flags, 0 | 0x40), Failure(0x80070057));
+                ensure!(editor.saved()?.is_none(), Failure(0x80040102));
+                handles[*output as usize] = context.allocate(Object::Table {
+                    logon: request.logon,
+                    rows: tables::empty(app)?,
+                    columns: Vec::new(),
+                    position: 0,
+                    unicode: flags & 0x40 != 0,
+                })?;
+                return Ok(());
+            }
             let (source, _, writable) = message_source(object(context, handles, request)?)?;
             let rows = tables::attachments(app, user, source, *flags, writable).await?;
             handles[*output as usize] = context.allocate(Object::Table {
@@ -987,6 +1244,10 @@ async fn single(
             })?;
         }
         Operation::ValidAttachments => {
+            if matches!(object(context, handles, request)?, Object::Draft { .. }) {
+                out.u16(0)?;
+                return Ok(());
+            }
             let (source, _, _) = message_source(object(context, handles, request)?)?;
             let ids = attachments::list(app, user, source).await?;
             ensure!(out.remaining() >= 2 + ids.len() * 4, Failure(0x47d));

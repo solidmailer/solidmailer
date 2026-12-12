@@ -270,7 +270,7 @@ fn render(
 ) -> Result<()> {
     let id = (tag >> 16) as u16;
     let kind = tag as u16;
-    if matches!(id, 0x1000 | 0x1013 | 0x007d) {
+    if matches!(id, 0x1000 | 0x1013 | 0x007d) && raw.is_some() {
         let parsed = crate::mail::parsed(raw.ok_or(CoreError::NotFound)?)?;
         if id == 0x007d {
             ensure!(matches!(kind, 0x1e | 0x1f), Failure(0x80040102));
@@ -308,6 +308,40 @@ fn render(
         Value::TooLarge(_) => Err(CoreError::Quota.into()),
         _ => Err(Failure(0x80040102).into()),
     }
+}
+pub(super) async fn projected(
+    app: &App,
+    user: &User,
+    props: Properties,
+    tag: u32,
+    codepage: u32,
+    editor: Arc<super::editors::Editor>,
+) -> Result<Arc<Buffer>> {
+    ensure!(
+        matches!(tag as u16, 0x1e | 0x1f | 0x102),
+        Failure(0x80040102)
+    );
+    let transfer = app
+        .transfer_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| CoreError::RateLimited)?;
+    let cpu = app.cpu_permit()?;
+    let admission = app.mapi_sessions.streams.admit(user.id)?;
+    let directory = app.config.data_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let _editor = editor;
+        let _transfer = transfer;
+        let _cpu = cpu;
+        let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);
+        render(&mut out, &props, None, tag, codepage)?;
+        out.flush().map_err(stream_error)?;
+        let staging = out
+            .into_inner()
+            .map_err(|error| stream_error(error.into_error()))?;
+        Ok(Arc::new(staging.finish()))
+    })
+    .await?
 }
 pub(super) async fn open(
     app: &App,

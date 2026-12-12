@@ -60,6 +60,70 @@ const CP1252: &[char; 32] = &[
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
+pub(super) fn string8(bytes: &[u8], codepage: u32) -> Result<String> {
+    if codepage == 65001 {
+        return Ok(std::str::from_utf8(bytes)?.to_owned());
+    }
+    ensure!(codepage == 1252, malformed());
+    Ok(bytes
+        .iter()
+        .map(|byte| match *byte {
+            128..=159 => CP1252[usize::from(*byte - 128)],
+            byte => char::from(byte),
+        })
+        .collect())
+}
+#[derive(Clone)]
+pub(super) enum Input {
+    Value(Value),
+    String8(Vec<u8>),
+    Other,
+}
+pub(super) fn input(reader: &mut super::wire::Reader<'_>, kind: u16) -> Result<Input> {
+    let value = match kind {
+        3 | 0xa => Value::Int(reader.u32()?),
+        0x14 => Value::Long(reader.u64()?),
+        0x40 => Value::Time(reader.u64()?),
+        0xb => Value::Bool(reader.boolean()?),
+        0x1f => Value::Text(reader.unicode(32768)?),
+        0x1e => return Ok(Input::String8(reader.string8(65535)?.to_vec())),
+        0x102 => Value::Binary(reader.binary16(65535)?.to_vec()),
+        1 => return Ok(Input::Other),
+        2 => {
+            reader.u16()?;
+            return Ok(Input::Other);
+        }
+        4 => {
+            reader.u32()?;
+            return Ok(Input::Other);
+        }
+        5 | 6 | 7 => {
+            reader.u64()?;
+            return Ok(Input::Other);
+        }
+        0x48 => {
+            reader.take(16)?;
+            return Ok(Input::Other);
+        }
+        multi if multi & 0x1000 != 0 => {
+            ensure!(
+                matches!(
+                    multi & !0x1000,
+                    2 | 3 | 4 | 5 | 6 | 7 | 0x14 | 0x1e | 0x1f | 0x40 | 0x48 | 0x102
+                ),
+                malformed()
+            );
+            let count = reader.u32()? as usize;
+            ensure!(count <= 4096, malformed());
+            for _ in 0..count {
+                input(reader, multi & !0x1000)?;
+            }
+            return Ok(Input::Other);
+        }
+        _ => return Err(malformed()),
+    };
+    Ok(Input::Value(value))
+}
 pub(super) fn windows_1252(character: char) -> u8 {
     match character as u32 {
         value @ (0..=127 | 160..=255) => value as u8,

@@ -48,6 +48,12 @@ pub(super) enum Object {
         blob: Uuid,
         codepage: u32,
         writable: bool,
+        version: i64,
+        editor: Option<Arc<super::editors::Editor>>,
+    },
+    Draft {
+        logon: u8,
+        editor: Arc<super::editors::Editor>,
     },
     Embedded {
         logon: u8,
@@ -63,6 +69,7 @@ pub(super) enum Object {
         version: Option<Uuid>,
         data: Arc<super::streams::Buffer>,
         position: u64,
+        editor: Option<Arc<super::editors::Editor>>,
     },
     Attachment {
         logon: u8,
@@ -85,6 +92,7 @@ impl Object {
             Self::Store { logon }
             | Self::Folder { logon, .. }
             | Self::Message { logon, .. }
+            | Self::Draft { logon, .. }
             | Self::Embedded { logon, .. }
             | Self::Stream { logon, .. }
             | Self::Attachment { logon, .. }
@@ -170,6 +178,7 @@ pub(crate) struct Registry {
     started: Instant,
     sessions: Mutex<HashMap<[u8; 32], Arc<Session>>>,
     pub streams: super::streams::Budgets,
+    pub editors: super::editors::Budgets,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -177,6 +186,7 @@ impl Default for Registry {
             started: Instant::now(),
             sessions: Mutex::new(HashMap::new()),
             streams: super::streams::Budgets::default(),
+            editors: super::editors::Budgets::default(),
         }
     }
 }

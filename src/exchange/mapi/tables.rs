@@ -22,6 +22,7 @@ pub(super) struct Snapshot {
 }
 #[derive(Clone, Copy)]
 enum TableKind {
+    Empty,
     Hierarchy,
     Contents {
         folder: u64,
@@ -31,6 +32,17 @@ enum TableKind {
         source: attachments::Source,
         writable: bool,
     },
+}
+pub(super) fn empty(app: &App) -> Result<Arc<Snapshot>> {
+    Ok(Arc::new(Snapshot {
+        rows: Vec::new(),
+        kind: TableKind::Empty,
+        _permit: app
+            .snapshot_budget
+            .clone()
+            .try_acquire_many_owned(0)
+            .map_err(|_| CoreError::RateLimited)?,
+    }))
 }
 pub(super) async fn attachments(
     app: &App,
@@ -279,6 +291,10 @@ pub(super) async fn query(
         flags & !3 == 0 && !columns.is_empty(),
         CoreError::Invalid("invalid table query".into())
     );
+    if matches!(snapshot.kind, TableKind::Empty) {
+        write_rows(out, 0, 0, forward, 0, Vec::new(), Vec::new())?;
+        return Ok(0);
+    }
     if let TableKind::Contents { folder, mailbox } = snapshot.kind {
         return query_contents(
             app, user, snapshot, folder, mailbox, columns, position, unicode, codepage, flags,

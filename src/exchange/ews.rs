@@ -485,7 +485,7 @@ async fn folder_write(
 // Read projections include both MIME positions and owned blob identifiers.
 // Reuse the blobs when composing, including the complete multipart tree, so
 // editing headers does not flatten alternatives or transcode attachments.
-fn composition_part(part: &mut serde_json::Value) {
+pub(super) fn composition_part(part: &mut serde_json::Value) {
     let Some(part) = part.as_object_mut() else {
         return;
     };

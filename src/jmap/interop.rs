@@ -1,7 +1,10 @@
 //! Shared composition and MIME projection for the Exchange adapters.
 //! The caller owns the transaction and account lock; never open a nested pool connection.
 use super::{Context, compose, email_store, emails};
-use crate::{core::App, model::User};
+use crate::{
+    core::{self, App},
+    model::User,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -20,6 +23,9 @@ fn context(app: &App) -> Context {
         submission: true,
         pending_email: None,
     }
+}
+pub(crate) fn flags(value: &Value) -> Result<Vec<String>> {
+    emails::flags(value)
 }
 pub(crate) async fn compose(
     app: &App,
@@ -61,6 +67,69 @@ pub(crate) async fn insert(
     Ok(Uuid::parse_str(
         value["id"].as_str().expect("inserted Email has an id"),
     )?)
+}
+/// Replace immutable MIME while keeping every native MAPI view and the EWS
+/// public identity. Caller owns the transaction and account fence.
+pub(crate) async fn replace(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    source: Uuid,
+    raw: Vec<u8>,
+    boxes: &BTreeSet<Uuid>,
+    flags: &[String],
+    received: Option<DateTime<Utc>>,
+) -> Result<Uuid> {
+    let instances: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT mailbox_id,mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2",
+    )
+    .bind(owner)
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await?;
+    let thread: Uuid =
+        sqlx::query_scalar("SELECT thread_id FROM messages WHERE owner_id=$1 AND id=$2")
+            .bind(owner)
+            .bind(source)
+            .fetch_one(&mut **tx)
+            .await?;
+    let public: Option<Uuid> = sqlx::query_scalar("SELECT public_id FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
+        .bind(owner).bind(source).fetch_optional(&mut **tx).await?;
+    remove(tx, owner, source).await?;
+    let saved = insert(app, tx, owner, raw, boxes, flags, received).await?;
+    for (mailbox, instance) in instances {
+        sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4")
+            .bind(instance).bind(owner).bind(mailbox).bind(saved).execute(&mut **tx).await?;
+    }
+    let generated: Uuid =
+        sqlx::query_scalar("SELECT thread_id FROM messages WHERE owner_id=$1 AND id=$2")
+            .bind(owner)
+            .bind(saved)
+            .fetch_one(&mut **tx)
+            .await?;
+    sqlx::query("UPDATE messages SET thread_id=$1 WHERE owner_id=$2 AND id=$3")
+        .bind(thread)
+        .bind(owner)
+        .bind(saved)
+        .execute(&mut **tx)
+        .await?;
+    core::thread_changed(tx, owner, thread).await?;
+    if generated != thread {
+        core::thread_changed(tx, owner, generated).await?;
+    }
+    if let Some(public) = public {
+        let seq: i64 =
+            sqlx::query_scalar("SELECT change_seq FROM messages WHERE id=$1 AND owner_id=$2")
+                .bind(saved)
+                .bind(owner)
+                .fetch_one(&mut **tx)
+                .await?;
+        sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq) VALUES($1,'message',$2,$3,$4) ON CONFLICT(owner_id,kind,public_id) DO UPDATE SET source_id=EXCLUDED.source_id,deleted=false,change_seq=EXCLUDED.change_seq,modified_at=now()")
+            .bind(owner).bind(saved).bind(public).bind(seq).execute(&mut **tx).await?;
+        sqlx::query("UPDATE exchange_events SET public_id=$1 WHERE owner_id=$2 AND kind='message' AND source_id=$3")
+            .bind(public).bind(owner).bind(saved).execute(&mut **tx).await?;
+    }
+    Ok(saved)
 }
 pub(crate) async fn remove(
     tx: &mut Transaction<'_, Postgres>,

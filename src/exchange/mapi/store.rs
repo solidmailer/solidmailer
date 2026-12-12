@@ -358,6 +358,7 @@ pub(super) async fn properties(
         Object::Table { .. }
         | Object::Stream { .. }
         | Object::Attachment { .. }
+        | Object::Draft { .. }
         | Object::Embedded { .. } => {
             return Err(CoreError::Forbidden.into());
         }
