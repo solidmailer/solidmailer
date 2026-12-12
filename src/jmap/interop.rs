@@ -46,6 +46,16 @@ pub(crate) async fn compose_held(
 ) -> Result<Vec<u8>> {
     compose::message_held(app, tx, user, value, &context(app), Some(hold)).await
 }
+pub(crate) async fn compose_with_blobs(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    user: &User,
+    value: &Value,
+    blobs: std::collections::BTreeMap<String, Vec<u8>>,
+    hold: Hold,
+) -> Result<Vec<u8>> {
+    compose::message_with_blobs(app, tx, user, value, &context(app), Some(hold), blobs).await
+}
 pub(crate) async fn project_held(
     app: &App,
     tx: &mut Transaction<'_, Postgres>,

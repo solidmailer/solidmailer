@@ -80,6 +80,10 @@ enum Operation {
     CloneStream {
         output: u8,
     },
+    CopyStream {
+        target: u8,
+        count: u64,
+    },
     ReadStream {
         count: u32,
     },
@@ -201,6 +205,7 @@ impl Request {
             }
             Operation::SetStreamSize { .. } | Operation::CommitStream => 6,
             Operation::CloneStream { .. } => 6,
+            Operation::CopyStream { .. } => 26,
             // A nonempty read needs at least one data byte. Reserving only
             // DataSize could otherwise turn buffer exhaustion into false EOF.
             Operation::ReadStream { count } => {
@@ -366,6 +371,10 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
             0x3b => Operation::CloneStream {
                 output: rops.byte()?,
             },
+            0x3a => Operation::CopyStream {
+                target: rops.byte()?,
+                count: rops.u64()?,
+            },
             0x21 => Operation::AttachmentTable {
                 output: rops.byte()?,
                 flags: rops.byte()?,
@@ -458,6 +467,9 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 && (request.response_index() as usize) < handles.len(),
             Fault(12)
         );
+        if let Operation::CopyStream { target, .. } = request.op {
+            ensure!((target as usize) < handles.len(), Fault(12));
+        }
     }
     Ok((requests, handles))
 }
@@ -635,6 +647,13 @@ impl Prepared {
                             extended: false, ..
                         } => output.u16(0)?,
                         Operation::WriteStream { extended: true, .. } => output.u32(0)?,
+                        Operation::CopyStream { target, .. } => {
+                            if code == 0x503 {
+                                output.u32(u32::from(*target))?;
+                            }
+                            output.u64(0)?;
+                            output.u64(0)?;
+                        }
                         _ => {}
                     }
                 }
@@ -1335,6 +1354,85 @@ async fn single(
             out.byte(u8::from(
                 read_flags::set(app, user, *id, ids, *flags).await?,
             ))?;
+        }
+        Operation::CopyStream { target, count } => {
+            let source = object(context, handles, request)?.clone();
+            let (data, source_position, source_editor) = match source {
+                Object::EditableStream {
+                    data,
+                    editor,
+                    position,
+                    ..
+                } => {
+                    editor.validate(app, user).await?;
+                    (streams::Data::Write(data), position, Some(editor))
+                }
+                Object::Stream {
+                    data,
+                    editor,
+                    position,
+                    folder,
+                    message,
+                    version,
+                    ..
+                } => {
+                    if let Some(editor) = &editor {
+                        editor.validate(app, user).await?;
+                    } else {
+                        let mut tx = app.pool.begin().await?;
+                        messages::check(&mut tx, user.id, folder, message, version).await?;
+                        tx.commit().await?;
+                    }
+                    (streams::Data::Read(data), position, editor)
+                }
+                _ => return Err(Failure(0x80040102).into()),
+            };
+            ensure!(
+                context.handles.contains_key(&handles[*target as usize]),
+                Failure(0x503)
+            );
+            let destination = object_at(context, handles, request.logon, *target)?.clone();
+            let Object::EditableStream {
+                data: destination,
+                editor,
+                position,
+                writable,
+                ..
+            } = destination
+            else {
+                return Err(Failure(0x80030005).into());
+            };
+            ensure!(writable, Failure(0x80030005));
+            editor.validate(app, user).await?;
+            editor.check_stream(&destination)?;
+            let count = streams::copy(
+                app,
+                data,
+                destination,
+                source_position,
+                position,
+                *count,
+                source_editor,
+                editor,
+            )
+            .await?;
+            out.u64(count)?;
+            out.u64(count)?;
+            for (index, next) in [
+                (request.index, source_position + count),
+                (*target, position + count),
+            ] {
+                match context
+                    .handles
+                    .get_mut(&handles[index as usize])
+                    .expect("validated copy stream")
+                {
+                    Object::Stream { position, .. } | Object::EditableStream { position, .. } => {
+                        *position = next
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
         Operation::CloneStream { output } => {
             context.can_allocate()?;

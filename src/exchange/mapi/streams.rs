@@ -206,6 +206,149 @@ pub(super) struct Buffer {
     global_bytes: Arc<Semaphore>,
 }
 
+pub(super) enum Data {
+    Read(Arc<Buffer>),
+    Write(Arc<Editable>),
+}
+
+fn copy_locked(
+    source: &File,
+    source_length: u64,
+    target: &Editable,
+    state: &mut Staging,
+    source_offset: u64,
+    target_offset: u64,
+    requested: u64,
+    shared: bool,
+) -> Result<u64> {
+    let count = source_length.saturating_sub(source_offset).min(requested);
+    if count == 0 {
+        return Ok(0);
+    }
+    let end = target_offset
+        .checked_add(count)
+        .ok_or(Failure(0x80040305))?;
+    ensure!(end <= target.maximum as u64, Failure(0x80040305));
+    if end > state.length as u64 {
+        target.resize_locked(state, end as usize)?;
+    }
+    target.mark_changed();
+    target
+        .failed
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut buffer = vec![0; super::properties::ROW_LIMIT];
+    let backward = shared && target_offset > source_offset && target_offset < source_offset + count;
+    let mut remaining = count;
+    while remaining > 0 {
+        let length = remaining.min(buffer.len() as u64) as usize;
+        let offset = if backward {
+            remaining - length as u64
+        } else {
+            count - remaining
+        };
+        source.read_exact_at(&mut buffer[..length], source_offset + offset)?;
+        state
+            .file
+            .write_all_at(&buffer[..length], target_offset + offset)?;
+        remaining -= length as u64;
+    }
+    target
+        .failed
+        .store(false, std::sync::atomic::Ordering::Release);
+    Ok(count)
+}
+
+/// Copy with one bounded I/O buffer. Shared-file overlap follows memmove
+/// semantics so a forward write cannot overwrite unread source bytes.
+pub(super) async fn copy(
+    app: &App,
+    source: Data,
+    target: Arc<Editable>,
+    source_offset: u64,
+    target_offset: u64,
+    requested: u64,
+    source_editor: Option<Arc<super::editors::Editor>>,
+    target_editor: Arc<super::editors::Editor>,
+) -> Result<u64> {
+    let cpu = app.cpu_permit()?;
+    tokio::task::spawn_blocking(move || {
+        let _cpu = cpu;
+        let _source_editor = source_editor;
+        let _target_editor = target_editor;
+        match source {
+            Data::Read(source) => {
+                let mut state = target.state.lock().map_err(|_| CoreError::RateLimited)?;
+                copy_locked(
+                    &source.file,
+                    source.length,
+                    &target,
+                    &mut state,
+                    source_offset,
+                    target_offset,
+                    requested,
+                    false,
+                )
+            }
+            Data::Write(source) if Arc::ptr_eq(&source, &target) => {
+                let mut state = target.state.lock().map_err(|_| CoreError::RateLimited)?;
+                let file = state.file.try_clone()?;
+                let length = state.length as u64;
+                copy_locked(
+                    &file,
+                    length,
+                    &target,
+                    &mut state,
+                    source_offset,
+                    target_offset,
+                    requested,
+                    true,
+                )
+            }
+            Data::Write(source) => {
+                let source = source.state.lock().map_err(|_| CoreError::RateLimited)?;
+                let mut state = target.state.lock().map_err(|_| CoreError::RateLimited)?;
+                copy_locked(
+                    &source.file,
+                    source.length as u64,
+                    &target,
+                    &mut state,
+                    source_offset,
+                    target_offset,
+                    requested,
+                    false,
+                )
+            }
+        }
+    })
+    .await?
+}
+
+fn snapshot_file(
+    data: &Editable,
+    admission: Admission,
+    directory: &std::path::Path,
+    maximum: usize,
+) -> Result<Buffer> {
+    let state = data.state.lock().map_err(|_| CoreError::RateLimited)?;
+    ensure!(
+        !data.failed.load(std::sync::atomic::Ordering::Acquire),
+        Failure(0x8004011b)
+    );
+    ensure!(state.length <= maximum, Failure(0x80040305));
+    let mut output = admission.file(directory)?;
+    let mut buffer = vec![0; super::properties::ROW_LIMIT];
+    let mut offset = 0;
+    while offset < state.length {
+        let length = buffer.len().min(state.length - offset);
+        state
+            .file
+            .read_exact_at(&mut buffer[..length], offset as u64)?;
+        output.write_all(&buffer[..length]).map_err(stream_error)?;
+        offset += length;
+    }
+    Ok(output.finish())
+}
+
 /// Mutable property buffers share the existing disk and file admissions. Every
 /// operation owns the buffer through its blocking I/O, including cancellation.
 pub(super) struct Editable {
@@ -218,6 +361,33 @@ pub(super) struct Editable {
     maximum: usize,
 }
 impl Editable {
+    /// Attachment-save snapshots own a separate anonymous file. Later writes
+    /// to the open stream cannot change a version staged on the parent message.
+    pub async fn snapshot(
+        self: &Arc<Self>,
+        app: &App,
+        user: &User,
+        maximum: usize,
+        hold: crate::jmap::interop::Hold,
+    ) -> Result<Arc<Buffer>> {
+        let maximum = maximum.min(app.config.max_message_bytes);
+        let cpu = app.cpu_permit()?;
+        let transfer = app
+            .transfer_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::RateLimited)?;
+        let admission = app.mapi_sessions.streams.admit(user.id)?;
+        let directory = app.config.data_dir.clone();
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            let _transfer = transfer;
+            let _hold = hold;
+            snapshot_file(&data, admission, &directory, maximum).map(Arc::new)
+        })
+        .await?
+    }
     pub fn from_buffer(
         data: Arc<Buffer>,
         tag: u32,
@@ -519,6 +689,26 @@ impl Editable {
     }
 }
 impl Buffer {
+    /// A caller's owned composition admission follows this full-file read.
+    pub async fn bytes(
+        self: &Arc<Self>,
+        app: &App,
+        maximum: usize,
+        hold: crate::jmap::interop::Hold,
+    ) -> Result<Vec<u8>> {
+        let maximum = maximum.min(app.config.max_message_bytes);
+        ensure!(self.length <= maximum as u64, Failure(0x80040305));
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let _cpu = cpu;
+            let _hold = hold;
+            let mut bytes = vec![0; data.length as usize];
+            data.file.read_exact_at(&mut bytes, 0)?;
+            Ok(bytes)
+        })
+        .await?
+    }
     pub async fn read(self: &Arc<Self>, app: &App, offset: u64, count: usize) -> Result<Vec<u8>> {
         ensure!(count <= super::properties::ROW_LIMIT, CoreError::Quota);
         let cpu = app.cpu_permit()?;
@@ -796,6 +986,138 @@ pub(super) async fn embedded(
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    #[test]
+    fn saved_attachment_snapshots_are_independent_and_keep_their_own_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let budgets = Budgets::default();
+        let owner = Uuid::new_v4();
+        let mut staging = budgets.writer(owner, directory.path()).unwrap();
+        staging.write_all(b"original").unwrap();
+        let data = Editable::from_buffer(
+            Arc::new(staging.finish()),
+            0x37010102,
+            65001,
+            65001,
+            128,
+            true,
+        )
+        .unwrap();
+        let snapshot =
+            snapshot_file(&data, budgets.admit(owner).unwrap(), directory.path(), 128).unwrap();
+        assert_eq!(budgets.files.available_permits(), 254);
+        {
+            let state = data.state.lock().unwrap();
+            state.file.write_all_at(b"modified", 0).unwrap();
+        }
+        let mut bytes = [0; 8];
+        snapshot.file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"original");
+        assert!(snapshot_file(&data, budgets.admit(owner).unwrap(), directory.path(), 7).is_err());
+        assert_eq!(
+            budgets.files.available_permits(),
+            254,
+            "failed snapshot retained a file slot"
+        );
+        data.failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            snapshot_file(&data, budgets.admit(owner).unwrap(), directory.path(), 128).is_err()
+        );
+        drop(data);
+        assert_eq!(budgets.files.available_permits(), 255);
+        snapshot.file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"original");
+        drop(snapshot);
+        assert_eq!(budgets.files.available_permits(), 256);
+        assert_eq!(budgets.bytes.available_permits(), 512 * 1024 * 1024);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn stream_copy_preserves_overlapping_ranges_across_chunks_and_refuses_growth_before_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let budgets = Budgets::default();
+        let mut staging = budgets.writer(Uuid::new_v4(), directory.path()).unwrap();
+        let mut expected = (0..100007usize)
+            .map(|index| (index * 37) as u8)
+            .collect::<Vec<_>>();
+        staging.write_all(&expected).unwrap();
+        let data = Editable::from_buffer(
+            Arc::new(staging.finish()),
+            0x10130102,
+            65001,
+            65001,
+            120000,
+            false,
+        )
+        .unwrap();
+        let mut state = data.state.lock().unwrap();
+        let file = state.file.try_clone().unwrap();
+        let count = copy_locked(
+            &file,
+            state.length as u64,
+            &data,
+            &mut state,
+            0,
+            17,
+            100003,
+            true,
+        )
+        .unwrap();
+        assert_eq!(count, 100003);
+        expected.resize(100020, 0);
+        expected.copy_within(0..100003, 17);
+        let mut actual = vec![0; state.length];
+        state.file.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual, expected);
+        copy_locked(
+            &file,
+            state.length as u64,
+            &data,
+            &mut state,
+            17,
+            0,
+            100003,
+            true,
+        )
+        .unwrap();
+        expected.copy_within(17..100020, 0);
+        state.file.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual, expected);
+        data.clean();
+        let charged = state.global.num_permits();
+        assert!(
+            copy_locked(
+                &file,
+                state.length as u64,
+                &data,
+                &mut state,
+                0,
+                120000,
+                1,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(state.global.num_permits(), charged);
+        assert_eq!(state.length, expected.len());
+        assert!(!data.changed());
+        assert_eq!(
+            copy_locked(
+                &file,
+                state.length as u64,
+                &data,
+                &mut state,
+                200000,
+                120000,
+                u64::MAX,
+                true
+            )
+            .unwrap(),
+            0
+        );
+        state.file.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual, expected);
+    }
     #[test]
     fn editable_growth_zero_fills_and_failed_admission_preserves_bytes_and_quota() {
         let directory = tempfile::tempdir().unwrap();

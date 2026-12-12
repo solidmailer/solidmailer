@@ -238,11 +238,15 @@ created = call("Email/set", {"create": {
         {"blobId": fixture["foreign_blob"], "type": "message/rfc822"},
         {"blobId": missing_blob, "type": "application/octet-stream"},
     ]},
+    "privateAttachment": {"mailboxIds": {drafts: True}, "attachments": [
+        {"blobId": "mapi_" + str(uuid.uuid4()), "type": "application/octet-stream"},
+    ]},
 }})
 assert set(created["created"]) == {"draft"}, created
 for key in ["injection", "ambiguous"]:
     assert created["notCreated"][key]["type"] == "invalidProperties", created
 assert created["notCreated"]["foreignAttachment"]["type"] == "blobNotFound"
+assert created["notCreated"]["privateAttachment"]["type"] == "blobNotFound"
 assert set(created["notCreated"]["foreignAttachment"]["notFound"]) == {fixture["foreign_blob"], missing_blob}
 draft = created["created"]["draft"]
 status, _, wire = request("GET", f'/jmap/download/{owner}/{draft["blobId"]}/draft.eml')

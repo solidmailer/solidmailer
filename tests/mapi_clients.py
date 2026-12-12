@@ -1002,6 +1002,71 @@ def run(port, fixture, tls):
         result = jmap("Email/get", {"ids": [email_id], "properties": ["htmlBody" if html else "textBody", "bodyValues"], "fetchAllBodyValues": True})["list"][0]
         return result["bodyValues"][result["htmlBody" if html else "textBody"][0]["partId"]]["value"]
 
+    def copy_stream(source, target, count, maximum=262144):
+        return mail.rops(b"\x3a\0\0\1" + struct.pack("<Q", count), [source, target], maximum)
+
+    _, _, copy_handles = mail.rops(create_request, [store, 0xffffffff])
+    copy_draft = copy_handles[1]
+    copy_source, _ = open_stream(copy_draft, 0x10130102, mode=2)
+    original = bytes((index * 37) & 255 for index in range(100007))
+    for offset in range(0, len(original), 32749):
+        write_stream(copy_source, original[offset:offset + 32749])
+    _, _, copy_clones = mail.rops(b"\x3b\0\0\1", [copy_source, 0xffffffff])
+    copy_target = copy_clones[1]
+    seek_stream(copy_source, 0, 0)
+    seek_stream(copy_target, 0, 17)
+    _, short_copy, same_handles = copy_stream(copy_source, copy_target, 100003, maximum=43)
+    assert short_copy[:1] == b"\xff" and same_handles == [copy_source, copy_target]
+    assert seek_stream(copy_source, 1, 0) == 0 and seek_stream(copy_target, 1, 0) == 17
+    assert copy_stream(copy_source, copy_target, 100003)[1] == b"\x3a\0" + b"\0" * 4 + struct.pack("<QQ", 100003, 100003)
+    assert seek_stream(copy_source, 1, 0) == 100003 and seek_stream(copy_target, 1, 0) == 100020
+    expected_copy = bytearray(original)
+    expected_copy.extend(b"\0" * (100020 - len(expected_copy)))
+    expected_copy[17:100020] = original[:100003]
+    seek_stream(copy_source, 0, 0)
+    assert all_stream(copy_source, len(expected_copy)) == expected_copy
+    seek_stream(copy_source, 0, 17)
+    seek_stream(copy_target, 0, 0)
+    copy_stream(copy_source, copy_target, 100003)
+    expected_copy[:100003] = expected_copy[17:100020]
+    seek_stream(copy_source, 0, 0)
+    assert all_stream(copy_source, len(expected_copy)) == expected_copy
+    seek_stream(copy_target, 0, 7)
+    assert copy_stream(copy_source, copy_target, 0xffffffffffffffff)[1] == b"\x3a\0" + b"\0" * 20
+    assert seek_stream(copy_source, 1, 0) == len(expected_copy) and seek_stream(copy_target, 1, 0) == 7
+    seek_stream(copy_source, 0, 0)
+    assert mail.rops(b"\x3a\0\0\0" + struct.pack("<Q", 10), [copy_source])[1] == b"\x3a\0" + b"\0" * 4 + struct.pack("<QQ", 10, 10)
+    assert seek_stream(copy_source, 1, 0) == 10, "copying a stream to itself advanced its cursor twice"
+    _, missing_target, _ = copy_stream(copy_source, 0xffffffff, 7)
+    assert missing_target == b"\x3a\0" + struct.pack("<IIQQ", 0x503, 1, 0, 0)
+    native_source, native_length = open_stream(message_handle, 0x1000001f)
+    resize_stream(copy_target, 0)
+    seek_stream(copy_target, 0, 0)
+    assert copy_stream(native_source, copy_target, 0xffffffffffffffff)[1] == b"\x3a\0" + b"\0" * 4 + struct.pack("<QQ", native_length, native_length)
+    assert seek_stream(native_source, 1, 0) == native_length
+    seek_stream(copy_target, 0, 0)
+    assert all_stream(copy_target, native_length) == decoded_body
+    _, readonly_copy, _ = copy_stream(copy_target, native_source, 7)
+    assert readonly_copy == b"\x3a\0" + struct.pack("<IQQ", 0x80030005, 0, 0)
+    for handle in [copy_source, copy_target, native_source, copy_draft]:
+        mail.rops(b"\1\0\0", [handle])
+
+    # Validate the copy's second handle index before executing any earlier save.
+    malformed_copy = Client(paths[0])
+    assert malformed_copy.call("Connect", connect)[0] == 0
+    _, _, malformed_store = malformed_copy.rops(logon, [0xffffffff])
+    _, _, malformed_folder = malformed_copy.rops(b"\2\0\0\1" + struct.pack("<Q", drafts_fid) + b"\0", [malformed_store[0], 0xffffffff])
+    _, _, malformed_draft = malformed_copy.rops(create_request, [malformed_store[0], 0xffffffff])
+    bad_subject = "Malformed copy must not commit"
+    encoded = struct.pack("<HI", 1, 0x0037001f) + (bad_subject + "\0").encode("utf-16le")
+    assert malformed_copy.rops(b"\x0a\0\0" + struct.pack("<H", len(encoded)) + encoded, [malformed_draft[1]])[1] == b"\x0a\0" + b"\0" * 6
+    operations = b"\x0c\0\0\1\2\x3a\0\1\2" + struct.pack("<Q", 1)
+    data = struct.pack("<H", len(operations) + 2) + operations + struct.pack("<II", malformed_folder[1], malformed_draft[1])
+    packet = struct.pack("<HHHH", 0, 4, len(data), len(data)) + data
+    assert malformed_copy.call("Execute", struct.pack("<II", 0, len(packet)) + packet + struct.pack("<II", 262144, 0))[0] == 12
+    assert malformed_copy.call("PING")[0] == 15
+    assert not jmap("Email/query", {"filter": {"subject": bad_subject}})["ids"], "invalid copy handle committed an earlier save"
+
     # Merely opening a read/write stream must preserve an earlier inline edit.
     # Switching an unsaved stream's wire encoding must preserve its dirty state.
     _, _, inline_handles = mail.rops(create_request, [store, 0xffffffff])

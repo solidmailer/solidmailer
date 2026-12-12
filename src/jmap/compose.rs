@@ -585,6 +585,17 @@ pub(super) async fn message_held(
     context: &Context,
     hold: Option<super::interop::Hold>,
 ) -> Result<Vec<u8>> {
+    message_with_blobs(app, tx, user, value, context, hold, BTreeMap::new()).await
+}
+pub(super) async fn message_with_blobs(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &User,
+    value: &Value,
+    context: &Context,
+    hold: Option<super::interop::Hold>,
+    preloaded: BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>> {
     let map = object(value)?;
     const ALLOWED: &[&str] = &[
         "mailboxIds",
@@ -639,11 +650,27 @@ pub(super) async fn message_held(
             }
         }
     }
-    let mut blobs = BTreeMap::new();
+    // Only internal callers can supply private file snapshots. A public JMAP
+    // request still resolves every blob through the owner's stored grants.
+    ensure!(
+        preloaded.keys().all(|id| ids.contains(id)
+            && id
+                .strip_prefix("mapi_")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())),
+        invalid(&["bodyStructure"])
+    );
+    let mut used = preloaded
+        .values()
+        .try_fold(0usize, |size, bytes| size.checked_add(bytes.len()))
+        .ok_or_else(|| fail("tooLarge"))?;
+    ensure!(used <= app.config.max_message_bytes, fail("tooLarge"));
+    let mut blobs = preloaded;
     let mut missing = Vec::new();
-    let mut used = 0usize;
     let mut work = 0usize;
     for id in ids {
+        if blobs.contains_key(&id) {
+            continue;
+        }
         let Some(root) = BlobId::parse(&id).ok().map(|id| id.root) else {
             missing.push(id);
             continue;
@@ -796,4 +823,51 @@ pub(super) async fn message_held(
         Ok(output.bytes)
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_binary_parts_preserve_non_text_bytes_and_attachment_headers() {
+        let context = Context {
+            created: Map::new(),
+            responses: Vec::new(),
+            budget: 4096,
+            memory: 4096,
+            projection: 0,
+            mail: true,
+            submission: true,
+            pending_email: None,
+        };
+        let key = format!("mapi_{}", uuid::Uuid::new_v4());
+        let bytes = (0..1024)
+            .map(|index| (index * 37) as u8)
+            .collect::<Vec<_>>();
+        let values = json!({"text":{"value":"Body text."}});
+        let root = json!({"type":"multipart/mixed","subParts":[
+            {"type":"text/plain","partId":"text"},
+            {"type":"application/octet-stream","name":"café 📨.bin","blobId":key,
+             "disposition":"attachment","cid":"native-part@solidmailer"}
+        ]});
+        let mut parts = Parts {
+            values: &values,
+            blobs: BTreeMap::from([(key, bytes.clone())]),
+            context: &context,
+            used: 0,
+            maximum: 4096,
+        };
+        let part = parts.build(&root, 0, "text/plain", false).unwrap();
+        let mut raw = Vec::new();
+        part.write_part(&mut raw).unwrap();
+        let message = crate::mail::parsed(&raw).unwrap();
+        let attachment = message.attachments().next().unwrap();
+        assert_eq!(message.attachments().len(), 1);
+        assert_eq!(attachment.decoded().as_ref(), bytes);
+        assert_eq!(attachment.attachment_name(), Some("café 📨.bin"));
+        assert_eq!(attachment.content_id(), Some("native-part@solidmailer"));
+        parts.maximum = 1023;
+        parts.used = 0;
+        assert!(parts.build(&root, 0, "text/plain", false).is_err());
+    }
 }

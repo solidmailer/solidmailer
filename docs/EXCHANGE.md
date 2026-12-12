@@ -87,6 +87,11 @@ private until SaveChangesMessage; incomplete text encodings can be repaired
 across writes but cannot be saved. Read-only saves revoke existing write
 aliases. Replacing a streamed property through SetProperties invalidates its
 older writers. Changing body format discards the obsolete body representation.
+Stream copying uses a bounded buffer, preserves both cursors and handles
+overlapping ranges without overwriting unread bytes. Its failures include the
+required byte counts and missing-destination fields so a following ROP can be
+decoded correctly. A malformed destination index is rejected before any earlier
+operation in the batch can commit.
 Draft attachment and recipient data can be read before
 the first save. Native recipient operations add, replace, delete and remove all
 recipients, with handle-private changes and stable row IDs through saves and
@@ -129,7 +134,8 @@ and transfer permits through cancellation. Body-format hints live outside the
 large search index; legacy metadata is rebuilt without changing message IDs,
 UIDs or synchronization state.
 
-Attachment editing, embedded-message writes, additional stream operations,
+Attachment editing has private snapshot and MIME-tree transformation primitives;
+its native object/save handlers are still unfinished. Embedded-message writes, additional stream operations,
 distribution-list recipient forms, additional property types, native delivery, address-book queries,
 notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
