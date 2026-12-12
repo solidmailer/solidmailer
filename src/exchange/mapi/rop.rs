@@ -1,7 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
-    messages,
+    attachments, messages,
     properties::{self, Properties},
     rpc,
     session::{Context, Fault, Object},
@@ -60,6 +60,16 @@ enum Operation {
         offset: i64,
     },
     StreamSize,
+    AttachmentTable {
+        output: u8,
+        flags: u8,
+    },
+    OpenAttachment {
+        output: u8,
+        flags: u8,
+        number: u32,
+    },
+    ValidAttachments,
     Properties {
         size: u16,
         unicode: bool,
@@ -111,7 +121,9 @@ impl Request {
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
         | Operation::OpenMessage { output, .. }
-        | Operation::OpenStream { output, .. } = self.op
+        | Operation::OpenStream { output, .. }
+        | Operation::OpenAttachment { output, .. }
+        | Operation::AttachmentTable { output, .. } = self.op
         {
             output
         } else {
@@ -138,6 +150,8 @@ impl Request {
                 }
             }
             Operation::SeekStream { .. } => 14,
+            Operation::AttachmentTable { .. } | Operation::OpenAttachment { .. } => 6,
+            Operation::ValidAttachments => 8,
             Operation::Properties { tags, .. } => 6 + Properties::minimum(tags),
             Operation::AllProperties { .. } => 6 + 2 + 128 * 8,
             Operation::PropertyList => 6 + 2 + 128 * 4,
@@ -222,6 +236,16 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 offset: rops.u64()? as i64,
             },
             0x5e => Operation::StreamSize,
+            0x21 => Operation::AttachmentTable {
+                output: rops.byte()?,
+                flags: rops.byte()?,
+            },
+            0x22 => Operation::OpenAttachment {
+                output: rops.byte()?,
+                flags: rops.byte()?,
+                number: rops.u32()?,
+            },
+            0x52 => Operation::ValidAttachments,
             7 => {
                 let size = rops.u16()?;
                 let unicode = rops.u16()? != 0;
@@ -440,6 +464,33 @@ fn object<'a>(context: &'a Context, handles: &[u32], request: &Request) -> Resul
     );
     Ok(object)
 }
+async fn projected(
+    app: &App,
+    user: &User,
+    object: &Object,
+    defaults: &[u64; 13],
+) -> Result<Properties> {
+    if let Object::Attachment {
+        source,
+        number,
+        writable,
+        ..
+    } = object
+    {
+        return attachments::properties(app, user, *source, *number, *writable).await;
+    }
+    let mut tx = app.pool.begin().await?;
+    let props = store::properties(
+        &mut tx,
+        user,
+        object,
+        defaults,
+        app.config.max_message_bytes,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(props)
+}
 async fn single(
     app: &App,
     user: &User,
@@ -541,15 +592,8 @@ async fn single(
         Operation::Properties { size, unicode, .. }
         | Operation::AllProperties { size, unicode } => {
             let selected = object(context, handles, request)?.clone();
-            let mut tx = app.pool.begin().await?;
-            let mut props = store::properties(
-                &mut tx,
-                user,
-                &selected,
-                &context.logons[&request.logon],
-                app.config.max_message_bytes,
-            )
-            .await?;
+            let mut props =
+                projected(app, user, &selected, &context.logons[&request.logon]).await?;
             if matches!(selected, Object::Message { .. }) {
                 if let Operation::Properties { tags, .. } = &request.op {
                     // Best body must fit a body type the client requested.
@@ -560,7 +604,9 @@ async fn single(
                     }
                 }
             }
-            let codepage = if let Object::Message { codepage, .. } = selected {
+            let codepage = if let Object::Message { codepage, .. }
+            | Object::Attachment { codepage, .. } = selected
+            {
                 codepage
             } else {
                 context.codepage
@@ -571,26 +617,16 @@ async fn single(
                 props.all(*unicode, codepage, *size, out.remaining())?
             };
             out.raw(&bytes)?;
-            tx.commit().await?;
         }
         Operation::PropertyList => {
             let selected = object(context, handles, request)?.clone();
-            let mut tx = app.pool.begin().await?;
-            let props = store::properties(
-                &mut tx,
-                user,
-                &selected,
-                &context.logons[&request.logon],
-                app.config.max_message_bytes,
-            )
-            .await?;
+            let props = projected(app, user, &selected, &context.logons[&request.logon]).await?;
             let tags = props.tags(true);
             ensure!(tags.len() <= 128, CoreError::Quota);
             out.u16(tags.len() as u16)?;
             for tag in tags {
                 out.u32(tag)?;
             }
-            tx.commit().await?;
         }
         Operation::Hierarchy { output, flags } | Operation::Contents { output, flags } => {
             let Object::Folder { id, .. } = object(context, handles, request)? else {
@@ -665,6 +701,7 @@ async fn single(
                 logon: request.logon,
                 folder: *folder,
                 id: *message,
+                blob: item.blob_id,
                 codepage,
                 writable: mode & 1 != 0,
             })?;
@@ -692,22 +729,40 @@ async fn single(
             tx.commit().await?;
         }
         Operation::OpenStream { output, tag, mode } => {
-            let Object::Message {
-                folder,
-                id,
-                codepage,
-                ..
-            } = object(context, handles, request)?.clone()
-            else {
-                return Err(Failure(0x80040102).into());
-            };
             ensure!(*mode == 0, Failure(0x80040102));
-            let data = streams::open(app, user, folder, id, *tag, codepage).await?;
+            let (folder, id, version, data) = match object(context, handles, request)?.clone() {
+                Object::Message {
+                    folder,
+                    id,
+                    codepage,
+                    ..
+                } => (
+                    folder,
+                    id,
+                    None,
+                    streams::open(app, user, folder, id, *tag, codepage).await?,
+                ),
+                Object::Attachment {
+                    source,
+                    number,
+                    codepage,
+                    writable,
+                    ..
+                } => (
+                    source.folder,
+                    source.mid,
+                    Some(source.blob),
+                    streams::attachment(app, user, source, number, *tag, codepage, writable)
+                        .await?,
+                ),
+                _ => return Err(Failure(0x80040102).into()),
+            };
             out.u32(u32::try_from(data.length).map_err(|_| CoreError::Quota)?)?;
             handles[*output as usize] = context.allocate(Object::Stream {
                 logon: request.logon,
                 folder,
                 message: id,
+                version,
                 data,
                 position: 0,
             })?;
@@ -718,16 +773,14 @@ async fn single(
                 message,
                 data,
                 position,
+                version,
                 ..
             } = object(context, handles, request)?.clone()
             else {
                 return Err(Failure(0x80040102).into());
             };
             let mut tx = app.pool.begin().await?;
-            ensure!(
-                messages::exists(&mut tx, user.id, folder, message).await?,
-                CoreError::NotFound
-            );
+            messages::check(&mut tx, user.id, folder, message, version).await?;
             tx.commit().await?;
             let next = match &request.op {
                 Operation::ReadStream { count } => {
@@ -769,6 +822,95 @@ async fn single(
                 unreachable!();
             };
             *position = next;
+        }
+        Operation::AttachmentTable { output, flags } => {
+            let Object::Message {
+                folder,
+                id,
+                blob,
+                writable,
+                ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            let rows = tables::attachments(
+                app,
+                user,
+                attachments::Source {
+                    folder,
+                    mid: id,
+                    blob,
+                },
+                *flags,
+                writable,
+            )
+            .await?;
+            handles[*output as usize] = context.allocate(Object::Table {
+                logon: request.logon,
+                rows,
+                columns: Vec::new(),
+                position: 0,
+                unicode: flags & 0x40 != 0,
+            })?;
+        }
+        Operation::OpenAttachment {
+            output,
+            flags,
+            number,
+        } => {
+            let Object::Message {
+                folder,
+                id,
+                blob,
+                codepage,
+                writable,
+                ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            ensure!(matches!(flags, 0 | 1 | 3), Failure(0x80070057));
+            ensure!(*flags != 1 || writable, Failure(0x80070005));
+            let source = attachments::Source {
+                folder,
+                mid: id,
+                blob,
+            };
+            let writable = writable && flags & 1 != 0;
+            // Validate both the current MIME version and attachment number
+            // before allocating a persistent object handle.
+            attachments::properties(app, user, source, *number, writable).await?;
+            handles[*output as usize] = context.allocate(Object::Attachment {
+                logon: request.logon,
+                source,
+                number: *number,
+                codepage,
+                writable,
+            })?;
+        }
+        Operation::ValidAttachments => {
+            let Object::Message {
+                folder, id, blob, ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            let ids = attachments::list(
+                app,
+                user,
+                attachments::Source {
+                    folder,
+                    mid: id,
+                    blob,
+                },
+            )
+            .await?;
+            ensure!(out.remaining() >= 2 + ids.len() * 4, Failure(0x47d));
+            out.u16(ids.len() as u16)?;
+            for id in ids {
+                out.u32(id)?;
+            }
         }
         Operation::Columns { flags, tags } => {
             ensure!(*flags & !1 == 0, Failure(0x80070057));

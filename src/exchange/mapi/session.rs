@@ -45,6 +45,7 @@ pub(super) enum Object {
         logon: u8,
         folder: u64,
         id: u64,
+        blob: Uuid,
         codepage: u32,
         writable: bool,
     },
@@ -52,8 +53,16 @@ pub(super) enum Object {
         logon: u8,
         folder: u64,
         message: u64,
+        version: Option<Uuid>,
         data: Arc<super::streams::Buffer>,
         position: u64,
+    },
+    Attachment {
+        logon: u8,
+        source: super::attachments::Source,
+        number: u32,
+        codepage: u32,
+        writable: bool,
     },
     Table {
         logon: u8,
@@ -70,6 +79,7 @@ impl Object {
             | Self::Folder { logon, .. }
             | Self::Message { logon, .. }
             | Self::Stream { logon, .. }
+            | Self::Attachment { logon, .. }
             | Self::Table { logon, .. } => *logon,
         }
     }

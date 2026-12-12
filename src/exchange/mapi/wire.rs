@@ -123,6 +123,12 @@ impl Writer {
         self.byte(0)
     }
     pub fn unicode(&mut self, value: &str) -> Result<()> {
+        // A value that cannot fit must not force a full UTF-16 traversal for
+        // each repeated property tag in a bounded response row.
+        ensure!(
+            value.len() <= self.remaining().saturating_mul(2),
+            malformed()
+        );
         ensure!(!value.contains('\0'), malformed());
         let bytes = value
             .encode_utf16()

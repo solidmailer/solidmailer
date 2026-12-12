@@ -482,6 +482,32 @@ async fn folder_write(
     folder.render(owner, &all, out, true)?;
     out.raw("</m:Folders>")
 }
+// Read projections include both MIME positions and owned blob identifiers.
+// Reuse the blobs when composing, including the complete multipart tree, so
+// editing headers does not flatten alternatives or transcode attachments.
+fn composition_part(part: &mut serde_json::Value) {
+    let Some(part) = part.as_object_mut() else {
+        return;
+    };
+    if part.get("blobId").is_some_and(|id| id.is_string()) {
+        part.remove("partId");
+    } else {
+        part.remove("blobId");
+        if part.get("partId").is_some_and(serde_json::Value::is_null) {
+            part.remove("partId");
+        }
+        part.remove("charset");
+        part.remove("size");
+    }
+    if let Some(children) = part
+        .get_mut("subParts")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for child in children {
+            composition_part(child);
+        }
+    }
+}
 async fn item_write(
     app: &App,
     tx: &mut Transaction<'_, Postgres>,
@@ -530,9 +556,7 @@ async fn item_write(
         "references",
         "subject",
         "sentAt",
-        "textBody",
-        "htmlBody",
-        "bodyValues",
+        "bodyStructure",
         "attachments",
     ];
     let mut value = jmap::interop::project(
@@ -540,7 +564,7 @@ async fn item_write(
         tx,
         owner,
         source,
-        &serde_json::json!({"properties":properties,"fetchAllBodyValues":true}),
+        &serde_json::json!({"properties":properties}),
     )
     .await?
     .ok_or_else(|| fail("ErrorItemNotFound"))?;
@@ -648,6 +672,9 @@ async fn item_write(
                         "message:From" => "from",
                         _ => "replyTo",
                     };
+                    if property == "body" {
+                        value.as_object_mut().unwrap().remove("bodyStructure");
+                    }
                     if let Some(message) = message {
                         let updated = items::composition(user, message)?;
                         if property == "body" {
@@ -692,19 +719,14 @@ async fn item_write(
                 .map(|value| value.with_timezone(&chrono::Utc));
             let thread = Uuid::parse_str(value["threadId"].as_str().unwrap())?;
             value.as_object_mut().unwrap().remove("threadId");
-            // JMAP read projections identify a part by both its MIME position
-            // and its owned blob. Composition accepts exactly one source.
-            for property in ["textBody", "htmlBody", "attachments"] {
-                if let Some(parts) = value[property].as_array_mut() {
-                    for part in parts {
-                        if let Some(part) = part.as_object_mut() {
-                            if part.get("blobId").is_some_and(|id| id.is_string()) {
-                                part.remove("partId");
-                            } else {
-                                part.remove("blobId");
-                                part.remove("charset");
-                                part.remove("size");
-                            }
+            if value.get("bodyStructure").is_some() {
+                value.as_object_mut().unwrap().remove("attachments");
+                composition_part(&mut value["bodyStructure"]);
+            } else {
+                for property in ["textBody", "htmlBody", "attachments"] {
+                    if let Some(parts) = value[property].as_array_mut() {
+                        for part in parts {
+                            composition_part(part);
                         }
                     }
                 }

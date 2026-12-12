@@ -350,15 +350,8 @@ pub(super) async fn open(
         props = item.properties(user.id)?;
     }
     tx.commit().await?;
-    let raw: Option<Vec<u8>> = if needs_raw {
-        let mut connection = app.pool.acquire().await?;
-        // Cancellation must close this stream, not asynchronously drain a
-        // potentially huge DataRow after its request admission has gone away.
-        connection.close_on_drop();
-        let value=sqlx::query_scalar("SELECT b.raw FROM messages m JOIN blobs b ON b.id=m.blob_id WHERE m.owner_id=$1 AND m.id=$2 AND EXISTS(SELECT 1 FROM mailbox_messages mm WHERE mm.owner_id=$1 AND mm.message_id=m.id AND mm.mapi_id=$3)")
-            .bind(user.id).bind(item.id).bind(super::identifiers::counter(mid)?).fetch_optional(&mut *connection).await?.ok_or(CoreError::NotFound)?;
-        drop(connection);
-        Some(value)
+    let raw = if needs_raw {
+        Some(messages::raw(app, user.id, item.id, mid, item.blob_id).await?)
     } else {
         None
     };
@@ -375,6 +368,43 @@ pub(super) async fn open(
         Ok(Arc::new(staging.finish()))
     })
     .await?
+}
+pub(super) async fn attachment(
+    app: &App,
+    user: &User,
+    source: super::attachments::Source,
+    number: u32,
+    tag: u32,
+    codepage: u32,
+    writable: bool,
+) -> Result<Arc<Buffer>> {
+    ensure!(
+        matches!(tag as u16, 0x1e | 0x1f | 0x102),
+        Failure(0x80040102)
+    );
+    app.mapi_sessions.collect()?;
+    let admission = app.mapi_sessions.streams.admit(user.id)?;
+    let directory = app.config.data_dir.clone();
+    super::attachments::load(app, user, source)
+        .await?
+        .run(move |raw| {
+            let parsed = crate::mail::parsed(raw)?;
+            let part = super::attachments::part(&parsed, number)?;
+            let props = super::attachments::project(source, number, part, writable)?;
+            ensure!(props.value(tag, true).is_some(), CoreError::NotFound);
+            let mut out = BufWriter::with_capacity(65536, admission.file(&directory)?);
+            if tag == 0x37010102 {
+                out.write_all(&part.decoded()).map_err(stream_error)?;
+            } else {
+                render(&mut out, &props, None, tag, codepage)?;
+            }
+            out.flush().map_err(stream_error)?;
+            let staging = out
+                .into_inner()
+                .map_err(|error| stream_error(error.into_error()))?;
+            Ok(Arc::new(staging.finish()))
+        })
+        .await
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ import json
 import struct
 import uuid
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
 from urllib.parse import urlsplit
 from dissect.util.compression import lzxpress
 
@@ -228,6 +229,16 @@ def run(port, fixture, tls):
         connection.close()
         return value[1]
 
+    def upload_bytes(raw, content_type="application/octet-stream"):
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+        connection.request("POST", f'/jmap/upload/{fixture["owner"]}', raw,
+                           {"Authorization": authorization, "Content-Type": content_type})
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        assert response.status == 201, result
+        connection.close()
+        return result["blobId"]
+
     parent = jmap("Mailbox/set", {"create": {"p": {"name": "MAPI café"}}})["created"]["p"]["id"]
     child = jmap("Mailbox/set", {"create": {"c": {"name": "Child 📨", "parentId": parent}}})["created"]["c"]["id"]
     _, _, ipm = mail.rops(b"\2\0\0\1" + struct.pack("<Q", folders[3]) + b"\0", [store, 0xffffffff])
@@ -285,6 +296,9 @@ def run(port, fixture, tls):
     long_subject = "L" * 9000
     plain_body = "Shared MAPI message body.\n" + "café 📨 & text.\n" * 6000
     html_body = "<html><body><p>HTML café 📨 &amp; text.</p></body></html>"
+    binary_attachment = bytes(range(256)) * 1024 + b"\0\r\n\xff"
+    text_attachment = "café\r\n".encode("cp1252")
+    binary_blob, text_blob = upload_bytes(binary_attachment), upload_bytes(text_attachment)
     created = jmap("Email/set", {"create": {
         "a": {"mailboxIds": {inbox_id: True}, "keywords": {"$draft": True},
               "from": [{"email": fixture["email"], "name": "Admin café"}],
@@ -293,6 +307,8 @@ def run(port, fixture, tls):
               "bcc": [{"email": "hidden@example.test", "name": "Hidden"}],
               "subject": "Re: Native café 📨", "sentAt": "2026-01-02T03:04:05Z",
               "textBody": [{"partId": "text", "type": "text/plain"}],
+              "attachments": [{"blobId": binary_blob, "type": "application/octet-stream", "name": "payload café 📨.bin"},
+                              {"blobId": text_blob, "type": "text/plain", "charset": "windows-1252", "name": "latin1.txt"}],
               "bodyValues": {"text": {"value": plain_body}}},
         "b": {"mailboxIds": {inbox_id: True}, "subject": "Second native message",
               "htmlBody": [{"partId": "html", "type": "text/html"}],
@@ -363,7 +379,7 @@ def run(port, fixture, tls):
     reader = PropertyReader(read_recipients[6:])
     assert recipient_rows(reader, reader.integer(1), read=True) == recipients[1:]
     values, _ = get_properties(message_handle, [0x0037001f, 0x0e1d001f, 0x003d001f, 0x0e04001f, 0x0e03001f, 0x0e02001f, 0x0e070003, 0x0e69000b])
-    assert values == ["Re: Native café 📨", "Native café 📨", "Re: ", "Alice 📨", "Carbon", "Hidden", 8, False], values
+    assert values == ["Re: Native café 📨", "Native café 📨", "Re: ", "Alice 📨", "Carbon", "Hidden", 24, False], values
     # Table cells and full-message projections have distinct bounded budgets.
     _, _, large_handles = open_message(mail, store, folders[4], large_mid)
     assert get_properties(large_handles[1], [0x0037001f])[0] == [long_subject]
@@ -447,6 +463,97 @@ def run(port, fixture, tls):
     assert "Subject: Second native message" in all_stream(stream, length).decode("utf-16le")
     mail.rops(b"\1\0\0", [stream])
 
+    # Attachment tables have a six-byte constructor reply, not the contents
+    # table's extra RowCount. Exercise metadata, paging and exact binary bytes.
+    _, attachment_table, attachment_tables = mail.rops(b"\x21\0\0\1\x40", [message_handle, 0xffffffff])
+    assert attachment_table == b"\x21\1" + b"\0" * 4
+    attachment_table = attachment_tables[1]
+    attachment_columns = [0x0e210003, 0x3707001f, 0x0e200003, 0x37050003, 0x370e001f, 0x7ffe000b]
+    mail.rops(b"\x12\0\0\0" + struct.pack("<H", len(attachment_columns)) + struct.pack("<6I", *attachment_columns), [attachment_table])
+
+    def attachment_rows(count=1, flags=0, forward=True):
+        _, response, _ = mail.rops(b"\x15\0\0" + bytes([flags, int(forward)]) + struct.pack("<H", count), [attachment_table])
+        assert response[:6] == b"\x15\0" + b"\0" * 4, response
+        reader = PropertyReader(response[6:])
+        origin, count = reader.integer(1), reader.integer(2)
+        rows = [reader.row(attachment_columns) for _ in range(count)]
+        assert reader.offset == len(reader.value)
+        return origin, rows
+
+    assert attachment_rows(flags=1) == attachment_rows(flags=1)
+    first, second = attachment_rows()[1][0], attachment_rows()[1][0]
+    assert [first, second] == [[0, "payload café 📨.bin", len(binary_attachment), 1, "application/octet-stream", False],
+                               [1, "latin1.txt", len(text_attachment), 1, "text/plain", False]]
+    assert attachment_rows(count=2, forward=False)[1] == [first, second]
+    _, valid, _ = mail.rops(b"\x52\0\0", [message_handle])
+    assert valid == b"\x52\0" + b"\0" * 4 + struct.pack("<HII", 2, 0, 1)
+    _, small_ids, _ = mail.rops(b"\x52\0\0", [message_handle], maximum=22)
+    assert struct.unpack_from("<I", small_ids, 2)[0] == 0x47d
+
+    def open_attachment(parent, number, flags=3):
+        _, response, handles = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", flags, number), [parent, 0xffffffff])
+        assert response == b"\x22\1" + b"\0" * 4, response
+        return handles[1]
+
+    attachment_handle = open_attachment(message_handle, 0)
+    assert get_properties(attachment_handle, [0x3707001f, 0x3703001f, 0x0ffe0003, 0x37010102])[0] == ["payload café 📨.bin", ".bin", 7, streamed]
+    attachment_stream, length = open_stream(attachment_handle, 0x37010102)
+    assert length == len(binary_attachment) and all_stream(attachment_stream, length) == binary_attachment
+    mail.rops(b"\1\0\0", [attachment_stream])
+    text_handle = open_attachment(message_handle, 1)
+    assert get_properties(text_handle, [0x371b001f])[0] == ["windows-1252"]
+    stream, length = open_stream(text_handle, 0x37010102)
+    assert all_stream(stream, length) == text_attachment, "text attachment bytes were transcoded"
+    mail.rops(b"\1\0\0", [stream])
+    stream, length = open_stream(attachment_handle, 0x3707001f)
+    assert all_stream(stream, length).decode("utf-16le") == "payload café 📨.bin"
+    mail.rops(b"\1\0\0", [stream])
+    _, invalid, _ = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", 0, 99999), [message_handle, 0xffffffff])
+    assert struct.unpack_from("<I", invalid, 2)[0] == 0x8004010f
+    _, denied, _ = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", 1, 0), [message_handle, 0xffffffff])
+    assert struct.unpack_from("<I", denied, 2)[0] == 0x80070005, "read-only parent granted write access"
+    _, invalid, _ = mail.rops(b"\x22\0\0\1" + struct.pack("<BI", 2, 0), [message_handle, 0xffffffff])
+    assert struct.unpack_from("<I", invalid, 2)[0] == 0x80070057
+    # An EWS MIME edit retains the MID but changes its immutable blob. Handles
+    # from the earlier version must not silently retarget an attachment number.
+    stale_stream, _ = open_stream(attachment_handle, 0x37010102)
+    S, M, T = "http://schemas.xmlsoap.org/soap/envelope/", "http://schemas.microsoft.com/exchange/services/2006/messages", "http://schemas.microsoft.com/exchange/services/2006/types"
+    namespaces = {"s": S, "m": M, "t": T}
+
+    def soap(op, content, attributes=""):
+        payload = f'<s:Envelope xmlns:s="{S}" xmlns:m="{M}" xmlns:t="{T}"><s:Body><m:{op} {attributes}>{content}</m:{op}></s:Body></s:Envelope>'.encode()
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+        connection.request("POST", "/EWS/Exchange.asmx", payload, {"Authorization": authorization, "Content-Type": "text/xml"})
+        response = connection.getresponse()
+        result = ET.fromstring(response.read())
+        codes = [node.text for node in result.findall(".//m:ResponseCode", namespaces)]
+        assert response.status == 200 and codes == ["NoError"], (op, response.status, codes, [node.text for node in result.findall(".//m:MessageText", namespaces)])
+        connection.close()
+        return result
+
+    found = soap("FindItem", '<m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape><m:ParentFolderIds><t:DistinguishedFolderId Id="inbox"/></m:ParentFolderIds>', 'Traversal="Shallow"')
+    item = next(item.find("t:ItemId", namespaces) for item in found.findall(".//t:Message", namespaces) if item.find("t:Subject", namespaces).text == "Re: Native café 📨")
+    identifier = f'<t:ItemId Id={quoteattr(item.attrib["Id"])} ChangeKey={quoteattr(item.attrib["ChangeKey"])}/>'
+    soap("UpdateItem", '<m:ItemChanges><t:ItemChange>' + identifier + '<t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Subject"/><t:Message><t:Subject>MAPI attachment edit</t:Subject></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>', 'ConflictResolution="AutoResolve" MessageDisposition="SaveOnly"')
+    native_ids[0], = jmap("Email/query", {"filter": {"subject": "MAPI attachment edit"}})["ids"]
+    for request, handle in [(b"\7\0\0" + struct.pack("<HHHI", 0, 1, 1, 0x3707001f), attachment_handle),
+                            (b"\x2c\0\0\1\0", stale_stream),
+                            (b"\x15\0\0\0\1\1\0", attachment_table)]:
+        _, changed, _ = mail.rops(request, [handle])
+        assert struct.unpack_from("<I", changed, 2)[0] == 0x80040109, "stale attachment object retargeted edited MIME"
+    mail.rops(b"\1\0\0", [stale_stream])
+    _, _, refreshed = open_message(mail, store, folders[4], mid)
+    message_handle = refreshed[1]
+    fresh_attachment = open_attachment(message_handle, 0)
+    stream, length = open_stream(fresh_attachment, 0x37010102)
+    assert all_stream(stream, length) == binary_attachment, "MIME editing changed attachment payload bytes"
+    mail.rops(b"\1\0\0", [stream])
+    fresh_text = open_attachment(message_handle, 1)
+    assert get_properties(fresh_text, [0x371b001f])[0] == ["windows-1252"]
+    stream, length = open_stream(fresh_text, 0x37010102)
+    assert all_stream(stream, length) == text_attachment, "MIME editing transcoded a text attachment"
+    mail.rops(b"\1\0\0", [stream])
+
     # Valid short RFC 2047 words can expand a 253-KiB Latin-1 header to a
     # 300-KiB Unicode subject. Reopening its bounded metadata cell as a stream
     # must recover the full native value rather than a table-sized prefix.
@@ -498,7 +605,7 @@ def run(port, fixture, tls):
     assert second_client.call("Disconnect", b"\0" * 4)[0] == 0
     retained_stream, _ = open_stream(message_handle, 0x1000001f)
     assert native_ids[0] in jmap("Email/set", {"update": {native_ids[0]: {"keywords/$seen": True}}})["updated"]
-    assert get_properties(message_handle, [0x0e070003, 0x0e69000b])[0] == [9, True]
+    assert get_properties(message_handle, [0x0e070003, 0x0e69000b])[0] == [25, True]
     assert open_message(mail, store, folders[6], mid)[1][2:6] == struct.pack("<I", 0x8004010f), "MID opened in a different folder"
     assert mail.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [table])[1] == b"\x1a\0" + b"\0" * 4
     assert jmap("Email/set", {"destroy": [native_ids[1]]})["destroyed"] == [native_ids[1]]

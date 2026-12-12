@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[derive(sqlx::FromRow)]
 pub(super) struct Message {
     pub id: Uuid,
+    pub blob_id: Uuid,
     pub counter: i64,
     pub folder: i64,
     pub subject: Option<String>,
@@ -33,7 +34,7 @@ pub(super) struct Message {
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,COALESCE(c.created_at,m.received_at) modified_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,mm.modseq FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id LEFT JOIN changes c ON c.seq=m.change_seq AND c.owner_id=m.owner_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,COALESCE(c.created_at,m.received_at) modified_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,mm.modseq FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id LEFT JOIN changes c ON c.seq=m.change_seq AND c.owner_id=m.owner_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -55,6 +56,38 @@ pub(super) async fn exists(
     };
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailbox_messages mm JOIN exchange_objects x ON x.owner_id=mm.owner_id AND x.source_id=mm.mailbox_id AND x.kind='folder' WHERE mm.owner_id=$1 AND x.id=$2 AND mm.mapi_id=$3 AND NOT x.deleted)")
         .bind(owner).bind(folder).bind(mid).fetch_one(&mut **tx).await?)
+}
+pub(super) async fn check(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    folder: u64,
+    mid: u64,
+    blob: Option<Uuid>,
+) -> Result<()> {
+    if let Some(expected) = blob {
+        let current:Option<Uuid>=sqlx::query_scalar("SELECT m.blob_id FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN exchange_objects x ON x.owner_id=mm.owner_id AND x.source_id=mm.mailbox_id AND x.kind='folder' WHERE mm.owner_id=$1 AND x.id=$2 AND mm.mapi_id=$3 AND NOT x.deleted")
+            .bind(owner).bind(identifiers::counter(folder)?).bind(identifiers::counter(mid)?).fetch_optional(&mut **tx).await?;
+        let current = current.ok_or(CoreError::NotFound)?;
+        ensure!(current == expected, super::rop::Failure(0x80040109));
+    } else {
+        ensure!(exists(tx, owner, folder, mid).await?, CoreError::NotFound);
+    }
+    Ok(())
+}
+pub(super) async fn raw(
+    app: &crate::core::App,
+    owner: Uuid,
+    id: Uuid,
+    mid: u64,
+    blob: Uuid,
+) -> Result<Vec<u8>> {
+    let mut connection = app.pool.acquire().await?;
+    // Drop must close, not drain a canceled large DataRow after its caller's
+    // transfer admission is released.
+    connection.close_on_drop();
+    let value=sqlx::query_scalar("SELECT b.raw FROM messages m JOIN blobs b ON b.id=m.blob_id WHERE m.owner_id=$1 AND m.id=$2 AND m.blob_id=$4 AND EXISTS(SELECT 1 FROM mailbox_messages mm WHERE mm.owner_id=$1 AND mm.message_id=m.id AND mm.mapi_id=$3)")
+        .bind(owner).bind(id).bind(identifiers::counter(mid)?).bind(blob).fetch_optional(&mut *connection).await?.ok_or(CoreError::NotFound)?;
+    Ok(value)
 }
 pub(super) async fn batch(
     tx: &mut Transaction<'_, Postgres>,

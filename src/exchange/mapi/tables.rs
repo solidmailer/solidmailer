@@ -1,6 +1,6 @@
 //! Stable hierarchy cursors share the server-wide snapshot admission budget.
 use super::{
-    identifiers, messages,
+    attachments, identifiers, messages,
     properties::{Properties, Value},
     store::{self, Folder, Kind},
     wire::Writer,
@@ -23,7 +23,40 @@ pub(super) struct Snapshot {
 #[derive(Clone, Copy)]
 enum TableKind {
     Hierarchy,
-    Contents { folder: u64, mailbox: Option<Uuid> },
+    Contents {
+        folder: u64,
+        mailbox: Option<Uuid>,
+    },
+    Attachments {
+        source: attachments::Source,
+        writable: bool,
+    },
+}
+pub(super) async fn attachments(
+    app: &App,
+    user: &User,
+    source: attachments::Source,
+    flags: u8,
+    writable: bool,
+) -> Result<Arc<Snapshot>> {
+    ensure!(
+        matches!(flags, 0 | 0x40),
+        CoreError::Invalid("invalid attachment table flags".into())
+    );
+    let ids = attachments::list(app, user, source).await?;
+    let permit = app
+        .snapshot_budget
+        .clone()
+        .try_acquire_many_owned(ids.len() as u32)
+        .map_err(|_| CoreError::RateLimited)?;
+    Ok(Arc::new(Snapshot {
+        rows: ids
+            .into_iter()
+            .map(|number| (u64::from(number), 0))
+            .collect(),
+        kind: TableKind::Attachments { source, writable },
+        _permit: permit,
+    }))
 }
 pub(super) async fn contents(
     app: &App,
@@ -252,6 +285,33 @@ pub(super) async fn query(
             forward, count, out,
         )
         .await;
+    }
+    if let TableKind::Attachments { source, writable } = snapshot.kind {
+        let (cursor, returned, bytes, sizes) = attachments::query(
+            app,
+            user,
+            source,
+            snapshot.rows.len(),
+            columns.to_vec(),
+            position,
+            unicode,
+            codepage,
+            forward,
+            count,
+            out.remaining(),
+            writable,
+        )
+        .await?;
+        write_rows(
+            out,
+            cursor,
+            snapshot.rows.len(),
+            forward,
+            returned,
+            bytes,
+            sizes,
+        )?;
+        return Ok(if flags & 1 != 0 { position } else { cursor });
     }
     let mut tx = app.pool.begin().await?;
     let folders = store::folders(&mut tx, user.id).await?;

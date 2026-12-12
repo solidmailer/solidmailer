@@ -355,7 +355,9 @@ pub(super) async fn properties(
             props.put(0x3613, Property::Text(class.into()));
             props.put(0x10f4, Property::Bool(matches!(folder.kind,Kind::Private(ref name) if !matches!(name.as_str(),"root"|"ipm"|"tasks"|"notes"|"journal"))));
         }
-        Object::Table { .. } | Object::Stream { .. } => return Err(CoreError::Forbidden.into()),
+        Object::Table { .. } | Object::Stream { .. } | Object::Attachment { .. } => {
+            return Err(CoreError::Forbidden.into());
+        }
         Object::Message { .. } => unreachable!("message properties handled above"),
     }
     // Both the store and Inbox expose the default folders used by clients.
