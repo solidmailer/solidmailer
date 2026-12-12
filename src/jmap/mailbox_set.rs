@@ -359,17 +359,32 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
             .await?;
         }
     }
+    let mut changed = Vec::new();
+    let mut notifications = Vec::new();
     for (id, node) in &graph {
         if let Some(old) = by_id.get(id) {
             if original.get(id) == Some(node) && old.name == full_paths[id] {
                 continue;
             }
-            sqlx::query("UPDATE mailboxes SET name=$1,role=$2,sort_order=$3,subscribed=$4 WHERE id=$5 AND owner_id=$6").bind(&full_paths[id]).bind(&node.role).bind(node.order).bind(node.subscribed).bind(id).bind(user.id).execute(&mut *tx).await?;
-            core::change(&mut tx, user.id, "Mailbox", &id.to_string(), "updated").await?;
+            notifications.push((*id, "updated"));
         } else {
-            sqlx::query("INSERT INTO mailboxes(id,owner_id,name,role,sort_order,subscribed) VALUES($1,$2,$3,$4,$5,$6)").bind(id).bind(user.id).bind(&full_paths[id]).bind(&node.role).bind(node.order).bind(node.subscribed).execute(&mut *tx).await?;
-            core::change(&mut tx, user.id, "Mailbox", &id.to_string(), "created").await?;
+            notifications.push((*id, "created"));
         }
+        changed.push(json!({"id":id,"name":full_paths[id],"role":node.role,"sort_order":node.order,"subscribed":node.subscribed}));
+    }
+    if !changed.is_empty() {
+        let expected = changed.len() as u64;
+        // Statement triggers must see the final graph. Updating paths one at a
+        // time exposes duplicate parents during swaps or missing parents during
+        // a move under a newly created folder, despite deferred constraints.
+        // MERGE evaluates insertion defaults only for new folders; an UPDATE
+        // must not consume the finite 32-bit IMAP UIDVALIDITY allocator.
+        let written = sqlx::query("MERGE INTO mailboxes existing USING (SELECT * FROM jsonb_to_recordset($2::jsonb) n(id uuid,name text,role text,sort_order integer,subscribed boolean)) n ON existing.id=n.id WHEN MATCHED AND existing.owner_id=$1 THEN UPDATE SET name=n.name,role=n.role,sort_order=n.sort_order,subscribed=n.subscribed WHEN NOT MATCHED THEN INSERT(id,owner_id,name,role,sort_order,subscribed) VALUES(n.id,$1,n.name,n.role,n.sort_order,n.subscribed)")
+            .bind(user.id).bind(Value::Array(changed)).execute(&mut *tx).await?.rows_affected();
+        ensure!(written == expected, crate::core::CoreError::Conflict);
+    }
+    for (id, operation) in notifications {
+        core::change(&mut tx, user.id, "Mailbox", &id.to_string(), operation).await?;
     }
     // A created object may also be destroyed in this call; retain its tombstone.
     for operation in &accepted {

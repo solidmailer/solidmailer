@@ -16,7 +16,7 @@ from cryptography import x509
 fixture = json.load(sys.stdin)
 port = int(sys.argv[1])
 tls = ssl._create_unverified_context()  # Ephemeral test fixture certificate only.
-if len(sys.argv) > 2 and sys.argv[2] in ("notifications", "table-budget", "sync-state", "fast-transfer", "fx-sequence"):
+if len(sys.argv) > 2 and sys.argv[2] in ("notifications", "table-budget", "sync-state", "fast-transfer", "fx-sequence", "hierarchy-sync"):
     import mapi_clients
     mapi_clients.run(port, fixture, tls, mode=sys.argv[2])
     sys.exit(0)

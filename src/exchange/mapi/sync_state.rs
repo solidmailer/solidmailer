@@ -200,6 +200,18 @@ pub(super) struct IdSet<K: Ord>(pub BTreeMap<K, Ranges>);
 pub(super) type GuidSet = IdSet<[u8; 16]>;
 pub(super) type ReplicaSet = IdSet<u16>;
 
+impl<K: Ord> IdSet<K> {
+    /// Include capacity retained after range coalescing, not just live entries.
+    pub fn storage_bytes(&self) -> usize {
+        256 + self.0.len() * 128
+            + self
+                .0
+                .values()
+                .map(|ranges| ranges.0.capacity() * std::mem::size_of::<(u64, u64)>())
+                .sum::<usize>()
+    }
+}
+
 fn decode_set<K: Ord + Copy>(
     bytes: &[u8],
     mut key: impl FnMut(&mut Reader<'_>) -> Result<K>,

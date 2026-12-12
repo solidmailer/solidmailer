@@ -35,6 +35,10 @@ pub(super) struct Context {
 }
 #[derive(Clone)]
 pub(super) enum Object {
+    Synchronization {
+        logon: u8,
+        context: Arc<AsyncMutex<super::sync::Context>>,
+    },
     FastTransfer {
         logon: u8,
         cursor: super::fast_transfer::Cursor,
@@ -116,7 +120,8 @@ pub(super) enum Object {
 impl Object {
     pub fn logon(&self) -> u8 {
         match self {
-            Self::FastTransfer { logon, .. }
+            Self::Synchronization { logon, .. }
+            | Self::FastTransfer { logon, .. }
             | Self::Notification { logon, .. }
             | Self::Store { logon }
             | Self::Folder { logon, .. }
@@ -293,6 +298,7 @@ pub(crate) struct Registry {
     sessions: Mutex<HashMap<[u8; 32], Arc<Session>>>,
     pub streams: super::streams::Budgets,
     pub editors: super::editors::Budgets,
+    pub sync_memory: super::sync_memory::Budgets,
     // HTTP handler admission ends at the response headers. A streamed request
     // retains this separate admission until both work and body are released.
     pub executions: Arc<Semaphore>,
@@ -305,6 +311,7 @@ impl Default for Registry {
             sessions: Mutex::new(HashMap::new()),
             streams: super::streams::Budgets::default(),
             editors: super::editors::Budgets::default(),
+            sync_memory: super::sync_memory::Budgets::default(),
         }
     }
 }

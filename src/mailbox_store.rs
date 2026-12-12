@@ -98,14 +98,16 @@ pub(crate) async fn rename(
     sqlx::query("SET CONSTRAINTS mailboxes_owner_name DEFERRED")
         .execute(&mut **tx)
         .await?;
+    let paths = affected
+        .iter()
+        .map(|(id, name)| serde_json::json!({"id":id,"name":name}))
+        .collect::<Vec<_>>();
+    // Keep parent lookup and native move notifications on one final subtree,
+    // independent of whether a child's UUID sorts before its parent.
+    sqlx::query("UPDATE mailboxes m SET name=n.name FROM jsonb_to_recordset($2::jsonb) n(id uuid,name text) WHERE m.owner_id=$1 AND m.id=n.id")
+        .bind(owner).bind(serde_json::Value::Array(paths)).execute(&mut **tx).await?;
     let mut seq = 0;
-    for (id, path) in affected {
-        sqlx::query("UPDATE mailboxes SET name=$1 WHERE id=$2 AND owner_id=$3")
-            .bind(path)
-            .bind(id)
-            .bind(owner)
-            .execute(&mut **tx)
-            .await?;
+    for id in affected.keys() {
         seq = core::change(tx, owner, "Mailbox", &id.to_string(), "updated").await?;
     }
     sqlx::query("SET CONSTRAINTS mailboxes_owner_name IMMEDIATE")

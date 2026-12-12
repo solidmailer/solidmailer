@@ -5,7 +5,7 @@ use super::{
     properties::{self, Properties},
     read_flags, recipients, rpc,
     session::{Context, Fault, Object},
-    store, streams, tables, transport,
+    store, streams, sync, tables, transport,
     wire::{Reader, Writer},
 };
 use crate::{
@@ -38,6 +38,21 @@ fn failure_code(error: &anyhow::Error) -> u32 {
     }
 }
 enum Operation {
+    Synchronization {
+        output: u8,
+        configuration: sync::Configuration,
+    },
+    StateBegin {
+        tag: u32,
+        length: u32,
+    },
+    StateContinue {
+        bytes: Vec<u8>,
+    },
+    StateEnd,
+    TransferState {
+        output: u8,
+    },
     CopyMessages {
         output: u8,
         ids: Vec<u64>,
@@ -228,6 +243,8 @@ impl Request {
         if let Operation::Open { output, .. }
         | Operation::CopyMessages { output, .. }
         | Operation::FastTransfer { output, .. }
+        | Operation::Synchronization { output, .. }
+        | Operation::TransferState { output }
         | Operation::RegisterNotification { output, .. }
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
@@ -249,6 +266,11 @@ impl Request {
         match &self.op {
             Operation::FastTransfer { .. }
             | Operation::CopyMessages { .. }
+            | Operation::Synchronization { .. }
+            | Operation::StateBegin { .. }
+            | Operation::StateContinue { .. }
+            | Operation::StateEnd
+            | Operation::TransferState { .. }
             | Operation::TellVersion { .. } => 6,
             Operation::TransferBuffer { count } => 15 + usize::from(*count > 0),
             Operation::Release => 0,
@@ -322,6 +344,44 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
         let logon = rops.byte()?;
         let mut index = rops.byte()?;
         let op = match tag {
+            0x70 => {
+                let output = rops.byte()?;
+                let kind = rops.byte()?;
+                let options = rops.byte()?;
+                let flags = rops.u16()?;
+                let length = rops.u16()? as usize;
+                let restriction = rops.take(length)?.to_vec();
+                let extra = rops.u32()?;
+                let count = rops.u16()? as usize;
+                ensure!(count <= 4096, Fault(9));
+                let tags = (0..count).map(|_| rops.u32()).collect::<Result<Vec<_>>>()?;
+                Operation::Synchronization {
+                    output,
+                    configuration: sync::Configuration {
+                        kind,
+                        options,
+                        flags,
+                        restriction,
+                        extra,
+                        tags,
+                    },
+                }
+            }
+            0x75 => Operation::StateBegin {
+                tag: rops.u32()?,
+                length: rops.u32()?,
+            },
+            0x76 => {
+                let count = rops.u32()? as usize;
+                ensure!(count <= 256 * 1024, Fault(9));
+                Operation::StateContinue {
+                    bytes: rops.take(count)?.to_vec(),
+                }
+            }
+            0x77 => Operation::StateEnd,
+            0x82 => Operation::TransferState {
+                output: rops.byte()?,
+            },
             0x4b => {
                 let output = rops.byte()?;
                 let count = rops.u16()? as usize;
@@ -1099,6 +1159,58 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::Synchronization {
+            output,
+            configuration,
+        } => {
+            let Object::Folder { id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x80040108).into());
+            };
+            let folder = *id;
+            context.can_allocate()?;
+            let sync =
+                sync::Context::new(app, user, folder, configuration, context.codepage).await?;
+            handles[*output as usize] = context.allocate(Object::Synchronization {
+                logon: request.logon,
+                context: std::sync::Arc::new(tokio::sync::Mutex::new(sync)),
+            })?;
+        }
+        Operation::StateBegin { tag, length } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            sync.lock().await.begin(*tag, *length as usize)?;
+        }
+        Operation::StateContinue { bytes } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            sync.lock().await.append(bytes)?;
+        }
+        Operation::StateEnd => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            sync.lock().await.end(app, user).await?;
+        }
+        Operation::TransferState { output } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            let sync = sync.clone();
+            context.can_allocate()?;
+            let download = sync.lock().await.checkpoint(app, user).await?;
+            handles[*output as usize] = context.allocate(Object::FastTransfer {
+                logon: request.logon,
+                cursor: fast_transfer::Cursor::snapshot(download),
+                error: None,
+                version: None,
+            })?;
+        }
         Operation::CopyMessages {
             output,
             ids,
@@ -1174,22 +1286,48 @@ async fn single(
                 version: None,
             })?;
         }
-        Operation::TellVersion { version } => {
-            ensure!(
-                matches!(
-                    object(context, handles, request)?,
-                    Object::FastTransfer { .. }
-                ),
-                Failure(0x80040108)
-            );
-            if let Some(Object::FastTransfer {
-                version: stored, ..
-            }) = context.handles.get_mut(&handles[request.index as usize])
-            {
-                *stored = Some(*version);
+        Operation::TellVersion { version } => match object(context, handles, request)? {
+            Object::FastTransfer { .. } => {
+                if let Some(Object::FastTransfer {
+                    version: stored, ..
+                }) = context.handles.get_mut(&handles[request.index as usize])
+                {
+                    *stored = Some(*version);
+                }
             }
-        }
+            Object::Synchronization { context: sync, .. } => {
+                sync.lock().await.version = Some(*version)
+            }
+            _ => return Err(Failure(0x80040108).into()),
+        },
         Operation::TransferBuffer { count } => {
+            if let Object::Synchronization { context: sync, .. } =
+                object(context, handles, request)?
+            {
+                let sync = sync.clone();
+                let mut sync = sync.lock().await;
+                if let Some(code) = sync.error {
+                    return Err(Failure(code).into());
+                }
+                let maximum = usize::from(*count).min(out.remaining().saturating_sub(9));
+                let (portion, next) = match sync.prepare(app, user, maximum).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if !matches!(core::classify_error(&error), Some(CoreError::RateLimited)) {
+                            sync.error = Some(failure_code(&error));
+                        }
+                        return Err(error);
+                    }
+                };
+                out.u16(portion.status)?;
+                out.u16(portion.progress)?;
+                out.u16(portion.total)?;
+                out.byte(0)?;
+                out.u16(portion.bytes.len() as u16)?;
+                out.raw(&portion.bytes)?;
+                sync.commit(next, portion.status == 3);
+                return Ok(());
+            }
             let (mut cursor, error) = match object(context, handles, request)? {
                 Object::FastTransfer { cursor, error, .. } => (cursor.clone(), *error),
                 _ => return Err(Failure(0x80040108).into()),

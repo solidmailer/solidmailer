@@ -388,7 +388,9 @@ pub(super) async fn properties(
         | Object::Embedded { .. } => {
             return Err(CoreError::Forbidden.into());
         }
-        Object::FastTransfer { .. } => return Err(super::rop::Failure(0x80040108).into()),
+        Object::FastTransfer { .. } | Object::Synchronization { .. } => {
+            return Err(super::rop::Failure(0x80040108).into());
+        }
         Object::Message { .. } => unreachable!("message properties handled above"),
     }
     // Both the store and Inbox expose the default folders used by clients.

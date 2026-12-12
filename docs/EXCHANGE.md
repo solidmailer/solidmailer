@@ -82,7 +82,7 @@ and the original EntryID. A captured item finishes consistently across later
 edits or deletion; subsequent items are resolved when reached. RecoverMode emits
 an explicit warning for a missing or inaccessible item and continues with the
 next item; without recovery the failure terminates that context. Unsaved
-message-level edits, recursive folder downloads and incremental synchronization
+message-level edits, recursive folder downloads and message-content synchronization
 remain release work and return explicit errors where unsupported.
 Per-message and folder-level read/unread operations share native flags and the
 EWS/EAS membership journal. They preserve the content change key, change number
@@ -96,6 +96,27 @@ durable per-view change number; content-only MIME saves retain it while preservi
 the native message ID. These numbers survive rollback, restart and history
 pruning. Foreign change-key import and conflict resolution remain synchronization
 work.
+
+Native hierarchy synchronization downloads real descendant folders from the
+shared mail and DAV stores. It accepts chunked Given/Seen state uploads, reports
+parents before children, reports removals from the selected subtree with
+hierarchy deletion records, and retains those client IDs when deletions are
+suppressed. Required folder headers survive property exclusion filters;
+content-only internal fields are omitted. The captured owner-fenced view is
+immutable while it is downloaded.
+Changes made afterward remain available in the next synchronization.
+
+Transfer-state handles contain independent snapshots. They return the initial
+state until the complete hierarchy download has been delivered, then the final
+state. Change-number gaps are compacted only through the captured view's ceiling;
+Given IDs describe delivered folders and reported removals. State input and
+metadata work have explicit global and account memory admission, including work
+that remains queued after a request is cancelled. Stale replica namespaces and
+malformed replacement uploads are refused without replacing the last good input
+state. Atomic folder graph updates preserve native parent IDs through name swaps,
+subtree renames and moves under newly created folders. An additive migration
+repairs stale parent metadata and reports the corrections to native clients.
+Native contents downloads, uploads and conflict handling remain in progress.
 Native message creation, property edits and SaveChanges now share the same mail
 store. Unsaved changes remain private to their handle. Saving preserves each
 MAPI folder-view ID and any existing EWS public identity while replacing the
@@ -262,7 +283,7 @@ cursors follow surviving row identities through renames and deletions. Resetting
 a table clears its columns and cursor, and suspends the watch until another
 successful view operation. Hierarchy suppression of the caller's own notifications
 is currently refused explicitly. Informative row notifications, move/copy events
-for message transfers, search-folder events and incremental synchronization remain
+for message transfers, search-folder events and message-content synchronization remain
 release work.
 Retained stream data uses anonymous files created with mode `0600`, reclaimed
 when handles or contexts are released. Limits apply across all contexts: 32 files

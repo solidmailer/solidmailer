@@ -2359,6 +2359,12 @@ async fn native_fast_transfer_sequences_are_lazy_ordered_and_recover_individual_
     exchange_clients_mode(1, "fx-sequence").await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies real hierarchy ICS and frozen checkpoint state over TLS"]
+async fn native_hierarchy_synchronization_tracks_parents_deletions_and_frozen_state() {
+    exchange_clients_mode(1, "hierarchy-sync").await;
+}
+
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
@@ -2397,6 +2403,14 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     let mut config = fixture.app.config.clone();
     config.database_connections = connections;
     let app = App::open(config).await.unwrap();
+    if mode == "hierarchy-sync" {
+        // Model a pruned folder history: the client's deleted Given IDs are
+        // below an allocator that has continued advancing over its lifetime.
+        sqlx::query("SELECT setval('exchange_objects_id_seq',2000000,true)")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
     let sync_seed: Option<(Uuid, i64, i64, i64)> = if mode == "sync-state" {
         let inbox = app.mailbox_named(admin.id, "INBOX").await.unwrap();
         let (id, _) = app
@@ -5169,6 +5183,170 @@ async fn dav_http_works_with_an_independent_https_xml_client() {
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
+async fn mailbox_graph_batches_keep_native_parents_consistent() {
+    use base64::Engine;
+    use serde_json::{Value, json};
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    // The child sorts between the swapped parents. Per-row graph updates then
+    // resolve its parent against two temporarily identical paths. A separate
+    // subtree has a child that sorts before its parent for the native rename.
+    let ids = (1..=5).map(Uuid::from_u128).collect::<Vec<_>>();
+    sqlx::query("INSERT INTO mailboxes(id,owner_id,name) VALUES($1,$6,'Graph A'),($2,$6,'Graph A/Child'),($3,$6,'Graph B'),($4,$6,'Rename Root/Child'),($5,$6,'Rename Root')")
+        .bind(ids[0]).bind(ids[1]).bind(ids[2]).bind(ids[3]).bind(ids[4]).bind(admin.id)
+        .execute(&fixture.app.pool).await.unwrap();
+    let (parent_native, child_native): (i64, i64) = sqlx::query_as("SELECT (SELECT id FROM exchange_objects WHERE owner_id=$1 AND kind='folder' AND source_id=$2),(SELECT id FROM exchange_objects WHERE owner_id=$1 AND kind='folder' AND source_id=$3)")
+        .bind(admin.id).bind(ids[0]).bind(ids[1]).fetch_one(&fixture.app.pool).await.unwrap();
+    // Existing installations can contain a missing parent from an earlier
+    // child-first rename. Run the actual upgrade SQL over that stored state.
+    let before_repair: i64 = sqlx::query_scalar("UPDATE exchange_objects SET mapi_parent_id=NULL WHERE owner_id=$1 AND id=$2 RETURNING mapi_change_number")
+        .bind(admin.id).bind(child_native).fetch_one(&fixture.app.pool).await.unwrap();
+    let upgrade = include_str!("../migrations/0030_atomic_folder_graph.sql");
+    sqlx::raw_sql(upgrade)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let repaired: (Option<i64>,i64) = sqlx::query_as("SELECT mapi_parent_id,mapi_change_number FROM exchange_objects WHERE owner_id=$1 AND id=$2")
+        .bind(admin.id).bind(child_native).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(repaired.0, Some(parent_native));
+    assert!(
+        repaired.1 > before_repair,
+        "upgrade did not advance the corrected folder's version"
+    );
+    let repairs: i64 = sqlx::query_scalar("SELECT count(*) FROM exchange_events WHERE owner_id=$1 AND kind='folder' AND source_id=$2 AND mapi_moved AND mapi_old_parent IS NULL AND mapi_parent=$3")
+        .bind(admin.id).bind(ids[1]).bind(parent_native).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(repairs, 1);
+    sqlx::raw_sql(upgrade)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let unchanged: i64 = sqlx::query_scalar(
+        "SELECT mapi_change_number FROM exchange_objects WHERE owner_id=$1 AND id=$2",
+    )
+    .bind(admin.id)
+    .bind(child_native)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        unchanged, repaired.1,
+        "an unchanged graph was repaired twice"
+    );
+    let (_, password) = fixture
+        .app
+        .create_app_password(admin.id, "Graph regression")
+        .await
+        .unwrap();
+    let authorization = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{}:{password}", admin.email))
+    );
+    let tls = solidmailer::tls::TlsManager::open(&fixture.app.config)
+        .await
+        .unwrap();
+    let router = solidmailer::http::router(solidmailer::http::HttpState {
+        app: fixture.app.clone(),
+        tls,
+    });
+    async fn set(
+        router: &axum::Router,
+        owner: Uuid,
+        authorization: &str,
+        mut arguments: Value,
+    ) -> Value {
+        arguments["accountId"] = json!(owner);
+        let body = json!({"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["Mailbox/set",arguments,"graph"]]});
+        let (status, _, response) = http_request(
+            router,
+            "POST",
+            "/jmap",
+            Some(authorization),
+            None,
+            body,
+            true,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response["methodResponses"][0][0], "Mailbox/set",
+            "{response}"
+        );
+        response["methodResponses"][0][1].clone()
+    }
+    let validity_before: i64 =
+        sqlx::query_scalar("SELECT last_value FROM mailboxes_uid_validity_seq")
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    let swapped = set(&router,admin.id,&authorization,json!({"update":{ids[0].to_string():{"name":"Graph B"},ids[2].to_string():{"name":"Graph A"}}})).await;
+    assert_eq!(swapped["updated"].as_object().unwrap().len(), 2);
+    let validity_after: i64 =
+        sqlx::query_scalar("SELECT last_value FROM mailboxes_uid_validity_seq")
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        validity_after, validity_before,
+        "renaming consumed fresh IMAP identities"
+    );
+    let child: (String,Option<i64>) = sqlx::query_as("SELECT m.name,x.mapi_parent_id FROM mailboxes m JOIN exchange_objects x ON x.owner_id=m.owner_id AND x.kind='folder' AND x.source_id=m.id WHERE m.owner_id=$1 AND m.id=$2")
+        .bind(admin.id).bind(ids[1]).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(child, ("Graph B/Child".into(), Some(parent_native)));
+    let head: i64 =
+        sqlx::query_scalar("SELECT COALESCE(max(seq),0) FROM exchange_events WHERE owner_id=$1")
+            .bind(admin.id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    // An existing child can move under a parent created in the same batch.
+    // Both native IDs and the move notification must use the final graph.
+    let moved = set(&router,admin.id,&authorization,json!({"create":{"outer":{"name":"New Root"},"inner":{"name":"Inner","parentId":"#outer"}},"update":{ids[1].to_string():{"parentId":"#inner"}}})).await;
+    assert_eq!(moved["created"].as_object().unwrap().len(), 2);
+    assert!(
+        moved["updated"].get(ids[1].to_string()).is_some(),
+        "{moved}"
+    );
+    let inner: Uuid = moved["created"]["inner"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let inner_native: i64 = sqlx::query_scalar(
+        "SELECT id FROM exchange_objects WHERE owner_id=$1 AND kind='folder' AND source_id=$2",
+    )
+    .bind(admin.id)
+    .bind(inner)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    let native_parent: Option<i64> = sqlx::query_scalar(
+        "SELECT mapi_parent_id FROM exchange_objects WHERE owner_id=$1 AND id=$2",
+    )
+    .bind(admin.id)
+    .bind(child_native)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(native_parent, Some(inner_native));
+    let moves: Vec<(Option<i64>,Option<i64>)> = sqlx::query_as("SELECT mapi_parent,mapi_old_parent FROM exchange_events WHERE owner_id=$1 AND seq>$2 AND kind='folder' AND source_id=$3 AND mapi_moved ORDER BY seq")
+        .bind(admin.id).bind(head).bind(ids[1]).fetch_all(&fixture.app.pool).await.unwrap();
+    assert_eq!(moves, vec![(Some(inner_native), Some(parent_native))]);
+    fixture
+        .app
+        .rename_mailbox(admin.id, ids[4], "Renamed Root")
+        .await
+        .unwrap();
+    let correct: bool = sqlx::query_scalar("SELECT x.mapi_parent_id IS NOT DISTINCT FROM p.id AND m.name='Renamed Root/Child' FROM mailboxes m JOIN exchange_objects x ON x.owner_id=m.owner_id AND x.kind='folder' AND x.source_id=m.id JOIN exchange_objects p ON p.owner_id=m.owner_id AND p.kind='folder' AND p.source_id=$3 WHERE m.owner_id=$1 AND m.id=$2")
+        .bind(admin.id).bind(ids[3]).bind(ids[4]).fetch_one(&fixture.app.pool).await.unwrap();
+    assert!(
+        correct,
+        "native subtree rename lost the child's durable parent"
     );
     fixture.close().await;
 }

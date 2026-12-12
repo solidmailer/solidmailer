@@ -521,7 +521,7 @@ pub(super) async fn refresh_live(
     Ok(changed)
 }
 
-fn folder_properties(
+pub(super) fn folder_properties(
     identity: identifiers::Identity,
     folder: &Folder,
     depth: u32,
@@ -597,7 +597,7 @@ fn folder_properties(
     Ok(props)
 }
 
-async fn counts(
+pub(super) async fn counts(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     folders: &[&Folder],

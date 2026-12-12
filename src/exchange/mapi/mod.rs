@@ -22,6 +22,8 @@ mod session;
 mod store;
 mod streams;
 mod submission;
+mod sync;
+mod sync_memory;
 mod sync_state;
 mod tables;
 mod transport;

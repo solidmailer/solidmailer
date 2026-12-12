@@ -349,7 +349,7 @@ impl Download {
             .await
     }
 }
-fn finish(
+pub(super) fn finish(
     out: Encoder<BufWriter<streams::Staging>, BufWriter<streams::Staging>>,
     source: Option<Source>,
     folder: Option<u64>,
