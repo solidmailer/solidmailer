@@ -20,6 +20,7 @@ mod session;
 mod store;
 mod streams;
 mod submission;
+mod sync_state;
 mod tables;
 mod transport;
 mod wire;

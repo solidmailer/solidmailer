@@ -169,8 +169,8 @@ pub(crate) async fn replace_held(
     received: Option<DateTime<Utc>>,
     hold: Option<Hold>,
 ) -> Result<Uuid> {
-    let instances: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT mailbox_id,mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2",
+    let instances: Vec<(Uuid, i64, i64, bool)> = sqlx::query_as(
+        r"SELECT mailbox_id,mapi_id,mapi_read_number,'\Seen'=ANY(flags) FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2",
     )
     .bind(owner)
     .bind(source)
@@ -197,17 +197,17 @@ pub(crate) async fn replace_held(
     } else {
         insert(app, tx, owner, raw, boxes, flags, received).await?
     };
-    for (mailbox, instance) in &instances {
-        sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4")
-            .bind(instance).bind(owner).bind(mailbox).bind(saved).execute(&mut **tx).await?;
+    for (mailbox, instance, read_number, seen) in &instances {
+        sqlx::query(r"UPDATE mailbox_messages SET mapi_id=$1,mapi_read_number=CASE WHEN ('\Seen'=ANY(flags))=$6 THEN $5 ELSE mapi_read_number END WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4")
+            .bind(instance).bind(owner).bind(mailbox).bind(saved).bind(read_number).bind(seen).execute(&mut **tx).await?;
     }
     // Immutable MIME replacement retains the logical MAPI object. Rewrite
     // only this transaction's fresh journal records, after final IDs are known;
     // existing EWS creation/deletion history keeps its original semantics.
     let retained = instances
         .iter()
-        .filter(|(mailbox, _)| boxes.contains(mailbox))
-        .map(|(mailbox, _)| *mailbox)
+        .filter(|(mailbox, _, _, _)| boxes.contains(mailbox))
+        .map(|(mailbox, _, _, _)| *mailbox)
         .collect::<Vec<_>>();
     sqlx::query("UPDATE exchange_events e SET mapi_mid=mm.mapi_id,mapi_operation=CASE WHEN mm.mailbox_id=ANY($4::uuid[]) THEN 'updated' ELSE 'created' END FROM mailbox_messages mm WHERE e.owner_id=$1 AND e.source_id=$2 AND e.kind='message' AND e.operation='created' AND e.seq>$3 AND mm.owner_id=e.owner_id AND mm.message_id=e.source_id AND mm.mailbox_id=e.collection_id")
         .bind(owner).bind(saved).bind(notification_start).bind(&retained).execute(&mut **tx).await?;

@@ -533,8 +533,29 @@ fn folder_properties(
     props.put(0x3001, Value::Text(folder.name.clone()));
     props.put(0x0ffe, Value::Int(3));
     props.put(0x6748, Value::Long(folder.id));
+    let change = identifiers::short(folder.change_number)?;
+    props.put(0x67a4, Value::Long(change));
+    props.put(
+        0x65e2,
+        Value::Binary(identifiers::long_term(owner, change)?[..22].to_vec()),
+    );
+    props.put(
+        0x65e3,
+        Value::Binary(
+            super::sync_state::Predecessors::native(owner, folder.change_number)?.encode()?,
+        ),
+    );
+    props.put(0x3008, Value::Time(messages::filetime(folder.modified_at)));
+    props.put(
+        0x65e0,
+        Value::Binary(identifiers::long_term(owner, folder.id)?[..22].to_vec()),
+    );
     if let Some(parent) = folder.parent {
         props.put(0x6749, Value::Long(parent));
+        props.put(
+            0x65e1,
+            Value::Binary(identifiers::long_term(owner, parent)?[..22].to_vec()),
+        );
         props.put(
             0x0e09,
             Value::Binary(identifiers::folder_entry(owner, parent)?),

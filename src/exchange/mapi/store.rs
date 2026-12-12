@@ -45,6 +45,8 @@ pub(super) struct Folder {
     pub path: String,
     pub role: Option<String>,
     pub parent: Option<u64>,
+    pub change_number: i64,
+    pub modified_at: chrono::DateTime<chrono::Utc>,
 }
 pub(super) struct Folders {
     pub defaults: [u64; 13],
@@ -102,6 +104,8 @@ struct Row {
     path: String,
     role: Option<String>,
     content_type: Option<String>,
+    change_number: i64,
+    modified_at: chrono::DateTime<chrono::Utc>,
 }
 pub(super) async fn folders(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<Folders> {
     core::lock_owner(tx, owner).await?;
@@ -117,7 +121,7 @@ pub(super) async fn folders(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> 
         sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,properties) VALUES($1,'associated',$2,$2,$3) ON CONFLICT(owner_id,kind,source_id) DO NOTHING")
             .bind(owner).bind(source).bind(json!({"folderRole":role,"name":name})).execute(&mut **tx).await?;
     }
-    let rows:Vec<Row>=sqlx::query_as("SELECT x.id,x.source_id,x.kind,jsonb_build_object('folderRole',x.properties->'folderRole','name',x.properties->'name') properties,COALESCE(m.name,d.path,'') path,m.role,d.content_type FROM exchange_objects x LEFT JOIN mailboxes m ON x.kind='folder' AND m.owner_id=x.owner_id AND m.id=x.source_id LEFT JOIN dav_nodes d ON x.kind='dav_folder' AND d.owner_id=x.owner_id AND d.id=x.source_id AND d.collection WHERE x.owner_id=$1 AND NOT x.deleted AND ((x.kind='folder' AND m.id IS NOT NULL) OR (x.kind='dav_folder' AND d.content_type IN('text/calendar','text/vcard')) OR (x.kind='associated' AND x.properties ? 'folderRole')) ORDER BY x.id LIMIT 12001")
+    let rows:Vec<Row>=sqlx::query_as("SELECT x.id,x.source_id,x.kind,jsonb_build_object('folderRole',x.properties->'folderRole','name',x.properties->'name') properties,COALESCE(m.name,d.path,'') path,m.role,d.content_type,x.mapi_change_number change_number,x.modified_at FROM exchange_objects x LEFT JOIN mailboxes m ON x.kind='folder' AND m.owner_id=x.owner_id AND m.id=x.source_id LEFT JOIN dav_nodes d ON x.kind='dav_folder' AND d.owner_id=x.owner_id AND d.id=x.source_id AND d.collection WHERE x.owner_id=$1 AND NOT x.deleted AND ((x.kind='folder' AND m.id IS NOT NULL) OR (x.kind='dav_folder' AND d.content_type IN('text/calendar','text/vcard')) OR (x.kind='associated' AND x.properties ? 'folderRole')) ORDER BY x.id LIMIT 12001")
         .bind(owner).fetch_all(&mut **tx).await?;
     ensure!(rows.len() <= 12000, CoreError::Quota);
     let mut all = Vec::new();
@@ -150,6 +154,8 @@ pub(super) async fn folders(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> 
             path: row.path,
             role: row.role,
             parent: None,
+            change_number: row.change_number,
+            modified_at: row.modified_at,
         });
     }
     let private = all
@@ -291,6 +297,23 @@ pub(super) async fn properties(
                 .iter()
                 .find(|folder| folder.id == *id)
                 .ok_or(CoreError::NotFound)?;
+            let change = identifiers::short(folder.change_number)?;
+            props.put(0x67a4, Property::Long(change));
+            props.put(
+                0x65e2,
+                Property::Binary(identifiers::long_term(user.id, change)?[..22].to_vec()),
+            );
+            props.put(
+                0x65e3,
+                Property::Binary(
+                    super::sync_state::Predecessors::native(user.id, folder.change_number)?
+                        .encode()?,
+                ),
+            );
+            props.put(
+                0x3008,
+                Property::Time(super::messages::filetime(folder.modified_at)),
+            );
             let children = folders
                 .all
                 .iter()

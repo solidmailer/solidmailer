@@ -1934,6 +1934,123 @@ async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies durable native sync versions, real retention and rollback"]
+async fn native_sync_versions_survive_read_changes_parent_moves_and_journal_pruning() {
+    async fn state(pool: &PgPool, owner: Uuid, id: Uuid) -> (i64, i64, i64, i64) {
+        sqlx::query_as("SELECT m.mapi_change_number,mm.mapi_read_number,mm.mapi_id,mm.uid FROM messages m JOIN mailbox_messages mm ON mm.owner_id=m.owner_id AND mm.message_id=m.id WHERE m.owner_id=$1 AND m.id=$2")
+            .bind(owner).bind(id).fetch_one(pool).await.unwrap()
+    }
+    async fn folder(pool: &PgPool, owner: Uuid, id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT mapi_change_number FROM exchange_objects WHERE owner_id=$1 AND kind='folder' AND source_id=$2")
+            .bind(owner).bind(id).fetch_one(pool).await.unwrap()
+    }
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let (id, _) = fixture
+        .app
+        .append(admin.id, inbox.id, message(&admin.email), vec![], None)
+        .await
+        .unwrap();
+    let original = state(&fixture.app.pool, admin.id, id).await;
+    let original_folder = folder(&fixture.app.pool, admin.id, inbox.id).await;
+    fixture
+        .app
+        .store_flags(admin.id, inbox.id, id, "add", &["\\Seen".into()])
+        .await
+        .unwrap();
+    let seen = state(&fixture.app.pool, admin.id, id).await;
+    assert_eq!(
+        (seen.0, seen.2, seen.3),
+        (original.0, original.2, original.3)
+    );
+    assert!(seen.1 > original.1);
+    assert!(folder(&fixture.app.pool, admin.id, inbox.id).await > original_folder);
+    fixture
+        .app
+        .store_flags(admin.id, inbox.id, id, "add", &["\\Seen".into()])
+        .await
+        .unwrap();
+    assert_eq!(state(&fixture.app.pool, admin.id, id).await, seen);
+    fixture
+        .app
+        .store_flags(admin.id, inbox.id, id, "add", &["\\Flagged".into()])
+        .await
+        .unwrap();
+    let flagged = state(&fixture.app.pool, admin.id, id).await;
+    assert!(flagged.0 > seen.0);
+    assert_eq!((flagged.1, flagged.2, flagged.3), (seen.1, seen.2, seen.3));
+
+    let parent = fixture
+        .app
+        .create_mailbox(admin.id, "Sync parent")
+        .await
+        .unwrap();
+    let before = folder(&fixture.app.pool, admin.id, parent).await;
+    let child = fixture
+        .app
+        .create_mailbox(admin.id, "Sync parent/Child")
+        .await
+        .unwrap();
+    let created = folder(&fixture.app.pool, admin.id, parent).await;
+    assert!(created > before, "a new child did not version its parent");
+    fixture
+        .app
+        .rename_mailbox(admin.id, child, "Moved sync child")
+        .await
+        .unwrap();
+    assert!(
+        folder(&fixture.app.pool, admin.id, parent).await > created,
+        "moving the last child did not version its former parent"
+    );
+
+    let before_folder = folder(&fixture.app.pool, admin.id, inbox.id).await;
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    solidmailer::core::lock_owner(&mut tx, admin.id)
+        .await
+        .unwrap();
+    solidmailer::core::change(&mut tx, admin.id, "Email", &id.to_string(), "updated")
+        .await
+        .unwrap();
+    sqlx::query(r"UPDATE mailbox_messages SET flags=array_remove(flags,'\Seen') WHERE owner_id=$1 AND message_id=$2")
+        .bind(admin.id).bind(id).execute(&mut *tx).await.unwrap();
+    let staged: (i64, i64) = sqlx::query_as("SELECT m.mapi_change_number,mm.mapi_read_number FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1")
+        .bind(id).fetch_one(&mut *tx).await.unwrap();
+    assert!(staged.0 > flagged.0 && staged.1 > flagged.1);
+    tx.rollback().await.unwrap();
+    assert_eq!(state(&fixture.app.pool, admin.id, id).await, flagged);
+    assert_eq!(
+        folder(&fixture.app.pool, admin.id, inbox.id).await,
+        before_folder
+    );
+
+    sqlx::query("INSERT INTO exchange_events(owner_id,collection_id,kind,source_id,public_id,operation) SELECT $1,$2,'message',$3,$3,'updated' FROM generate_series(1,110000)")
+        .bind(admin.id).bind(inbox.id).bind(id).execute(&fixture.app.pool).await.unwrap();
+    let floor: i64 =
+        sqlx::query_scalar("SELECT floor_seq FROM exchange_event_states WHERE owner_id=$1")
+            .bind(admin.id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert!(floor > 0);
+    assert_eq!(state(&fixture.app.pool, admin.id, id).await, flagged);
+    assert_eq!(
+        folder(&fixture.app.pool, admin.id, inbox.id).await,
+        before_folder
+    );
+    let mut config = fixture.app.config.clone();
+    config.database_connections = 1;
+    let restarted = App::open(config).await.unwrap();
+    assert_eq!(state(&restarted.pool, admin.id, id).await, flagged);
+    assert_eq!(
+        folder(&restarted.pool, admin.id, inbox.id).await,
+        before_folder
+    );
+    restarted.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies native directory result bounds over real TLS"]
 async fn nspi_search_limits_return_complete_tables_or_errors_without_truncating() {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -2189,6 +2306,12 @@ async fn live_mapi_tables_reuse_their_reservations_and_recover_after_growth_is_d
     exchange_clients_mode(1, "table-budget").await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies PCL and stable read-state versions through native MIME saves"]
+async fn native_sync_properties_and_mime_saves_preserve_read_state_identity() {
+    exchange_clients_mode(1, "sync-state").await;
+}
+
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
@@ -2227,6 +2350,23 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     let mut config = fixture.app.config.clone();
     config.database_connections = connections;
     let app = App::open(config).await.unwrap();
+    let sync_seed: Option<(Uuid, i64, i64, i64)> = if mode == "sync-state" {
+        let inbox = app.mailbox_named(admin.id, "INBOX").await.unwrap();
+        let (id, _) = app
+            .append(
+                admin.id,
+                inbox.id,
+                message(&admin.email),
+                vec!["\\Seen".into()],
+                None,
+            )
+            .await
+            .unwrap();
+        Some(sqlx::query_as("SELECT m.id,m.mapi_change_number,mm.mapi_read_number,mm.mapi_id FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1")
+            .bind(id).fetch_one(&app.pool).await.unwrap())
+    } else {
+        None
+    };
     let _row_reservation = if mode == "table-budget" {
         Some(
             app.snapshot_budget
@@ -2268,7 +2408,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     .kill_on_drop(true)
     .spawn()
     .unwrap();
-    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password,"management_token":fixture.app.create_session(admin.id).await.unwrap()});
+    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password,"management_token":fixture.app.create_session(admin.id).await.unwrap(),"sync_mid_counter":sync_seed.as_ref().map(|seed| seed.3)});
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
@@ -2292,6 +2432,19 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
             app.snapshot_budget.available_permits(),
             2,
             "table release leaked row admission"
+        );
+    }
+    if let Some((source, content, read, mid)) = sync_seed {
+        let saved: (Uuid, i64, i64) = sqlx::query_as("SELECT m.id,m.mapi_change_number,mm.mapi_read_number FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE mm.owner_id=$1 AND mm.mapi_id=$2")
+            .bind(admin.id).bind(mid).fetch_one(&app.pool).await.unwrap();
+        assert_ne!(
+            saved.0, source,
+            "native save did not replace immutable MIME"
+        );
+        assert!(saved.1 > content);
+        assert_eq!(
+            saved.2, read,
+            "content-only MIME save changed read-state version"
         );
     }
     let remaining: i64 = sqlx::query_scalar(

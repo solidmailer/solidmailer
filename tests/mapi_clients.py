@@ -111,6 +111,9 @@ def run(port, fixture, tls, mode=None):
         import mapi_notifications
         if mode == "table-budget":
             mapi_notifications.budget(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "sync-state":
+            import mapi_sync_clients
+            mapi_sync_clients.run(port, fixture, tls, Client, paths[0], connect, logon)
         else:
             mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
         return
@@ -467,9 +470,10 @@ def run(port, fixture, tls, mode=None):
     values, _ = get_properties(message_handle, [0x0037001f, 0x0e1d001f, 0x003d001f, 0x0e04001f, 0x0e03001f, 0x0e02001f, 0x0e070003, 0x0e69000b])
     assert values == ["Re: Native café 📨", "Native café 📨", "Re: ", "Alice 📨", "Carbon", "Hidden", 24, False], values
     assert get_properties(message_handle, [0x0ff40003, 0x0ff70003])[0] == [2, 0]
-    versions = [0x30080040, 0x67a40014, 0x65e20102, 0x67090040]
+    versions = [0x30080040, 0x67a40014, 0x65e20102, 0x67090040, 0x65e30102]
     version = get_properties(message_handle, versions)[0]
     assert len(version[2]) == 22 and version[2] == uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", version[1])[2:]
+    assert version[4] == b"\x16" + version[2], "native predecessor list must include its current change key"
     source_key = uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", mid)[2:]
     parent_key = uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", folders[4])[2:]
     assert get_properties(message_handle, [0x65e00102, 0x65e10102])[0] == [source_key, parent_key]

@@ -337,6 +337,14 @@ impl Message {
             0x65e2,
             Value::Binary(identifiers::long_term(owner, change)?[..22].to_vec()),
         );
+        // All changes currently originate on this replica. Its maximum XID
+        // includes every prior native version, without retaining a journal.
+        props.put(
+            0x65e3,
+            Value::Binary(
+                super::sync_state::Predecessors::native(owner, self.change_number)?.encode()?,
+            ),
+        );
         text(&mut props, 0x0037, &self.subject);
         text(&mut props, 0x5d01, &self.from_address);
         text(&mut props, 0x5d02, &self.from_address);

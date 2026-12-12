@@ -72,6 +72,14 @@ Per-message and folder-level read/unread operations share native flags and the
 EWS/EAS membership journal. They preserve the content change key, change number
 and modification time while still advancing read-state synchronization. Content
 versions survive journal compaction; repeated read-state requests are no-ops.
+Messages and folders expose native predecessor change lists alongside their
+change keys. With server-originated changes, the maximum XID in this replica
+includes its previous versions. Folder versions also track child creation,
+removal and moves, including the virtual IPM parent. Read state has its own
+durable per-view change number; content-only MIME saves retain it while preserving
+the native message ID. These numbers survive rollback, restart and history
+pruning. Foreign change-key import and conflict resolution remain synchronization
+work.
 Native message creation, property edits and SaveChanges now share the same mail
 store. Unsaved changes remain private to their handle. Saving preserves each
 MAPI folder-view ID and any existing EWS public identity while replacing the
