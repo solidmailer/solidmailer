@@ -1,0 +1,628 @@
+//! Parsed ROP batches. Each operation owns its transaction, so delivery can
+//! acquire all recipient fences in the same order as SMTP and JMAP.
+use super::{
+    properties::{self, Properties},
+    rpc,
+    session::{Context, Fault, Object},
+    store, tables, transport,
+    wire::{Reader, Writer},
+};
+use crate::{
+    core::{self, App, CoreError},
+    model::User,
+};
+use anyhow::{Result, ensure};
+use chrono::{Datelike, Timelike};
+
+#[derive(Debug, thiserror::Error)]
+#[error("unsupported MAPI operation")]
+struct Unsupported;
+#[derive(Debug, thiserror::Error)]
+#[error("MAPI operation failed")]
+struct Failure(u32);
+enum Operation {
+    Release,
+    Logon {
+        flags: u8,
+        open: u32,
+        dn: String,
+    },
+    State,
+    Receive {
+        class: String,
+    },
+    Open {
+        output: u8,
+        folder: u64,
+        mode: u8,
+    },
+    Properties {
+        size: u16,
+        unicode: bool,
+        tags: Vec<u32>,
+    },
+    AllProperties {
+        size: u16,
+        unicode: bool,
+    },
+    PropertyList,
+    Hierarchy {
+        output: u8,
+        flags: u8,
+    },
+    Columns {
+        flags: u8,
+        tags: Vec<u32>,
+    },
+    Rows {
+        flags: u8,
+        forward: bool,
+        count: u16,
+    },
+    TableStatus,
+    Position,
+    Seek {
+        origin: u8,
+        rows: i32,
+        want: bool,
+    },
+    Fraction {
+        numerator: u32,
+        denominator: u32,
+    },
+}
+struct Request {
+    tag: u8,
+    logon: u8,
+    index: u8,
+    op: Operation,
+}
+impl Request {
+    fn response_index(&self) -> u8 {
+        if let Operation::Open { output, .. } | Operation::Hierarchy { output, .. } = self.op {
+            output
+        } else {
+            self.index
+        }
+    }
+    fn reserved_response(&self) -> usize {
+        match &self.op {
+            Operation::Release => 0,
+            Operation::Logon { .. } => 166,
+            Operation::State => 10,
+            Operation::Receive { .. } => 15,
+            Operation::Open { .. } => 8,
+            Operation::Properties { tags, .. } => 6 + Properties::minimum(tags),
+            Operation::AllProperties { .. } => 6 + 2 + 128 * 8,
+            Operation::PropertyList => 6 + 2 + 128 * 4,
+            Operation::Hierarchy { .. } => 10,
+            Operation::Columns { .. } | Operation::TableStatus => 7,
+            Operation::Rows { .. } => 9,
+            Operation::Position => 14,
+            Operation::Seek { .. } => 11,
+            Operation::Fraction { .. } => 6,
+        }
+    }
+}
+fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
+    let mut input = Reader::new(bytes);
+    let size = input.u16()? as usize;
+    ensure!(size >= 2, Fault(12));
+    let mut rops = Reader::new(input.take(size - 2)?);
+    let mut requests = Vec::new();
+    while rops.remaining() > 0 {
+        ensure!(requests.len() < 512, Fault(9));
+        let tag = rops.byte()?;
+        let logon = rops.byte()?;
+        let index = rops.byte()?;
+        let op = match tag {
+            1 => Operation::Release,
+            0xfe => {
+                let flags = rops.byte()?;
+                let open = rops.u32()?;
+                rops.u32()?;
+                let bytes = rops.binary16(4096)?;
+                let mut dn = Reader::new(bytes);
+                let value = if bytes.is_empty() {
+                    String::new()
+                } else {
+                    dn.ascii(4095)?.to_string()
+                };
+                dn.finish()?;
+                Operation::Logon {
+                    flags,
+                    open,
+                    dn: value,
+                }
+            }
+            0x7b => Operation::State,
+            0x27 => Operation::Receive {
+                class: rops.ascii(255)?.to_string(),
+            },
+            2 => Operation::Open {
+                output: rops.byte()?,
+                folder: rops.u64()?,
+                mode: rops.byte()?,
+            },
+            7 => {
+                let size = rops.u16()?;
+                let unicode = rops.u16()? != 0;
+                let count = rops.u16()? as usize;
+                ensure!(count <= 256, Fault(9));
+                let mut tags = Vec::with_capacity(count);
+                for _ in 0..count {
+                    tags.push(rops.u32()?);
+                }
+                Operation::Properties {
+                    size,
+                    unicode,
+                    tags,
+                }
+            }
+            8 => Operation::AllProperties {
+                size: rops.u16()?,
+                unicode: rops.u16()? != 0,
+            },
+            9 => Operation::PropertyList,
+            4 => Operation::Hierarchy {
+                output: rops.byte()?,
+                flags: rops.byte()?,
+            },
+            0x12 => {
+                let flags = rops.byte()?;
+                let count = rops.u16()? as usize;
+                ensure!((1..=128).contains(&count), Fault(9));
+                let mut tags = Vec::with_capacity(count);
+                for _ in 0..count {
+                    tags.push(rops.u32()?);
+                }
+                Operation::Columns { flags, tags }
+            }
+            0x15 => Operation::Rows {
+                flags: rops.byte()?,
+                forward: rops.boolean()?,
+                count: rops.u16()?,
+            },
+            0x16 => Operation::TableStatus,
+            0x17 => Operation::Position,
+            0x18 => Operation::Seek {
+                origin: rops.byte()?,
+                rows: rops.u32()? as i32,
+                want: rops.boolean()?,
+            },
+            0x1a => Operation::Fraction {
+                numerator: rops.u32()?,
+                denominator: rops.u32()?,
+            },
+            _ => return Err(Unsupported.into()),
+        };
+        requests.push(Request {
+            tag,
+            logon,
+            index,
+            op,
+        });
+    }
+    ensure!(
+        input.remaining() % 4 == 0 && input.remaining() / 4 <= 256,
+        Fault(12)
+    );
+    let mut handles = Vec::new();
+    while input.remaining() != 0 {
+        handles.push(input.u32()?);
+    }
+    for request in &requests {
+        ensure!(
+            (request.index as usize) < handles.len()
+                && (request.response_index() as usize) < handles.len(),
+            Fault(12)
+        );
+    }
+    Ok((requests, handles))
+}
+fn reply(error: u32, bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Writer::new(262144 + 32);
+    out.u32(0)?;
+    out.u32(error)?;
+    out.u32(0)?;
+    out.u32(bytes.len() as u32)?;
+    out.raw(bytes)?;
+    out.u32(0)?;
+    Ok(out.finish())
+}
+fn failure(status: u32) -> Vec<u8> {
+    let mut bytes = status.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes
+}
+fn too_small(input: &[u8], handles: &[u32], needed: usize, maximum: usize) -> Result<Vec<u8>> {
+    let size = u16::from_le_bytes(input[..2].try_into()?) as usize;
+    let unprocessed = &input[2..size];
+    let output_size = 2 + 3 + unprocessed.len() + handles.len() * 4;
+    if needed + 8 > u16::MAX as usize
+        || output_size + 8 > maximum
+        || output_size > u16::MAX as usize
+    {
+        return Ok(failure(0x47d));
+    }
+    let mut out = Writer::new(output_size);
+    out.u16((unprocessed.len() + 5) as u16)?;
+    out.byte(0xff)?;
+    out.u16((needed + 8) as u16)?;
+    out.raw(unprocessed)?;
+    for handle in handles {
+        out.u32(*handle)?;
+    }
+    reply(0, &rpc::pack(&out.finish(), maximum)?)
+}
+pub(super) async fn execute(
+    app: &App,
+    user: &User,
+    context: &mut Context,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let mut input = Reader::new(body);
+    input.u32().map_err(|_| Fault(12))?;
+    let raw = input.binary32(262144).map_err(|_| Fault(12))?;
+    let maximum = input.u32().map_err(|_| Fault(12))? as usize;
+    transport::auxiliary(&mut input).map_err(|_| Fault(12))?;
+    input.finish().map_err(|_| Fault(12))?;
+    let blocks = rpc::unpack(raw, 262144).map_err(|_| Fault(12))?;
+    if blocks.len() != 1 {
+        return reply(0x80040102, &[]);
+    }
+    let (requests, mut handles) = match parse(&blocks[0]) {
+        Ok(value) => value,
+        Err(error) if error.is::<Unsupported>() => return reply(0x80040102, &[]),
+        Err(_) => return Err(Fault(12).into()),
+    };
+    let needed = 2
+        + handles.len() * 4
+        + requests
+            .iter()
+            .map(Request::reserved_response)
+            .sum::<usize>();
+    if maximum < 8 || needed > maximum - 8 || needed > u16::MAX as usize {
+        return too_small(&blocks[0], &handles, needed, maximum);
+    }
+    let response_maximum = (maximum - 8).min(u16::MAX as usize);
+    let mut output = Writer::new(response_maximum - 2 - handles.len() * 4);
+    let mut reserved: usize = requests.iter().map(Request::reserved_response).sum();
+    for request in requests {
+        reserved -= request.reserved_response();
+        if matches!(request.op, Operation::Release) {
+            let handle = handles[request.index as usize];
+            if context
+                .handles
+                .get(&handle)
+                .is_some_and(|object| object.logon() == request.logon)
+            {
+                if let Some(object) = context.handles.remove(&handle) {
+                    if matches!(object, Object::Store { .. }) {
+                        context.release_logon(object.logon());
+                    }
+                }
+            }
+            handles[request.index as usize] = u32::MAX;
+            continue;
+        }
+        // Reserve every later operation's mandatory reply before allowing a
+        // variable property value to consume the remaining response buffer.
+        let payload_maximum = (output.remaining() - reserved - 6).min(properties::ROW_LIMIT);
+        let mut payload = Writer::new(payload_maximum);
+        let result = single(app, user, context, &mut handles, &request, &mut payload).await;
+        output.byte(request.tag)?;
+        output.byte(request.response_index())?;
+        match result {
+            Ok(()) => {
+                output.u32(0)?;
+                output.raw(&payload.finish())?;
+            }
+            Err(error) => {
+                let code = if let Some(error) = error.downcast_ref::<Failure>() {
+                    error.0
+                } else {
+                    match core::classify_error(&error) {
+                        Some(CoreError::NotFound) => 0x8004010f,
+                        Some(CoreError::Unauthorized | CoreError::Forbidden) => 0x80070005,
+                        Some(CoreError::Quota) => 0x8004060c,
+                        Some(CoreError::Invalid(_)) => 0x80070057,
+                        _ => {
+                            tracing::error!(error=%error,"MAPI operation failed");
+                            0x80004005
+                        }
+                    }
+                };
+                output.u32(code)?;
+            }
+        }
+    }
+    let mut buffer = Writer::new(u16::MAX as usize);
+    let output = output.finish();
+    buffer.u16((output.len() + 2) as u16)?;
+    buffer.raw(&output)?;
+    for handle in handles {
+        buffer.u32(handle)?;
+    }
+    reply(0, &rpc::pack(&buffer.finish(), maximum.min(262144))?)
+}
+fn object<'a>(context: &'a Context, handles: &[u32], request: &Request) -> Result<&'a Object> {
+    let object = context
+        .handles
+        .get(&handles[request.index as usize])
+        .ok_or(Failure(0x80040108))?;
+    ensure!(
+        object.logon() == request.logon && context.logons.contains_key(&request.logon),
+        Failure(0x80040108)
+    );
+    Ok(object)
+}
+async fn single(
+    app: &App,
+    user: &User,
+    context: &mut Context,
+    handles: &mut [u32],
+    request: &Request,
+    out: &mut Writer,
+) -> Result<()> {
+    match &request.op {
+        Operation::Logon { flags, open, dn } => {
+            ensure!(flags & 1 != 0, Failure(0x80040102));
+            ensure!(
+                dn.is_empty()
+                    || dn.eq_ignore_ascii_case(&crate::exchange::discovery::legacy_dn(user.id)),
+                Failure(0x80070005)
+            );
+            ensure!(open & 1 == 0 || user.role == "admin", Failure(0x80070005));
+            let mut tx = app.pool.begin().await?;
+            let folders = store::folders(&mut tx, user.id).await?;
+            let seq: i64 = sqlx::query_scalar("SELECT change_seq FROM users WHERE id=$1")
+                .bind(user.id)
+                .fetch_one(&mut *tx)
+                .await?;
+            out.byte(flags & 7)?;
+            for id in folders.defaults {
+                out.u64(id)?;
+            }
+            out.byte(7)?;
+            out.guid(user.id)?;
+            out.u16(1)?;
+            out.guid(user.id)?;
+            let now = chrono::Utc::now();
+            for value in [
+                now.second() as u8,
+                now.minute() as u8,
+                now.hour() as u8,
+                now.weekday().num_days_from_sunday() as u8,
+                now.day() as u8,
+                now.month() as u8,
+            ] {
+                out.byte(value)?;
+            }
+            out.u16(now.year() as u16)?;
+            out.u64(0)?;
+            out.u32(0)?;
+            tx.commit().await?;
+            app.notify(user.id, seq, "Mailbox");
+            context.release_logon(request.logon);
+            context.logons.insert(request.logon, folders.defaults);
+            handles[request.index as usize] = context.allocate(Object::Store {
+                logon: request.logon,
+            })?;
+        }
+        Operation::State => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Store { .. }),
+                Failure(0x80040108)
+            );
+            out.u32(0)?;
+        }
+        Operation::Receive { class } => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Store { .. }),
+                Failure(0x80040108)
+            );
+            ensure!(
+                class.bytes().all(|byte| (32..=126).contains(&byte)),
+                Failure(0x80070057)
+            );
+            out.u64(context.logons[&request.logon][4])?;
+            out.ascii("")?;
+        }
+        Operation::Open {
+            output,
+            folder,
+            mode,
+        } => {
+            ensure!(
+                matches!(
+                    object(context, handles, request)?,
+                    Object::Store { .. } | Object::Folder { .. }
+                ),
+                Failure(0x80040108)
+            );
+            ensure!(*mode == 0, Failure(0x80040102));
+            let mut tx = app.pool.begin().await?;
+            ensure!(
+                store::exists(&mut tx, user.id, *folder).await?,
+                Failure(0x8004010f)
+            );
+            tx.commit().await?;
+            handles[*output as usize] = context.allocate(Object::Folder {
+                logon: request.logon,
+                id: *folder,
+            })?;
+            out.byte(0)?;
+            out.byte(0)?;
+        }
+        Operation::Properties { size, unicode, .. }
+        | Operation::AllProperties { size, unicode } => {
+            let selected = object(context, handles, request)?.clone();
+            let mut tx = app.pool.begin().await?;
+            let props = store::properties(
+                &mut tx,
+                user,
+                &selected,
+                &context.logons[&request.logon],
+                app.config.max_message_bytes,
+            )
+            .await?;
+            let bytes = if let Operation::Properties { tags, .. } = &request.op {
+                props.row(tags, *unicode, context.codepage, *size, out.remaining())?
+            } else {
+                props.all(*unicode, context.codepage, *size, out.remaining())?
+            };
+            out.raw(&bytes)?;
+            tx.commit().await?;
+        }
+        Operation::PropertyList => {
+            let selected = object(context, handles, request)?.clone();
+            let mut tx = app.pool.begin().await?;
+            let props = store::properties(
+                &mut tx,
+                user,
+                &selected,
+                &context.logons[&request.logon],
+                app.config.max_message_bytes,
+            )
+            .await?;
+            let tags = props.tags(true);
+            ensure!(tags.len() <= 128, CoreError::Quota);
+            out.u16(tags.len() as u16)?;
+            for tag in tags {
+                out.u32(tag)?;
+            }
+            tx.commit().await?;
+        }
+        Operation::Hierarchy { output, flags } => {
+            let Object::Folder { id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x80040102).into());
+            };
+            let rows = tables::hierarchy(app, user, *id, *flags).await?;
+            out.u32(rows.rows.len() as u32)?;
+            let unicode = flags & 0x40 != 0;
+            handles[*output as usize] = context.allocate(Object::Table {
+                logon: request.logon,
+                rows,
+                columns: Vec::new(),
+                position: 0,
+                unicode,
+            })?;
+        }
+        Operation::Columns { flags, tags } => {
+            ensure!(*flags & !1 == 0, Failure(0x80070057));
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Table { .. }),
+                Failure(0x80040102)
+            );
+            let Some(Object::Table { columns, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            else {
+                unreachable!()
+            };
+            *columns = tags.clone();
+            out.byte(0)?;
+        }
+        Operation::Rows {
+            flags,
+            forward,
+            count,
+        } => {
+            let Object::Table {
+                rows,
+                columns,
+                position,
+                unicode,
+                ..
+            } = object(context, handles, request)?.clone()
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            ensure!(!columns.is_empty(), Failure(0x4b9));
+            ensure!(
+                *count == 0 || out.remaining() >= 3 + Properties::minimum(&columns),
+                Failure(0x47d)
+            );
+            let next = tables::query(
+                app,
+                user,
+                &rows,
+                &columns,
+                position,
+                unicode,
+                context.codepage,
+                *flags,
+                *forward,
+                *count,
+                out,
+            )
+            .await?;
+            let Some(Object::Table { position, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            else {
+                unreachable!()
+            };
+            *position = next;
+        }
+        Operation::TableStatus => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Table { .. }),
+                Failure(0x80040102)
+            );
+            out.byte(0)?;
+        }
+        Operation::Position => {
+            let Object::Table { rows, position, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x80040102).into());
+            };
+            out.u32(*position as u32)?;
+            out.u32(rows.rows.len() as u32)?;
+        }
+        Operation::Seek {
+            origin,
+            rows: distance,
+            want,
+        } => {
+            object(context, handles, request)?;
+            let Some(Object::Table { rows, position, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            let base = match origin {
+                0 => 0,
+                1 => *position,
+                2 => rows.rows.len(),
+                _ => return Err(Failure(0x80070057).into()),
+            };
+            let desired = base as i64 + *distance as i64;
+            let next = desired.clamp(0, rows.rows.len() as i64) as usize;
+            out.byte(u8::from(next as i64 != desired))?;
+            out.u32(if *want {
+                (next as i64 - base as i64) as i32 as u32
+            } else {
+                0
+            })?;
+            *position = next;
+        }
+        Operation::Fraction {
+            numerator,
+            denominator,
+        } => {
+            object(context, handles, request)?;
+            ensure!(
+                *denominator != 0 && numerator <= denominator,
+                Failure(0x80070057)
+            );
+            let Some(Object::Table { rows, position, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            *position =
+                ((rows.rows.len() as u64) * (*numerator as u64) / (*denominator as u64)) as usize;
+        }
+        Operation::Release => unreachable!("Release is handled without a response"),
+    }
+    Ok(())
+}

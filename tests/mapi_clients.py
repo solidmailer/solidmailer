@@ -1,0 +1,307 @@
+"""Independent binary MAPI/HTTP lifecycle client over actual TLS sockets."""
+import base64
+import http.client
+import json
+import struct
+import uuid
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
+from dissect.util.compression import lzxpress
+
+
+def run(port, fixture, tls):
+    # Validate the published DIRECT2 patterns with a separate decoder as well
+    # as the native Rust codec's structured property tests.
+    for data, expected in [(b"\0\0\0\x11ABC\x10\0DEF", b"ABCABCDEF"),
+                           (b"\0\0\0\x60A\x07\0\x0fK", b"A" * 101),
+                           (b"\0\0\0\x58A\x07\0\x10B\x07\0", b"A" * 11 + b"B" * 12),
+                           (b"\0\0\0\x60A\x07\0\x0f\xff\x15\x01", b"A" * 281)]:
+        assert lzxpress.decompress(data) == expected
+
+    class Client:
+        def __init__(self, path, user=None, password=None):
+            self.path, self.cookie, self.guid, self.counter = path, None, uuid.uuid4(), 0
+            self.user, self.password = user or fixture["email"], password or fixture["password"]
+
+        def call(self, kind, body=b"", cookie=None, user=None, password=None, authenticate=True, path=None):
+            connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+            self.counter += 1
+            request_id = str(self.guid) + ":" + str(self.counter)
+            headers = {"Content-Type": "application/mapi-http", "X-RequestType": kind,
+                       "X-RequestId": request_id, "X-ClientInfo": str(self.guid),
+                       "X-ClientApplication": "solidMailer independent protocol test/1.0"}
+            if authenticate:
+                headers["Authorization"] = "Basic " + base64.b64encode(((user or self.user) + ":" + (password or self.password)).encode()).decode()
+            if cookie or self.cookie:
+                headers["Cookie"] = cookie or self.cookie
+            connection.request("POST", path or self.path, body, headers)
+            response = connection.getresponse()
+            result, status, returned = response.read(), response.status, response.getheader("Set-Cookie")
+            if status == 401:
+                assert response.getheader("WWW-Authenticate")
+                connection.close()
+                return 401, b""
+            assert status == 200, (kind, status, result[:100])
+            assert response.getheader("X-RequestId") == request_id
+            assert response.getheader("X-RequestType") == kind
+            code = int(response.getheader("X-ResponseCode"))
+            assert result.startswith(b"PROCESSING\r\nDONE\r\n")
+            metadata, result = result.split(b"\r\n\r\n", 1)
+            assert (b"X-ResponseCode: " + str(code).encode()) in metadata
+            assert response.getheader("Content-Type").startswith("application/mapi-http" if code == 0 else "text/html")
+            if returned:
+                assert "Secure" in returned and "HttpOnly" in returned
+                self.cookie = returned.split(";", 1)[0]
+            connection.close()
+            return code, result
+
+        def rops(self, operations, handles, maximum=262144):
+            data = struct.pack("<H", len(operations) + 2) + operations + struct.pack("<" + "I" * len(handles), *handles)
+            packet = struct.pack("<HHHH", 0, 4, len(data), len(data)) + data
+            code, result = self.call("Execute", struct.pack("<II", 0, len(packet)) + packet + struct.pack("<II", maximum, 0))
+            assert code == 0, code
+            status, = struct.unpack_from("<I", result)
+            if status:
+                assert result == struct.pack("<II", status, 0)
+                return status, b"", []
+            status, error, flags, length = struct.unpack_from("<4I", result)
+            assert status == flags == 0 and len(result) == 20 + length
+            if error:
+                assert length == 0
+                return error, b"", []
+            version, flags, size, actual = struct.unpack_from("<4H", result, 16)
+            assert version == 0 and flags == 4 and size == actual == length - 8
+            payload = result[24:24 + size]
+            end, = struct.unpack_from("<H", payload)
+            assert 2 <= end <= size and (size - end) % 4 == 0
+            return 0, payload[2:end], list(struct.unpack("<" + "I" * ((size - end) // 4), payload[end:]))
+
+    authorization = "Basic " + base64.b64encode((fixture["email"] + ":" + fixture["password"]).encode()).decode()
+    discovery = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+    ns = "http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006"
+    result_ns = "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a"
+    body = f'<Autodiscover xmlns="{ns}"><Request><EMailAddress>{fixture["email"]}</EMailAddress><AcceptableResponseSchema>{result_ns}</AcceptableResponseSchema></Request></Autodiscover>'
+    discovery.request("POST", "/autodiscover/autodiscover.xml", body.encode(),
+                      {"Authorization": authorization, "X-MapiHttpCapability": "1", "Content-Type": "text/xml"})
+    response = discovery.getresponse()
+    document = ET.fromstring(response.read())
+    assert response.status == 200
+    discovery.close()
+    dn = document.find(f".//{{{result_ns}}}LegacyDN").text
+    paths = []
+    for name in ("MailStore", "AddressBook"):
+        url = urlsplit(document.find(f".//{{{result_ns}}}{name}/{{{result_ns}}}ExternalUrl").text)
+        paths.append(url.path + "?" + url.query)
+    mail, address_book = Client(paths[0]), Client(paths[1])
+    connect = dn.encode("ascii") + b"\0" + struct.pack("<5I", 0, 1252, 1033, 1033, 0)
+    code, body = mail.call("Connect", connect)
+    assert code == 0 and struct.unpack_from("<5I", body) == (0, 0, 300000, 3, 1000)
+    prefix, display = body[20:].split(b"\0", 1)
+    assert prefix == b"/o=solidMailer/ou=Servers/cn=Recipients/cn="
+    end = next(index for index in range(0, len(display) - 1, 2) if display[index:index + 2] == b"\0\0")
+    assert display[:end].decode("utf-16le") and struct.unpack("<I", display[end + 2:]) == (0,)
+    assert mail.call("PING")[0] == 0
+    assert mail.call("PING", authenticate=False)[0] == 401, "context cookies must not authenticate HTTP"
+    assert mail.call("PING", user="alice@example.test", password="correct alice password", path="/mapi/emsmdb/")[0] == 11
+    assert mail.call("PING", password=fixture["primary_password"])[0] == 11, "contexts must remain bound to their creating credential"
+    code, bound = address_book.call("Bind", struct.pack("<IBI", 0, 0, 0))
+    assert code == 0 and len(bound) == 28 and struct.unpack_from("<II", bound) == (0, 0)
+    assert uuid.UUID(bytes_le=bound[8:24]) == uuid.UUID(fixture["owner"])
+    assert address_book.call("PING", cookie=mail.cookie)[0] == 11
+    assert address_book.call("Unbind", b"\0" * 8)[0] == 0
+    assert address_book.call("PING")[0] == 10
+    logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(dn) + 1) + dn.encode("ascii") + b"\0"
+    assert mail.rops(logon, [0xffffffff], maximum=16)[0] == 0x47d
+    error, unprocessed, unchanged = mail.rops(logon, [0xffffffff], maximum=128)
+    assert error == 0 and unprocessed[:1] == b"\xff" and unprocessed[3:] == logon and unchanged == [0xffffffff]
+    assert struct.unpack_from("<H", unprocessed, 1)[0] == 180
+    _, rejected, _ = mail.rops(b"\x7b\0\0", [0xffffffff])
+    assert struct.unpack_from("<I", rejected, 2)[0] == 0x80040108, "a buffer-size failure created a logon"
+    error, logged_on, handles = mail.rops(logon, [0xffffffff])
+    assert error == 0 and len(logged_on) == 166 and logged_on[:7] == b"\xfe\0\0\0\0\0\1"
+    folders = struct.unpack_from("<13Q", logged_on, 7)
+    assert len(set(folders)) == 13 and all(struct.pack("<Q", folder)[:2] == b"\1\0" for folder in folders)
+    assert uuid.UUID(bytes_le=logged_on[112:128]) == uuid.UUID(fixture["owner"])
+    assert struct.unpack_from("<H", logged_on, 128)[0] == 1
+    assert uuid.UUID(bytes_le=logged_on[130:146]) == uuid.UUID(fixture["owner"])
+    assert handles[0] != 0xffffffff
+    store = handles[0]
+    _, received, _ = mail.rops(b"\x27\0\0IPM.Note\0", [store])
+    assert received[:6] == b"\x27\0\0\0\0\0" and struct.unpack_from("<Q", received, 6)[0] == folders[4]
+    _, opened, opened_handles = mail.rops(b"\2\0\0\1" + struct.pack("<Q", folders[4]) + b"\0", [store, 0xffffffff])
+    assert opened == b"\2\1\0\0\0\0\0\0" and opened_handles[1] != 0xffffffff
+    inbox_handle = opened_handles[1]
+
+    class PropertyReader:
+        def __init__(self, value):
+            self.value, self.offset = value, 0
+
+        def take(self, count):
+            assert 0 <= count <= len(self.value) - self.offset
+            data = self.value[self.offset:self.offset + count]
+            self.offset += count
+            return data
+
+        def integer(self, size):
+            return int.from_bytes(self.take(size), "little")
+
+        def property(self, kind):
+            if kind in (3, 0xa):
+                return self.integer(4)
+            if kind in (0x14, 0x40):
+                return self.integer(8)
+            if kind == 0xb:
+                return bool(self.integer(1))
+            if kind == 0x102:
+                return self.take(self.integer(2))
+            if kind in (0x1e, 0x1f):
+                unit = 1 if kind == 0x1e else 2
+                data = bytearray()
+                while True:
+                    part = self.take(unit)
+                    if not any(part):
+                        break
+                    data.extend(part)
+                return bytes(data).decode("cp1252" if unit == 1 else "utf-16le")
+            raise AssertionError(("unknown property type", kind))
+
+        def row(self, tags):
+            flagged = self.integer(1)
+            assert flagged in (0, 1)
+            values = []
+            for tag in tags:
+                kind = tag & 0xffff
+                if not kind:
+                    kind = self.integer(2)
+                flag = self.integer(1) if flagged else 0
+                assert flag in (0, 1, 0xa)
+                values.append({"error": self.integer(4)} if flag == 0xa else None if flag == 1 else self.property(kind))
+            return values
+
+    def get_properties(handle, tags, size=0, maximum=262144, follow=b""):
+        request = b"\7\0\0" + struct.pack("<HHH", size, 1, len(tags)) + struct.pack("<" + "I" * len(tags), *tags)
+        error, response, _ = mail.rops(request + follow, [handle], maximum)
+        assert error == 0 and response[:6] == b"\7\0\0\0\0\0", (error, response)
+        reader = PropertyReader(response[6:])
+        values = reader.row(tags)
+        if not follow:
+            assert reader.offset == len(reader.value)
+        return values, response[6 + reader.offset:]
+
+    values, _ = get_properties(store, [0x0fff0102, 0x661b0102, 0x661c0000, 0x35e00102, 0x35e20102, 0x35e40102, 0x66380102])
+    assert values[0][4:20] == bytes.fromhex("38a1bb1005e5101aa1bb08002b2a56c2") and values[0].endswith(dn.encode() + b"\0")
+    assert values[1][4:20] == bytes.fromhex("dca740c8c042101ab4b908002b2fe182") and values[1].endswith(dn.encode() + b"\0")
+    assert isinstance(values[2], str) and values[2]
+    for entry, index in zip(values[3:6], (3, 5, 6)):
+        assert len(entry) == 46 and uuid.UUID(bytes_le=entry[4:20]) == uuid.UUID(fixture["owner"])
+        assert entry[22:38] == entry[4:20] and entry[38:44] == struct.pack("<Q", folders[index])[2:]
+    assert values[6] == b"\1\0" + uuid.UUID(fixture["owner"]).bytes_le
+    tags = [0x3001001f, 0x0ffe0003, 0x67480014, 0x67490014, 0x0fff0102, 0x36020003, 0x12340003, 0x3001000b]
+    values, _ = get_properties(inbox_handle, tags)
+    assert values[:4] == ["INBOX", 3, folders[4], folders[3]] and len(values[4]) == 46
+    assert values[5] == 0 and values[6:] == [{"error": 0x8004010f}] * 2
+    values, _ = get_properties(inbox_handle, [0x3001001f], size=2)
+    assert values == [{"error": 0x8007000e}]
+    values, later = get_properties(store, [0x0fff0102], maximum=64, follow=b"\x7b\0\0")
+    assert values == [{"error": 0x8007000e}] and later == b"\x7b\0" + b"\0" * 8
+    _, all_properties, _ = mail.rops(b"\10\0\0" + struct.pack("<HH", 0, 1), [inbox_handle])
+    assert all_properties[:6] == b"\10\0\0\0\0\0"
+    reader = PropertyReader(all_properties[6:])
+    count = reader.integer(2)
+    properties = {}
+    for _ in range(count):
+        tag = reader.integer(4)
+        properties[tag] = reader.property(tag & 0xffff)
+    assert reader.offset == len(reader.value) and properties[0x67480014] == folders[4] and properties[0x3001001f] == "INBOX"
+    _, listed, _ = mail.rops(b"\11\0\0", [inbox_handle])
+    assert listed[:6] == b"\11\0\0\0\0\0" and set(struct.unpack("<" + "I" * count, listed[8:])) == set(properties)
+
+    def jmap(name, arguments):
+        arguments["accountId"] = fixture["owner"]
+        payload = json.dumps({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                              "methodCalls": [[name, arguments, "c"]]}).encode()
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+        connection.request("POST", "/jmap", payload, {"Authorization": authorization, "Content-Type": "application/json"})
+        response = connection.getresponse()
+        value = json.loads(response.read())["methodResponses"][0]
+        assert response.status == 200 and value[0] == name, value
+        connection.close()
+        return value[1]
+
+    parent = jmap("Mailbox/set", {"create": {"p": {"name": "MAPI café"}}})["created"]["p"]["id"]
+    child = jmap("Mailbox/set", {"create": {"c": {"name": "Child 📨", "parentId": parent}}})["created"]["c"]["id"]
+    _, _, ipm = mail.rops(b"\2\0\0\1" + struct.pack("<Q", folders[3]) + b"\0", [store, 0xffffffff])
+    _, hierarchy, table_handles = mail.rops(b"\4\0\0\1\x44", [ipm[1], 0xffffffff])
+    assert hierarchy[:6] == b"\4\1\0\0\0\0"
+    total = struct.unpack_from("<I", hierarchy, 6)[0]
+    table = table_handles[1]
+    _, unset_columns, _ = mail.rops(b"\x15\0\0\0\1\1\0", [table])
+    assert struct.unpack_from("<I", unset_columns, 2)[0] == 0x4b9
+    table_columns = [0x3001001f, 0x67480014, 0x67490014, 0x30050003, 0x3613001f]
+    set_columns = b"\x12\0\0\0" + struct.pack("<H", len(table_columns)) + struct.pack("<5I", *table_columns)
+    assert mail.rops(set_columns, [table])[1] == b"\x12\0" + b"\0" * 5
+
+    def table_rows(count=2, flags=0, forward=True, maximum=262144):
+        error, result, _ = mail.rops(b"\x15\0\0" + bytes([flags, int(forward)]) + struct.pack("<H", count), [table], maximum)
+        assert error == 0 and result[:6] == b"\x15\0\0\0\0\0", (error, result)
+        reader = PropertyReader(result[6:])
+        origin, number = reader.integer(1), reader.integer(2)
+        values = [reader.row(table_columns) for _ in range(number)]
+        assert reader.offset == len(reader.value) and number <= count
+        return origin, values
+
+    assert table_rows(flags=1) == table_rows(flags=1), "NoAdvance moved the cursor"
+    _, position, _ = mail.rops(b"\x17\0\0", [table])
+    assert struct.unpack_from("<II", position, 6) == (0, total)
+    # A too-small table response must leave the cursor in place.
+    _, too_small, _ = mail.rops(b"\x15\0\0\0\1\1\0", [table], maximum=32)
+    assert struct.unpack_from("<I", too_small, 2)[0] == 0x47d
+    found = []
+    for _ in range(total + 1):
+        origin, rows = table_rows()
+        found.extend(rows)
+        if origin == 2:
+            break
+    assert len(found) == total and len({row[1] for row in found}) == total
+    by_name = {row[0]: row for row in found}
+    assert {"INBOX", "Calendar", "Contacts", "MAPI café", "Child 📨"}.issubset(by_name)
+    assert by_name["MAPI café"][2:4] == [folders[3], 1]
+    assert by_name["Child 📨"][2:4] == [by_name["MAPI café"][1], 2]
+    assert by_name["Calendar"][4] == "IPF.Appointment" and by_name["Contacts"][4] == "IPF.Contact"
+    seek = b"\x18\0\0\2" + struct.pack("<i", -1) + b"\1"
+    assert mail.rops(seek, [table])[1] == b"\x18\0" + b"\0" * 5 + struct.pack("<i", -1)
+    assert table_rows(count=1)[1] == [found[-1]]
+    assert mail.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [table])[1] == b"\x1a\0" + b"\0" * 4
+    # Concurrent deletion cannot strand a stable cursor on a vanished row.
+    assert jmap("Mailbox/set", {"destroy": [child]})["destroyed"] == [child]
+    origin, after_delete = table_rows(count=256)
+    assert origin == 2 and len(after_delete) == total - 1 and all(row[0] != "Child 📨" for row in after_delete)
+    mail.rops(b"\1\0\0", [table])
+    assert jmap("Mailbox/set", {"destroy": [parent]})["destroyed"] == [parent]
+    # A release for an unrelated LogonId must not invalidate this mailbox.
+    mail.rops(b"\1\1\0", [store])
+    _, state, _ = mail.rops(b"\x7b\0\0", [store])
+    assert state == b"\x7b\0" + b"\0" * 8
+    # Account-scoped physical IDs must not open another user's folder.
+    discovery = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+    alice_auth = "Basic " + base64.b64encode(b"alice@example.test:correct alice password").decode()
+    discovery.request("POST", "/autodiscover/autodiscover.xml", body=f'<Autodiscover xmlns="{ns}"><Request><EMailAddress>alice@example.test</EMailAddress><AcceptableResponseSchema>{result_ns}</AcceptableResponseSchema></Request></Autodiscover>'.encode(), headers={"Authorization": alice_auth, "Content-Type": "text/xml"})
+    response = discovery.getresponse()
+    alice_dn = ET.fromstring(response.read()).find(f".//{{{result_ns}}}LegacyDN").text
+    assert response.status == 200
+    discovery.close()
+    alice_client = Client("/mapi/emsmdb/", "alice@example.test", "correct alice password")
+    assert alice_client.call("Connect", alice_dn.encode() + b"\0" + struct.pack("<5I", 0, 1252, 1033, 1033, 0))[0] == 0
+    alice_logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(alice_dn) + 1) + alice_dn.encode() + b"\0"
+    _, _, alice_handles = alice_client.rops(alice_logon, [0xffffffff])
+    _, foreign, _ = alice_client.rops(b"\2\0\0\1" + struct.pack("<Q", folders[4]) + b"\0", [alice_handles[0], 0xffffffff])
+    assert struct.unpack_from("<I", foreign, 2)[0] == 0x8004010f
+    assert alice_client.call("Disconnect", b"\0" * 4)[0] == 0
+    mail.rops(b"\1\0\0", [store])
+    _, closed, _ = mail.rops(b"\x7b\0\0", [store])
+    assert struct.unpack_from("<I", closed, 2)[0] == 0x80040108
+    assert mail.call("NotACommand")[0] == 5
+    assert mail.call("Disconnect", b"\0" * 4)[0] == 0
+    assert mail.call("PING")[0] == 10
+    assert mail.call("Connect", b"\xff")[0] == 12
+    print("Independent MAPI/HTTP discovery, binary context lifecycle, isolation, credential binding and framing checks passed.")

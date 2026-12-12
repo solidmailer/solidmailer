@@ -56,8 +56,19 @@ Follow-up types, dates and reminders are retained in shared Exchange metadata;
 date-only updates receive a new change key and synchronization event even when
 the native flagged/completed keyword stays unchanged.
 
-EWS calendar/contact operations and MAPI/HTTP mailbox/address-book operations
-are unfinished. The original v0.0.1 scope still includes these paths.
+The MAPI/HTTP development adapter has native binary framing, DIRECT2 decoding,
+authenticated mailbox and address-book context lifecycles, private mailbox logon,
+stable folder IDs, receive-folder lookup, store/folder property reads and folder
+hierarchy tables. Independent TLS checks cover account and credential isolation,
+Unicode property rows, response limits, paging and deletion between pages.
+Hierarchy snapshots share the global mail snapshot budget; each context also has
+handle and table limits. MIME replacement and backup/restore preserve the native
+membership IDs reserved for MAPI message instances.
+
+Mailbox content operations, address-book queries, notifications and synchronization
+are still unfinished; the context lifecycle alone does not provide those features.
+EWS calendar/contact operations also remain unfinished. The original v0.0.1 scope
+still includes these paths.
 Classic Outlook for Microsoft 365 on Windows must complete the real-client test
 before publication. The development test domain is isolated from the eventual
 fresh-VPS production installation; development does not require changing the

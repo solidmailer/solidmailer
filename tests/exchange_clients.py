@@ -81,6 +81,9 @@ connection.close()
 import http_slow_clients
 http_slow_clients.run(port, tls)
 
+import mapi_clients
+mapi_clients.run(port, fixture, tls)
+
 import ews_clients
 ews_clients.run(port, fixture, tls)
 

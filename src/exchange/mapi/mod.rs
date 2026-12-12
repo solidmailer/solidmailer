@@ -1,0 +1,19 @@
+//! Native MAPI/HTTP implementation, under development before the Outlook gate.
+mod identifiers;
+mod properties;
+mod rop;
+mod rpc;
+mod session;
+mod store;
+mod tables;
+mod transport;
+mod wire;
+pub(crate) use session::Registry;
+
+pub(super) fn routes() -> axum::Router<crate::http::HttpState> {
+    axum::Router::new()
+        .route("/mapi/emsmdb/", axum::routing::post(transport::mail))
+        .route("/mapi/emsmdb", axum::routing::post(transport::mail))
+        .route("/mapi/nspi/", axum::routing::post(transport::address_book))
+        .route("/mapi/nspi", axum::routing::post(transport::address_book))
+}

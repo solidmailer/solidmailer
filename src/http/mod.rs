@@ -317,6 +317,8 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
     let path = request.uri().path();
     let maximum = if matches!(path, "/api/login" | "/api/setup") {
         16 * 1024
+    } else if path.starts_with("/mapi/") {
+        256 * 1024
     } else if path.eq_ignore_ascii_case("/autodiscover/autodiscover.xml") {
         64 * 1024
     } else if path == "/EWS/Exchange.asmx" {

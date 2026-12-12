@@ -22,6 +22,9 @@ body search index retains the first 8 MiB of normalized text.
 | ActiveSync | 32 devices per account, 16 collections per Sync, 512 mutations or changes per collection, 64 folders per Ping |
 | ActiveSync retry cache | 7 days, 10,000 records and 16 MiB per account; conflicting payloads for one request ID are refused |
 | ActiveSync wire data | 32 levels and 20,000 WBXML nodes; 32 MiB Sync response, device-bound 30-day synchronization keys |
+| MAPI development contexts | 16 per account and 1024 globally; 15-minute idle timeout and 12-hour maximum lifetime |
+| MAPI handles and tables | 256 handles and 32 tables per context; table rows share the 300,000-row global mail snapshot budget |
+| MAPI wire data | 256 KiB request, 512 ROPs per batch, 256 handle references, 256 properties per get and 128 table columns; bounded 32 KiB property output |
 | Submission | 100 recipients per message |
 | Temporary uploads | 256 grants per account and four configured message sizes; grants expire after 24 hours |
 | Queue | 10,000 pending and 100,000 retained items per sender; 100,000 pending globally |
@@ -34,7 +37,8 @@ bulk download reservations. HTTP writes time out after 60 seconds without write
 progress; SMTP DATA has a five-minute total deadline. HTTP request bodies are
 collected before handler admission with a 30–180 second deadline, under a shared
 byte budget; stalled bodies cannot occupy all handler slots. Login/setup bodies
-are limited to 16 KiB, and Autodiscover to 64 KiB, including chunked requests.
+are limited to 16 KiB, Autodiscover to 64 KiB and MAPI to 256 KiB, including
+chunked requests.
 
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or

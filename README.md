@@ -55,7 +55,9 @@ cross-account authorization, hostile HTML isolation and mobile navigation.
 See [browser development](docs/BROWSER.md) for its testing and rendering policy.
 The independent Exchange clients check NTLMv2, native EWS mailbox operations and
 ActiveSync mail, folders, attachments, retries, follow-up metadata and push;
-see [Exchange development status](docs/EXCHANGE.md) for the remaining client gates.
+they also exercise MAPI mailbox logon, store/folder properties and hierarchy
+paging. See [Exchange development status](docs/EXCHANGE.md) for the remaining
+client gates.
 
 Release packaging uses `scripts/package-release.py`. Official Linux binaries must
 be static for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Publication

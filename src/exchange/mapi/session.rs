@@ -1,0 +1,292 @@
+//! MAPI contexts are separate from HTTP authentication. Every lookup is bound
+//! to the authenticated account, application credential and endpoint.
+use anyhow::{Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use uuid::Uuid;
+
+const IDLE: u64 = 900;
+const LIFETIME: u64 = 12 * 3600;
+#[derive(Debug, thiserror::Error)]
+#[error("MAPI session is unavailable")]
+pub(super) struct Fault(pub u8);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Endpoint {
+    Mail,
+    AddressBook,
+}
+pub(super) struct Context {
+    pub codepage: u32,
+    pub client: Uuid,
+    pub handles: HashMap<u32, Object>,
+    pub logons: HashMap<u8, [u64; 13]>,
+    next_handle: u32,
+}
+#[derive(Clone)]
+pub(super) enum Object {
+    Store {
+        logon: u8,
+    },
+    Folder {
+        logon: u8,
+        id: u64,
+    },
+    Table {
+        logon: u8,
+        rows: Arc<super::tables::Snapshot>,
+        columns: Vec<u32>,
+        position: usize,
+        unicode: bool,
+    },
+}
+impl Object {
+    pub fn logon(&self) -> u8 {
+        match self {
+            Self::Store { logon } | Self::Folder { logon, .. } | Self::Table { logon, .. } => {
+                *logon
+            }
+        }
+    }
+}
+impl Context {
+    pub fn allocate(&mut self, object: Object) -> Result<u32> {
+        ensure!(self.handles.len() < 256, crate::core::CoreError::Quota);
+        if matches!(object, Object::Table { .. }) {
+            ensure!(
+                self.handles
+                    .values()
+                    .filter(|object| matches!(object, Object::Table { .. }))
+                    .count()
+                    < 32,
+                crate::core::CoreError::Quota
+            );
+        }
+        self.next_handle = self
+            .next_handle
+            .checked_add(1)
+            .filter(|id| *id != u32::MAX)
+            .ok_or(crate::core::CoreError::Quota)?;
+        self.handles.insert(self.next_handle, object);
+        Ok(self.next_handle)
+    }
+    pub fn release_logon(&mut self, logon: u8) {
+        self.logons.remove(&logon);
+        self.handles.retain(|_, object| object.logon() != logon);
+    }
+}
+pub(super) struct Session {
+    owner: Uuid,
+    credential: Option<Uuid>,
+    endpoint: Endpoint,
+    created: u64,
+    expires: AtomicU64,
+    invalid: AtomicBool,
+    context: Arc<AsyncMutex<Context>>,
+}
+impl Session {
+    /// MS-OXCMAPIHTTP permits one active ordinary request per context. A
+    /// sequencing violation invalidates that context; NotificationWait will
+    /// use a separate path without taking this request guard.
+    pub fn enter(&self) -> Result<OwnedMutexGuard<Context>> {
+        ensure!(!self.invalid.load(Ordering::Acquire), Fault(15));
+        match self.context.clone().try_lock_owned() {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                self.invalid.store(true, Ordering::Release);
+                Err(Fault(15).into())
+            }
+        }
+    }
+}
+pub(crate) struct Registry {
+    started: Instant,
+    sessions: Mutex<HashMap<[u8; 32], Arc<Session>>>,
+}
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+}
+fn digest(token: &str) -> Result<[u8; 32]> {
+    ensure!(token.len() == 43, Fault(6));
+    let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| Fault(6))?;
+    ensure!(
+        bytes.len() == 32 && URL_SAFE_NO_PAD.encode(&bytes) == token,
+        Fault(6)
+    );
+    Ok(Sha256::digest(token.as_bytes()).into())
+}
+impl Registry {
+    pub(super) fn create(
+        &self,
+        owner: Uuid,
+        credential: Option<Uuid>,
+        endpoint: Endpoint,
+        codepage: u32,
+        client: Uuid,
+    ) -> Result<String> {
+        let now = self.started.elapsed().as_secs();
+        let mut sessions = self.sessions.lock().map_err(|_| Fault(1))?;
+        sessions.retain(|_, session| {
+            session.expires.load(Ordering::Acquire) > now
+                && now.saturating_sub(session.created) < LIFETIME
+        });
+        ensure!(
+            sessions.len() < 1024
+                && sessions
+                    .values()
+                    .filter(|session| session.owner == owner)
+                    .count()
+                    < 16,
+            crate::core::CoreError::RateLimited
+        );
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let token = URL_SAFE_NO_PAD.encode(bytes);
+        sessions.insert(
+            digest(&token)?,
+            Arc::new(Session {
+                owner,
+                credential,
+                endpoint,
+                created: now,
+                expires: AtomicU64::new(now + IDLE),
+                invalid: AtomicBool::new(false),
+                context: Arc::new(AsyncMutex::new(Context {
+                    codepage,
+                    client,
+                    handles: HashMap::new(),
+                    logons: HashMap::new(),
+                    next_handle: 0,
+                })),
+            }),
+        );
+        Ok(token)
+    }
+    pub(super) fn get(
+        &self,
+        token: &str,
+        owner: Uuid,
+        credential: Option<Uuid>,
+        endpoint: Endpoint,
+    ) -> Result<Arc<Session>> {
+        let id = digest(token)?;
+        let now = self.started.elapsed().as_secs();
+        let sessions = self.sessions.lock().map_err(|_| Fault(1))?;
+        let session = sessions.get(&id).ok_or(Fault(10))?;
+        ensure!(
+            session.owner == owner
+                && session.credential == credential
+                && session.endpoint == endpoint,
+            Fault(11)
+        );
+        ensure!(
+            session.expires.load(Ordering::Acquire) > now
+                && now.saturating_sub(session.created) < LIFETIME,
+            Fault(10)
+        );
+        ensure!(!session.invalid.load(Ordering::Acquire), Fault(15));
+        session.expires.store(
+            (now + IDLE).min(session.created + LIFETIME),
+            Ordering::Release,
+        );
+        Ok(session.clone())
+    }
+    pub(super) fn remove(
+        &self,
+        token: &str,
+        owner: Uuid,
+        credential: Option<Uuid>,
+        endpoint: Endpoint,
+    ) -> Result<()> {
+        let id = digest(token)?;
+        let mut sessions = self.sessions.lock().map_err(|_| Fault(1))?;
+        if let Some(session) = sessions.get(&id) {
+            ensure!(
+                session.owner == owner
+                    && session.credential == credential
+                    && session.endpoint == endpoint,
+                Fault(11)
+            );
+            session.invalid.store(true, Ordering::Release);
+        }
+        sessions.remove(&id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn contexts_are_scoped_bounded_expiring_and_invalidated_on_overlap() {
+        let registry = Registry::default();
+        let owner = Uuid::new_v4();
+        let credential = Some(Uuid::new_v4());
+        let client = Uuid::new_v4();
+        let token = registry
+            .create(owner, credential, Endpoint::Mail, 1252, client)
+            .unwrap();
+        assert!(
+            registry
+                .get(&token, Uuid::new_v4(), credential, Endpoint::Mail)
+                .is_err()
+        );
+        assert!(registry.get(&token, owner, None, Endpoint::Mail).is_err());
+        assert!(
+            registry
+                .get(&token, owner, credential, Endpoint::AddressBook)
+                .is_err()
+        );
+        let session = registry
+            .get(&token, owner, credential, Endpoint::Mail)
+            .unwrap();
+        let guard = session.enter().unwrap();
+        assert_eq!(guard.codepage, 1252);
+        assert_eq!(guard.client, client);
+        assert!(session.enter().is_err());
+        drop(guard);
+        assert!(
+            registry
+                .get(&token, owner, credential, Endpoint::Mail)
+                .is_err()
+        );
+        registry
+            .remove(&token, owner, credential, Endpoint::Mail)
+            .unwrap();
+        for _ in 0..16 {
+            registry
+                .create(owner, credential, Endpoint::Mail, 1252, Uuid::new_v4())
+                .unwrap();
+        }
+        assert!(
+            registry
+                .create(owner, credential, Endpoint::Mail, 1252, client)
+                .is_err()
+        );
+        for session in registry.sessions.lock().unwrap().values() {
+            session.expires.store(0, Ordering::Release);
+        }
+        let token = registry
+            .create(owner, credential, Endpoint::Mail, 1252, client)
+            .unwrap();
+        assert!(
+            registry
+                .get(&token, owner, credential, Endpoint::Mail)
+                .is_ok()
+        );
+    }
+}

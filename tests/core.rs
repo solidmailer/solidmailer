@@ -1162,6 +1162,8 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         .append(admin.id, inbox.id, raw.clone(), vec![], None)
         .await
         .unwrap();
+    let mapi_instance: i64 = sqlx::query_scalar("SELECT mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2 AND mailbox_id=$3")
+        .bind(admin.id).bind(id).bind(inbox.id).fetch_one(&fixture.app.pool).await.unwrap();
     solidmailer::tls::TlsManager::open(&fixture.app.config)
         .await
         .unwrap();
@@ -1257,6 +1259,12 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     .await
     .unwrap();
     assert_eq!(stored, raw);
+    let restored_instance: i64 = sqlx::query_scalar("SELECT mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2 AND mailbox_id=$3")
+        .bind(admin.id).bind(id).bind(inbox.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        restored_instance, mapi_instance,
+        "MAPI instance identities must survive backup and restore"
+    );
     let restored_verifier: Vec<u8> =
         sqlx::query_scalar("SELECT ntlm_verifier FROM app_passwords WHERE owner_id=$1 AND id=$2")
             .bind(admin.id)

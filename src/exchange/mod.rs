@@ -14,12 +14,14 @@ mod folders;
 mod ids;
 mod items;
 mod journal;
+mod mapi;
 mod ntlm;
 mod send;
 mod soap;
 mod synchronize;
 mod wbxml;
 pub(crate) use auth::Connection;
+pub(crate) use mapi::Registry as MapiSessions;
 pub(crate) use ntlm::channel_binding;
 pub(crate) async fn collect(app: &crate::core::App) -> anyhow::Result<()> {
     let owners:Vec<uuid::Uuid>=sqlx::query_scalar("SELECT owner_id FROM(SELECT owner_id FROM exchange_objects WHERE deleted AND modified_at<now()-interval '30 days' UNION SELECT owner_id FROM exchange_devices WHERE seen_at<now()-interval '30 days' UNION SELECT owner_id FROM exchange_client_requests WHERE created_at<now()-interval '7 days' UNION SELECT c.owner_id FROM exchange_device_collections c WHERE NOT EXISTS(SELECT 1 FROM mailboxes m WHERE m.owner_id=c.owner_id AND m.id=c.collection_id) AND NOT EXISTS(SELECT 1 FROM dav_nodes d WHERE d.owner_id=c.owner_id AND d.id=c.collection_id AND d.collection)) owners ORDER BY owner_id LIMIT 100").fetch_all(&app.pool).await?;
@@ -44,6 +46,7 @@ pub(crate) async fn collect(app: &crate::core::App) -> anyhow::Result<()> {
 }
 pub fn routes(state: crate::http::HttpState) -> axum::Router<crate::http::HttpState> {
     axum::Router::new()
+        .merge(mapi::routes())
         .route(
             "/autodiscover/autodiscover.xml",
             axum::routing::post(discovery::discover),

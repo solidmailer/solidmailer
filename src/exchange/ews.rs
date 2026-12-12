@@ -677,6 +677,8 @@ async fn item_write(
             }
         }
         if content {
+            let instance_ids: Vec<(Uuid, i64)> = sqlx::query_as("SELECT mailbox_id,mapi_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2")
+                .bind(owner).bind(source).fetch_all(&mut **tx).await?;
             let boxes = value["mailboxIds"]
                 .as_object()
                 .unwrap()
@@ -712,6 +714,12 @@ async fn item_write(
             // while retaining the Exchange object's public identity.
             jmap::interop::remove(tx, owner, source).await?;
             returned = jmap::interop::insert(app, tx, owner, raw, &boxes, &flags, received).await?;
+            // MAPI sees a stable message instance, while IMAP gets a new UID
+            // for the replacement immutable MIME. Old memberships are gone.
+            for (mailbox, instance) in instance_ids {
+                sqlx::query("UPDATE mailbox_messages SET mapi_id=$1 WHERE owner_id=$2 AND mailbox_id=$3 AND message_id=$4")
+                    .bind(instance).bind(owner).bind(mailbox).bind(returned).execute(&mut **tx).await?;
+            }
             let inserted_thread: Uuid =
                 sqlx::query_scalar("SELECT thread_id FROM messages WHERE owner_id=$1 AND id=$2")
                     .bind(owner)
