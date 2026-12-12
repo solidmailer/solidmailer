@@ -2312,6 +2312,12 @@ async fn native_sync_properties_and_mime_saves_preserve_read_state_identity() {
     exchange_clients_mode(1, "sync-state").await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; independently decodes native FastTransfer through actual TLS"]
+async fn native_fast_transfer_preserves_atoms_full_values_and_subobject_filters() {
+    exchange_clients_mode(1, "fast-transfer").await;
+}
+
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")

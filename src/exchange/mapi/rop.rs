@@ -1,7 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
-    attachment_state, attachments, editors, embedded, messages, notifications,
+    attachment_state, attachments, editors, embedded, fast_transfer, messages, notifications,
     properties::{self, Properties},
     read_flags, recipients, rpc,
     session::{Context, Fault, Object},
@@ -21,7 +21,37 @@ struct Unsupported;
 #[derive(Debug, thiserror::Error)]
 #[error("MAPI operation failed")]
 pub(super) struct Failure(pub u32);
+fn failure_code(error: &anyhow::Error) -> u32 {
+    if let Some(error) = error.downcast_ref::<Failure>() {
+        return error.0;
+    }
+    match core::classify_error(error) {
+        Some(CoreError::NotFound) => 0x8004010f,
+        Some(CoreError::Unauthorized | CoreError::Forbidden) => 0x80070005,
+        Some(CoreError::Quota) => 0x8004060c,
+        Some(CoreError::RateLimited) => 0x8004010b,
+        Some(CoreError::Invalid(_)) => 0x80070057,
+        _ => {
+            tracing::error!(error=%error,"MAPI operation failed");
+            0x80004005
+        }
+    }
+}
 enum Operation {
+    FastTransfer {
+        output: u8,
+        level: u8,
+        flags: u32,
+        options: u8,
+        include: bool,
+        tags: Vec<u32>,
+    },
+    TransferBuffer {
+        count: u16,
+    },
+    TellVersion {
+        version: [u16; 3],
+    },
     Release,
     RegisterNotification {
         output: u8,
@@ -190,6 +220,7 @@ impl Request {
             return response;
         }
         if let Operation::Open { output, .. }
+        | Operation::FastTransfer { output, .. }
         | Operation::RegisterNotification { output, .. }
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
@@ -209,6 +240,8 @@ impl Request {
     }
     fn reserved_response(&self) -> usize {
         match &self.op {
+            Operation::FastTransfer { .. } | Operation::TellVersion { .. } => 6,
+            Operation::TransferBuffer { count } => 15 + usize::from(*count > 0),
             Operation::Release => 0,
             Operation::RegisterNotification { .. } => 6,
             Operation::Logon { .. } => 166,
@@ -280,6 +313,36 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
         let logon = rops.byte()?;
         let mut index = rops.byte()?;
         let op = match tag {
+            0x4d | 0x69 => {
+                let output = rops.byte()?;
+                let level = rops.byte()?;
+                let flags = if tag == 0x4d {
+                    rops.u32()?
+                } else {
+                    u32::from(rops.byte()?)
+                };
+                let options = rops.byte()?;
+                let count = rops.u16()? as usize;
+                ensure!(count <= 4096, Fault(9));
+                let tags = (0..count).map(|_| rops.u32()).collect::<Result<Vec<_>>>()?;
+                Operation::FastTransfer {
+                    output,
+                    level,
+                    flags,
+                    options,
+                    include: tag == 0x69,
+                    tags,
+                }
+            }
+            0x4e => {
+                let size = rops.u16()?;
+                Operation::TransferBuffer {
+                    count: if size == 0xbabe { rops.u16()? } else { size },
+                }
+            }
+            0x86 => Operation::TellVersion {
+                version: [rops.u16()?, rops.u16()?, rops.u16()?],
+            },
             1 => Operation::Release,
             0x29 => Operation::RegisterNotification {
                 output: rops.byte()?,
@@ -720,25 +783,18 @@ impl Prepared {
                     output.raw(&payload.finish())?;
                 }
                 Err(error) => {
-                    let code = if let Some(error) = error.downcast_ref::<Failure>() {
-                        error.0
-                    } else {
-                        match core::classify_error(&error) {
-                            Some(CoreError::NotFound) => 0x8004010f,
-                            Some(CoreError::Unauthorized | CoreError::Forbidden) => 0x80070005,
-                            Some(CoreError::Quota) => 0x8004060c,
-                            Some(CoreError::RateLimited) => 0x8004010b,
-                            Some(CoreError::Invalid(_)) => 0x80070057,
-                            _ => {
-                                tracing::error!(error=%error,"MAPI operation failed");
-                                0x80004005
-                            }
-                        }
-                    };
+                    let code = failure_code(&error);
                     output.u32(code)?;
                     // MS-OXCROPS 2.2.9.2–4 includes the byte count even on
                     // failure. Omitting it would misframe the next ROP.
                     match &request.op {
+                        Operation::TransferBuffer { .. } => {
+                            output.u16(0)?; // TransferStatus=Error, including failures.
+                            output.u16(0)?;
+                            output.u16(0)?;
+                            output.byte(0)?;
+                            output.u16(0)?;
+                        }
                         Operation::ReadStream { .. }
                         | Operation::WriteStream {
                             extended: false, ..
@@ -1022,6 +1078,119 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::FastTransfer {
+            output,
+            level,
+            flags,
+            options,
+            include,
+            tags,
+        } => {
+            let source = object(context, handles, request)?.clone();
+            ensure!(!*include || !tags.is_empty(), Failure(0x80070057));
+            let allowed = if *include { 0xe } else { 0x260e };
+            ensure!(flags & !allowed == 0, Failure(0x80070057));
+            ensure!(
+                flags & 0x2000 == 0
+                    || matches!(source, Object::Message { .. } | Object::Embedded { .. }),
+                Failure(0x80070057)
+            );
+            context.can_allocate()?;
+            let codepage = match source {
+                Object::Message { codepage, .. }
+                | Object::Embedded { codepage, .. }
+                | Object::Attachment { codepage, .. } => codepage,
+                Object::EditableAttachment { ref attachment, .. } => attachment.lease.root.codepage,
+                _ => context.codepage,
+            };
+            let selection = fast_transfer::Selection {
+                include: *include,
+                tags: tags.clone(),
+                children: *level == 0 || matches!(source, Object::Attachment { .. }),
+            };
+            let download = fast_transfer::open(
+                app,
+                user,
+                &source,
+                selection,
+                *options,
+                codepage,
+                &context.logons[&request.logon],
+            )
+            .await?;
+            handles[*output as usize] = context.allocate(Object::FastTransfer {
+                logon: request.logon,
+                download,
+                position: 0,
+                error: None,
+                version: None,
+            })?;
+        }
+        Operation::TellVersion { version } => {
+            ensure!(
+                matches!(
+                    object(context, handles, request)?,
+                    Object::FastTransfer { .. }
+                ),
+                Failure(0x80040108)
+            );
+            if let Some(Object::FastTransfer {
+                version: stored, ..
+            }) = context.handles.get_mut(&handles[request.index as usize])
+            {
+                *stored = Some(*version);
+            }
+        }
+        Operation::TransferBuffer { count } => {
+            let (download, position, error) = match object(context, handles, request)? {
+                Object::FastTransfer {
+                    download,
+                    position,
+                    error,
+                    ..
+                } => (download.clone(), *position, *error),
+                _ => return Err(Failure(0x80040108).into()),
+            };
+            if let Some(code) = error {
+                return Err(Failure(code).into());
+            }
+            let maximum = usize::from(*count).min(out.remaining().saturating_sub(9));
+            let bytes = match download.read(app, user, position, maximum).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if let Some(Object::FastTransfer { error: stored, .. }) =
+                        context.handles.get_mut(&handles[request.index as usize])
+                    {
+                        *stored = Some(failure_code(&error));
+                    }
+                    return Err(error);
+                }
+            };
+            let next = position + bytes.len() as u64;
+            let done = next == download.data.length;
+            out.u16(if done {
+                3
+            } else if bytes.is_empty() {
+                2
+            } else {
+                1
+            })?;
+            out.u16(if done {
+                u16::MAX
+            } else {
+                ((u128::from(next) * u128::from(u16::MAX))
+                    / u128::from(download.data.length.max(1))) as u16
+            })?;
+            out.u16(u16::MAX)?;
+            out.byte(0)?;
+            out.u16(bytes.len() as u16)?;
+            out.raw(&bytes)?;
+            if let Some(Object::FastTransfer { position, .. }) =
+                context.handles.get_mut(&handles[request.index as usize])
+            {
+                *position = next;
+            }
+        }
         Operation::RegisterNotification {
             output,
             registration,

@@ -68,6 +68,15 @@ the original binary bytes and text attachment charset. Attached emails open as
 native embedded message objects with their own recipients, body streams and
 nested attachment tables. Their persistent IDs survive reconnecting; replacing
 the containing MIME invalidates handles tied to its earlier version.
+FastTransfer CopyTo and CopyProperties download saved messages, attachments,
+embedded messages and folder properties through GetBuffer. Full bodies and
+attachment bytes use admitted temporary files; a second admitted file preserves
+lexical boundaries across response chunks. Property filters apply to the root,
+while recipient and attachment children keep their own complete projections.
+Editable attachments include private property and byte changes without saving
+them; existing transfers retain their captured values. Unsaved message-level
+edits, recursive folder downloads, CopyMessages and incremental synchronization
+remain release work and return explicit errors where unsupported.
 Per-message and folder-level read/unread operations share native flags and the
 EWS/EAS membership journal. They preserve the content change key, change number
 and modification time while still advancing read-state synchronization. Content

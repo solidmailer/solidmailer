@@ -259,6 +259,16 @@ impl Editor {
             || state.clear_recipients
             || !state.recipients.is_empty())
     }
+    pub fn pristine(&self) -> Result<bool> {
+        if self.attachments.changed()? {
+            return Ok(false);
+        }
+        let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        Ok(state.values.is_empty()
+            && !state.clear_recipients
+            && state.recipients.is_empty()
+            && !state.streams.values().any(|data| data.changed()))
+    }
     pub fn reserve_metadata(&self, size: usize) -> Result<Memory> {
         let mut memory = self._admission.memory()?;
         memory.resize(size)?;

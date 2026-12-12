@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use mail_parser::{MessagePart, PartKind};
+use sqlx::Acquire;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
@@ -30,7 +31,11 @@ pub(super) struct Loaded {
     _transfer: OwnedSemaphorePermit,
 }
 impl Loaded {
-    async fn metadata(&self, app: &App, owner: Uuid) -> Result<(Uuid, Option<serde_json::Value>)> {
+    pub(super) async fn metadata(
+        &self,
+        app: &App,
+        owner: Uuid,
+    ) -> Result<(Uuid, Option<serde_json::Value>)> {
         Ok(sqlx::query_as("SELECT public_id,properties->'mapiAttachments' FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted").bind(owner).bind(self.root.id).fetch_optional(&app.pool).await?.unwrap_or((self.root.id, None)))
     }
     pub async fn run<T: Send + 'static>(
@@ -58,8 +63,18 @@ pub(super) async fn validate(app: &App, user: &User, source: Source) -> Result<(
     Ok(())
 }
 pub(super) async fn load(app: &App, user: &User, source: Source) -> Result<Loaded> {
-    let mut tx = app.pool.begin().await?;
-    let item = messages::open(&mut tx, user.id, source.folder, source.mid).await?;
+    load_inner(app, user, source, false).await
+}
+pub(super) async fn load_full(app: &App, user: &User, source: Source) -> Result<Loaded> {
+    load_inner(app, user, source, true).await
+}
+async fn load_inner(app: &App, user: &User, source: Source, full: bool) -> Result<Loaded> {
+    let mut connection = app.pool.acquire().await?;
+    if full {
+        connection.close_on_drop();
+    }
+    let mut tx = connection.begin().await?;
+    let mut item = messages::open(&mut tx, user.id, source.folder, source.mid).await?;
     ensure!(item.blob_id == source.blob, Failure(0x80040109));
     let transfer = app
         .transfer_slots
@@ -67,7 +82,11 @@ pub(super) async fn load(app: &App, user: &User, source: Source) -> Result<Loade
         .try_acquire_owned()
         .map_err(|_| CoreError::RateLimited)?;
     let cpu = app.cpu_permit()?;
+    if full {
+        item.expand(&mut tx, user.id).await?;
+    }
     tx.commit().await?;
+    drop(connection);
     let raw = messages::raw(app, user.id, item.id, source.mid, source.blob).await?;
     Ok(Loaded {
         raw,

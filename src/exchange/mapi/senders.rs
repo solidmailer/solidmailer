@@ -73,7 +73,7 @@ fn entry(bytes: &[u8], codepage: u32) -> Result<Entry> {
     input.finish()?;
     Ok(value)
 }
-fn one_off(name: &str, email: &str) -> Result<Vec<u8>> {
+pub(super) fn one_off(name: &str, email: &str) -> Result<Vec<u8>> {
     let mut out = Writer::new(65535);
     out.u32(0)?;
     out.raw(ONE_OFF)?;

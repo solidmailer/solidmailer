@@ -114,6 +114,9 @@ def run(port, fixture, tls, mode=None):
         elif mode == "sync-state":
             import mapi_sync_clients
             mapi_sync_clients.run(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "fast-transfer":
+            import mapi_fx_clients
+            mapi_fx_clients.run(port, fixture, tls, Client, paths[0], connect, logon)
         else:
             mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
         return

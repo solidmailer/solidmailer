@@ -76,6 +76,14 @@ impl Drop for Lease {
     }
 }
 impl Set {
+    pub fn changed(&self) -> Result<bool> {
+        Ok(!self
+            .state
+            .lock()
+            .map_err(|_| CoreError::RateLimited)?
+            .pending
+            .is_empty())
+    }
     pub fn plan(&self) -> Result<Option<Plan>> {
         let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
         Ok(state.initialized.then(|| Plan {

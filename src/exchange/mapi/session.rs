@@ -35,6 +35,13 @@ pub(super) struct Context {
 }
 #[derive(Clone)]
 pub(super) enum Object {
+    FastTransfer {
+        logon: u8,
+        download: Arc<super::fast_transfer::Download>,
+        position: u64,
+        error: Option<u32>,
+        version: Option<[u16; 3]>,
+    },
     Notification {
         logon: u8,
         subscription: Arc<super::notifications::Subscription>,
@@ -110,7 +117,8 @@ pub(super) enum Object {
 impl Object {
     pub fn logon(&self) -> u8 {
         match self {
-            Self::Notification { logon, .. }
+            Self::FastTransfer { logon, .. }
+            | Self::Notification { logon, .. }
             | Self::Store { logon }
             | Self::Folder { logon, .. }
             | Self::Message { logon, .. }

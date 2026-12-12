@@ -310,6 +310,59 @@ pub(super) struct Row {
     props: BTreeMap<u32, Value>,
 }
 impl Row {
+    /// Full properties for FastTransfer, including stored custom columns and
+    /// the directory identity represented by the compact RecipientRow fields.
+    pub fn properties(&self) -> Result<Properties> {
+        let mut props = Properties::default();
+        for (tag, value) in &self.props {
+            props.put((tag >> 16) as u16, value.clone());
+        }
+        props.put(0x3000, Value::Int(self.id));
+        props.put(0x0c15, Value::Int(u32::from(self.kind)));
+        props.put(0x3001, Value::Text(self.name.clone()));
+        props.put(0x39fe, Value::Text(self.email.clone()));
+        props.put(
+            0x3a20,
+            Value::Text(self.transmittable.as_ref().unwrap_or(&self.name).clone()),
+        );
+        props.put(0x3a40, Value::Bool(!self.no_rich));
+        if let Some((dn, display)) = &self.x500 {
+            props.put(0x3002, Value::Text("EX".into()));
+            props.put(0x3003, Value::Text(dn.clone()));
+            props.put(0x3900, Value::Int(u32::from(*display)));
+            if props.value(0x0fff0102, true).is_none() {
+                props.put(
+                    0x0fff,
+                    Value::Binary(super::identifiers::directory_entry(
+                        dn,
+                        u32::from(*display),
+                    )?),
+                );
+            }
+            props.put(
+                0x300b,
+                Value::Binary(format!("EX:{}\0", dn.to_ascii_uppercase()).into_bytes()),
+            );
+        } else {
+            props.put(0x3002, Value::Text("SMTP".into()));
+            props.put(0x3003, Value::Text(self.email.clone()));
+            props.put(0x3900, Value::Int(0));
+            if props.value(0x0fff0102, true).is_none() {
+                props.put(
+                    0x0fff,
+                    Value::Binary(super::senders::one_off(&self.name, &self.email)?),
+                );
+            }
+            props.put(
+                0x300b,
+                Value::Binary(format!("SMTP:{}\0", self.email.to_ascii_uppercase()).into_bytes()),
+            );
+        }
+        if let Some(simple) = &self.simple {
+            props.put(0x39ff, Value::Text(simple.clone()));
+        }
+        Ok(props)
+    }
     fn smtp(id: u32, kind: u8, email: &str, name: &str) -> Self {
         Self {
             id,

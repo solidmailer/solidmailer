@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     os::unix::fs::{FileExt, PermissionsExt},
     sync::{Arc, Mutex, Weak},
 };
@@ -40,7 +40,7 @@ impl Default for Budgets {
     }
 }
 impl Budgets {
-    fn admit(&self, owner: Uuid) -> Result<Admission> {
+    pub(super) fn admit(&self, owner: Uuid) -> Result<Admission> {
         let mut owners = self.owners.lock().map_err(|_| CoreError::RateLimited)?;
         owners.retain(|_, entry| entry.strong_count() > 0);
         let id = owner;
@@ -82,7 +82,7 @@ impl Budgets {
         })
     }
 }
-struct Admission {
+pub(super) struct Admission {
     global: OwnedSemaphorePermit,
     own: OwnedSemaphorePermit,
     global_bytes: Arc<Semaphore>,
@@ -93,7 +93,7 @@ struct Admission {
 impl Admission {
     // All filesystem operations run in the owned blocking task, including
     // creation on a filesystem that could stall before the first write.
-    fn file(self, directory: &std::path::Path) -> Result<Staging> {
+    pub(super) fn file(self, directory: &std::path::Path) -> Result<Staging> {
         // Explicit creation permissions are required: anonymous O_TMPFILE
         // creation can otherwise inherit 0666 masked only by the process umask.
         let file = tempfile::Builder::new()
@@ -120,7 +120,7 @@ impl Budgets {
     }
 }
 
-struct Staging {
+pub(super) struct Staging {
     file: File,
     length: usize,
     checked: usize,
@@ -176,7 +176,7 @@ impl Write for Staging {
     }
 }
 impl Staging {
-    fn finish(mut self) -> Buffer {
+    pub(super) fn finish(mut self) -> Buffer {
         if let Some(extra) = self.global.split(self.global.num_permits() - self.length) {
             drop(extra);
         }
@@ -204,6 +204,22 @@ pub(super) struct Buffer {
     _global_file: OwnedSemaphorePermit,
     _owner_file: OwnedSemaphorePermit,
     global_bytes: Arc<Semaphore>,
+}
+struct BufferReader<'a> {
+    data: &'a Buffer,
+    position: u64,
+}
+impl Read for BufferReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self
+            .data
+            .length
+            .saturating_sub(self.position)
+            .min(bytes.len() as u64) as usize;
+        let count = self.data.file.read_at(&mut bytes[..count], self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
 }
 
 pub(super) enum Data {
@@ -696,6 +712,14 @@ impl Editable {
     }
 }
 impl Buffer {
+    /// Positional reads do not share or mutate the file descriptor's cursor.
+    /// Callers must keep their CPU/transfer admission in the blocking worker.
+    pub fn reader(&self) -> impl Read + '_ {
+        BufferReader {
+            data: self,
+            position: 0,
+        }
+    }
     pub async fn duplicate(
         self: &Arc<Self>,
         app: &App,
@@ -747,6 +771,53 @@ impl Buffer {
         })
         .await?
     }
+    /// Find a legal lexical cut using a separately admitted on-disk atom index.
+    pub async fn read_fx(
+        self: &Arc<Self>,
+        app: &App,
+        index: Arc<Self>,
+        offset: u64,
+        count: usize,
+    ) -> Result<Vec<u8>> {
+        ensure!(count <= super::properties::ROW_LIMIT, CoreError::Quota);
+        let cpu = app.cpu_permit()?;
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let _cpu = cpu;
+            ensure!(index.length % 16 == 0, "invalid FastTransfer atom index");
+            let mut end = offset.saturating_add(count as u64).min(data.length);
+            let mut low = 0;
+            let mut high = index.length / 16;
+            let mut atom = [0u8; 16];
+            while low < high {
+                let middle = low + (high - low) / 2;
+                index.file.read_exact_at(&mut atom, middle * 16)?;
+                let start = u64::from_le_bytes(atom[..8].try_into().unwrap());
+                if start < end {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            if low > 0 {
+                index.file.read_exact_at(&mut atom, (low - 1) * 16)?;
+                let start = u64::from_le_bytes(atom[..8].try_into().unwrap());
+                let stop = u64::from_le_bytes(atom[8..].try_into().unwrap());
+                ensure!(
+                    start < stop && stop <= data.length,
+                    "invalid FastTransfer atom"
+                );
+                if end < stop {
+                    end = start;
+                }
+            }
+            ensure!(end >= offset, "FastTransfer position lies inside an atom");
+            let mut bytes = vec![0u8; (end - offset) as usize];
+            data.file.read_exact_at(&mut bytes, offset)?;
+            Ok(bytes)
+        })
+        .await?
+    }
     pub async fn read(self: &Arc<Self>, app: &App, offset: u64, count: usize) -> Result<Vec<u8>> {
         ensure!(count <= super::properties::ROW_LIMIT, CoreError::Quota);
         let cpu = app.cpu_permit()?;
@@ -768,7 +839,7 @@ impl Buffer {
         .await?
     }
 }
-fn stream_error(error: io::Error) -> anyhow::Error {
+pub(super) fn stream_error(error: io::Error) -> anyhow::Error {
     match error.kind() {
         io::ErrorKind::WouldBlock => CoreError::RateLimited.into(),
         io::ErrorKind::FileTooLarge => CoreError::Quota.into(),

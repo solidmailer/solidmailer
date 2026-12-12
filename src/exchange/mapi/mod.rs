@@ -4,6 +4,8 @@ mod attachment_state;
 mod attachments;
 mod editors;
 mod embedded;
+mod fast_transfer;
+mod fx_wire;
 mod identifiers;
 mod messages;
 mod notifications;

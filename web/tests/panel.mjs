@@ -23,7 +23,14 @@ const errors = [];
 const external = [];
 const pendingJmap = new Set();
 const jmapResults = [];
+const downloadResults = [];
 page.on('response', async (response) => {
+  if (new URL(response.url()).pathname.startsWith('/jmap/download/')) {
+    downloadResults.push({
+      status: response.status(),
+      length: response.headers()['content-length'],
+    });
+  }
   if (response.url() !== `${base}/jmap`) return;
   const result = {
     methods: response
@@ -42,7 +49,12 @@ page.on('request', (request) => {
   if (request.url() === `${base}/jmap` && request.method() === 'POST') pendingJmap.add(request);
 });
 page.on('requestfinished', (request) => pendingJmap.delete(request));
-page.on('requestfailed', (request) => pendingJmap.delete(request));
+page.on('requestfailed', (request) => {
+  pendingJmap.delete(request);
+  if (new URL(request.url()).pathname.startsWith('/jmap/download/')) {
+    downloadResults.push({ failure: request.failure()?.errorText });
+  }
+});
 let holdMailboxReload = false;
 let releaseMailboxReload;
 let rejectedMailboxReloads = 0;
@@ -232,7 +244,17 @@ try {
   await page.getByRole('link', { name: /tiny.bin/ }).click();
   const downloaded = await downloadEvent;
   const downloadedPath = path.join(artifacts, 'tiny.bin');
-  await downloaded.saveAs(downloadedPath);
+  try {
+    await downloaded.saveAs(downloadedPath);
+  } catch (error) {
+    const probe = await context.request.get(downloaded.url()).catch(() => undefined);
+    downloadResults.push({
+      downloadFailure: await downloaded.failure(),
+      probeStatus: probe?.status(),
+      probeLength: probe ? (await probe.body()).length : undefined,
+    });
+    throw error;
+  }
   assert.deepEqual(await fs.readFile(downloadedPath), Buffer.from([0, 1, 2, 255]));
   assert.equal(external.length, 0, 'Unexpected external network request');
   // Fixture imports bypass the UI's bounded request queue. Leave the mail
@@ -357,6 +379,7 @@ try {
     'Browser setup, administration, draft, delivery, attachment, isolation, hostile HTML, tracking and mobile checks passed.',
   );
 } catch (error) {
+  console.error('Download results:', downloadResults);
   console.error('Recent JMAP results:', jmapResults.slice(-20));
   console.error(
     'Outstanding JMAP methods:',
