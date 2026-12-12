@@ -190,6 +190,52 @@ impl Collector {
             current.values[index] = value;
         }
     }
+    pub async fn delete(&self, app: &App, user: &User, flags: u8, keys: &[Vec<u8>]) -> Result<()> {
+        ensure!(flags & !3 == 0, Failure(0x80070057));
+        ensure!(self.contents == (flags & 1 == 0), Failure(0x80040108));
+        // Hierarchy deletions and retained soft deletions need their own
+        // storage semantics; never silently perform a hard deletion instead.
+        ensure!(self.contents && flags & 2 != 0, Failure(0x80040102));
+        ensure!(keys.len() <= 4096, Failure(0x80070057));
+        let mut requested = std::collections::BTreeSet::new();
+        for key in keys {
+            requested.insert(gid(user, key)?);
+        }
+        self.start();
+        let _memory = self.memory.reserve(requested.len() * 128 + 8192)?;
+        let mut connection = SavingConnection {
+            connection: Some(app.pool.acquire().await?),
+            complete: false,
+        };
+        let mut tx = connection
+            .connection
+            .as_mut()
+            .expect("collector connection")
+            .begin()
+            .await?;
+        replicas::lock(&mut tx, user).await?;
+        let mailbox = messages::mailbox(&mut tx, user.id, self.folder)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let keys = requested.into_iter().collect::<Vec<_>>();
+        let wrong: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM exchange_objects WHERE owner_id=$1 AND id=ANY($2) AND NOT deleted AND kind<>'message')")
+            .bind(user.id).bind(&keys).fetch_one(&mut *tx).await?;
+        ensure!(!wrong, Failure(0x80070057));
+        let rows: Vec<(i64,Uuid)> = sqlx::query_as("SELECT mapi_id,message_id FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 AND mapi_id=ANY($3)")
+            .bind(user.id).bind(mailbox).bind(&keys).fetch_all(&mut *tx).await?;
+        // The global one-use ledger already prevents deleted IDs from being
+        // imported again. Hint storage must not impose a new limit on deleting
+        // ordinary mail. Subtraction ignores unallocated future counters.
+        replicas::discard(&mut tx, user, &keys).await?;
+        let messages = rows.iter().map(|row| row.1).collect::<Vec<_>>();
+        let seq = core::unlink_tx(&mut tx, user.id, mailbox, &messages).await?;
+        tx.commit().await?;
+        connection.complete = true;
+        if seq != 0 {
+            app.notify(user.id, seq, "Email");
+        }
+        Ok(())
+    }
     pub async fn read(&self, app: &App, user: &User, changes: &[(Vec<u8>, bool)]) -> Result<()> {
         ensure!(self.contents, Failure(0x80040108));
         ensure!(

@@ -182,6 +182,29 @@ pub(super) async fn claim(
     Ok(())
 }
 
+/// Explicit object deletions consume any still-free allocated IDs permanently.
+/// This differs from a merely folder-local RopSetLocalReplicaMidsetDeleted
+/// hint. Subtraction cannot poison IDs that have not yet been allocated.
+pub(super) async fn discard(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &User,
+    counters: &[i64],
+) -> Result<()> {
+    if counters.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        counters.len() <= 4096 && counters.iter().all(|id| (1..=MAX_COUNTER).contains(id)),
+        Failure(0x80070057)
+    );
+    let allowed: bool = sqlx::query_scalar("WITH removed AS (SELECT range_agg(int8range(id,id+1,'[)')) ids FROM unnest($3::bigint[]) AS requested(id)) SELECT COALESCE((SELECT sm_mapi_id_ranges_valid(c.free_ids-r.ids) FROM mapi_client_ids c CROSS JOIN removed r WHERE c.owner_id=$1 AND c.replica_id=$2),true)")
+        .bind(user.id).bind(user.sync_id).bind(counters).fetch_one(&mut **tx).await?;
+    ensure!(allowed, CoreError::Quota);
+    sqlx::query("WITH removed AS (SELECT range_agg(int8range(id,id+1,'[)')) ids FROM unnest($3::bigint[]) AS requested(id)) UPDATE mapi_client_ids c SET free_ids=c.free_ids-r.ids FROM removed r WHERE c.owner_id=$1 AND c.replica_id=$2")
+        .bind(user.id).bind(user.sync_id).bind(counters).execute(&mut **tx).await?;
+    Ok(())
+}
+
 pub(super) async fn lock(tx: &mut Transaction<'_, Postgres>, user: &User) -> Result<()> {
     core::lock_owner(tx, user.id).await?;
     let replica: Uuid =

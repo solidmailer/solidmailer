@@ -38,6 +38,10 @@ fn failure_code(error: &anyhow::Error) -> u32 {
     }
 }
 enum Operation {
+    ImportDeletes {
+        flags: u8,
+        keys: Option<Vec<Vec<u8>>>,
+    },
     ImportHierarchy {
         hierarchy: Vec<(u32, properties::Input)>,
         values: Vec<(u32, properties::Input)>,
@@ -293,6 +297,7 @@ impl Request {
             Operation::FastTransfer { .. }
             | Operation::Collector { .. }
             | Operation::ImportRead { .. }
+            | Operation::ImportDeletes { .. }
             | Operation::DeletedIds { .. }
             | Operation::CopyMessages { .. }
             | Operation::Synchronization { .. }
@@ -478,6 +483,29 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
             }
             0x7b => Operation::State,
             0x7f => Operation::ReserveIds { count: rops.u32()? },
+            0x74 => {
+                let flags = rops.byte()?;
+                let count = rops.u16()? as usize;
+                ensure!(count <= 256, Fault(9));
+                let mut keys = None;
+                for _ in 0..count {
+                    let tag = rops.u32()?;
+                    if tag == 0x00001102 {
+                        let length = rops.u32()? as usize;
+                        ensure!(length <= 4096, Fault(9));
+                        let mut values = Vec::with_capacity(length);
+                        for _ in 0..length {
+                            values.push(rops.binary16(65535)?.to_vec());
+                        }
+                        if count == 1 {
+                            keys = Some(values);
+                        }
+                    } else {
+                        properties::input(&mut rops, tag as u16)?;
+                    }
+                }
+                Operation::ImportDeletes { flags, keys }
+            }
             0x93 => Operation::DeletedIds {
                 declaration: replicas::Deleted::read(rops.binary16(65535)?)?,
             },
@@ -1292,6 +1320,21 @@ async fn single(
             };
             let upload = sync.lock().await.upload()?;
             upload.read(app, user, changes).await?;
+        }
+        Operation::ImportDeletes { flags, keys } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            let upload = sync.lock().await.upload()?;
+            upload
+                .delete(
+                    app,
+                    user,
+                    *flags,
+                    keys.as_deref().ok_or(Failure(0x80070057))?,
+                )
+                .await?;
         }
         Operation::ReserveIds { count } => {
             ensure!(

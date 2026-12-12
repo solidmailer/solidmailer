@@ -2402,6 +2402,12 @@ async fn native_unused_ids_are_scoped_durable_and_cannot_resurrect_through_open_
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies atomic native hard deletes, shared labels and pending-upload fences over TLS"]
+async fn native_hard_deletes_preserve_other_labels_and_reject_partial_batches() {
+    exchange_clients_mode(1, "hard-deletes").await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies the imported-history reader boundary against live leases and lost backends"]
 async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old_pools() {
     let fixture = Fixture::new().await;
@@ -2775,6 +2781,14 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         .await
         .unwrap();
         assert!(free);
+    }
+    if mode == "hard-deletes" {
+        let safe: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM mapi_folder_holes h CROSS JOIN LATERAL unnest(h.ranges) r WHERE h.owner_id=$1 AND upper(r)>(SELECT max(upper(i)) FROM mapi_client_ids c CROSS JOIN LATERAL unnest(c.issued_ids) i WHERE c.owner_id=$1))")
+            .bind(admin.id).fetch_one(&app.pool).await.unwrap();
+        assert!(
+            safe,
+            "an unallocated future deletion poisoned the ID namespace"
+        );
     }
     if mode == "table-budget" {
         assert_eq!(

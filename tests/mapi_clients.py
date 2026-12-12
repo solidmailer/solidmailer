@@ -135,6 +135,9 @@ def run(port, fixture, tls, mode=None):
         elif mode == "replica-holes":
             import mapi_replica_holes
             mapi_replica_holes.run(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "hard-deletes":
+            import mapi_hard_deletes
+            mapi_hard_deletes.run(port, fixture, tls, Client, paths[0], connect, logon)
         elif mode == "collector-read":
             import mapi_collector
             mapi_collector.run(port, fixture, tls, Client, paths[0], connect, logon)

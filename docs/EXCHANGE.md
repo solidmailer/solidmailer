@@ -189,6 +189,17 @@ store. Unsaved changes remain private to their handle. Saving preserves each
 MAPI folder-view ID and any existing EWS public identity while replacing the
 native Email and IMAP UID. Conflicting content edits fail unless the client
 requests a force save; an unrelated read-state update does not cause a conflict.
+Native contents collectors can import hard deletions of normal mail through
+RopSynchronizationImportDeletes. A batch validates all source keys and its
+free-ID ledger budget before committing. It removes only the target folder's
+membership, preserving other labels and immutable content. Unknown allocated IDs
+are permanently consumed, so pending uploads cannot
+restore a deleted object or reuse its identity elsewhere. Unallocated future
+counters are ignored. The unused-ID hint budget does not limit mail deletions.
+Deleting objects does not acknowledge content or read changes; clients maintain
+their own download Given state.
+Retained soft deletions, hierarchy deletions and associated-message deletion
+remain release work; a soft request is never converted into a hard deletion.
 The current writable properties include subject, plain/HTML bodies, message
 class, body codepage and read/draft flags. Saved HTML is normalized to UTF-8.
 A clean save advances LocalCommitTime without changing the content version or
