@@ -1093,6 +1093,9 @@ impl App {
                     .bind(target).bind(target_id).bind(uid).bind(flags).bind(latest).execute(&mut *tx).await?;
                 uid
             };
+            if !move_messages {
+                copy_exchange_metadata(&mut tx, owner, *id, target_id).await?;
+            }
             if move_messages {
                 sqlx::query("DELETE FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2")
                     .bind(source)
@@ -1202,6 +1205,7 @@ pub fn is_quota(error: &anyhow::Error) -> bool {
                         | "sm_limit_dav_properties"
                         | "sm_limit_exchange"
                         | "sm_limit_exchange_properties"
+                        | "sm_limit_exchange_property_size"
                         | "sm_limit_embedded"
                 )
             })
@@ -1270,6 +1274,18 @@ async fn record_change(
     Ok(seq)
 }
 
+/// A copied message receives a new public identity but retains collaboration
+/// fields belonging to the same account, including native recipient rows.
+pub(crate) async fn copy_exchange_metadata(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    source: Uuid,
+    target: Uuid,
+) -> Result<()> {
+    sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT n.owner_id,'message',n.id,n.id,n.change_seq,x.properties FROM messages n JOIN exchange_objects x ON x.owner_id=n.owner_id AND x.kind='message' AND x.source_id=$2 AND NOT x.deleted WHERE n.owner_id=$1 AND n.id=$3 AND x.properties<>'{}'::jsonb ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=EXCLUDED.properties")
+        .bind(owner).bind(source).bind(target).execute(&mut **tx).await?;
+    Ok(())
+}
 pub(crate) async fn thread_changed(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,

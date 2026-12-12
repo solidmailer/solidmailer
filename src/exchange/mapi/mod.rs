@@ -7,6 +7,7 @@ mod messages;
 mod progress;
 mod properties;
 mod read_flags;
+mod recipients;
 mod rop;
 mod rpc;
 mod session;

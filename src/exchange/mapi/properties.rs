@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 pub(super) const ROW_LIMIT: usize = 32768;
 pub(super) const NOT_FOUND: u32 = 0x8004010f;
 const TOO_LARGE: u32 = 0x8007000e;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) enum Value {
     Int(u32),
     Long(u64),

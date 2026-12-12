@@ -382,17 +382,29 @@ def run(port, fixture, tls):
     assert (prefix or "") + (normalized or "") == "Re: Native café 📨"
     assert reader.integer(2) == 3 and reader.integer(2) == 0
 
-    def recipient_rows(reader, count, read=False):
+    def recipient_rows(reader, count, read=False, columns=(), details=False):
         recipients = []
         for index in range(count):
             row_id = reader.integer(4) if read else index
             kind, cpid, reserved, length = reader.integer(1), reader.integer(2), reader.integer(2), reader.integer(2)
             assert cpid == 1252 and reserved == 0
             row = PropertyReader(reader.take(length))
-            assert row.integer(2) == 0x025b
+            flags = row.integer(2)
+            assert flags & 7 in (1, 3) and flags & 0x218 == 0x218
+            directory = None
+            if flags & 7 == 1:
+                assert row.integer(1) == 0
+                row.integer(1)
+                directory = row.property(0x1e)
             email, name = row.property(0x1f), row.property(0x1f)
-            assert row.integer(2) == 0 and row.integer(1) == 0 and row.offset == len(row.value)
-            recipients.append((row_id, kind, email, name))
+            simple = row.property(0x1f) if flags & 0x400 else None
+            transmittable = row.property(0x1f) if flags & 0x20 else None
+            assert row.integer(2) == len(columns)
+            extra = dict(zip(columns, row.row(columns)))
+            assert row.offset == len(row.value)
+            row_id = extra.get(0x30000003, row_id)
+            recipient = (row_id, kind, email, name)
+            recipients.append(recipient + (extra, directory, simple, transmittable) if details else recipient)
         assert reader.offset == len(reader.value)
         return recipients
 
@@ -711,6 +723,23 @@ def run(port, fixture, tls):
     drafts_fid = by_name["Drafts"][1]
     _, _, opened_drafts = mail.rops(b"\2\0\0\1" + struct.pack("<Q", drafts_fid) + b"\0", [store, 0xffffffff])
     drafts_handle = opened_drafts[1]
+    draft_mailbox_id = next(box["id"] for box in jmap("Mailbox/get", {})["list"] if box.get("role") == "drafts")
+    def native_ews_id(email_id):
+        return base64.b64encode(b"SMV1" + uuid.UUID(fixture["owner"]).bytes + uuid.UUID(email_id).bytes + uuid.UUID(draft_mailbox_id).bytes).decode()
+
+    def find_draft_mid(subject):
+        _, _, handles = mail.rops(b"\5\0\0\1\0", [drafts_handle, 0xffffffff])
+        handle = handles[1]
+        tags = [0x674a0014, 0x0037001f]
+        mail.rops(b"\x12\0\0\0" + struct.pack("<HII", 2, *tags), [handle])
+        _, response, _ = mail.rops(b"\x15\0\0\0\1" + struct.pack("<H", 100), [handle])
+        assert response[:6] == b"\x15\0" + b"\0" * 4
+        reader = PropertyReader(response[6:])
+        reader.integer(1)
+        rows = [reader.row(tags) for _ in range(reader.integer(2))]
+        assert reader.offset == len(reader.value)
+        mail.rops(b"\1\0\0", [handle])
+        return next(row[0] for row in rows if row[1] == subject)
     create_request = b"\6\0\0\1" + struct.pack("<HQB", 0x0fff, drafts_fid, 0)
     assert mail.rops(create_request, [store, 0xffffffff], maximum=32)[0] == 0x47d
     _, created_draft, draft_handles = mail.rops(create_request, [store, 0xffffffff])
@@ -728,6 +757,65 @@ def run(port, fixture, tls):
     def save_draft(handle, flags=2):
         return mail.rops(b"\x0c\0\0\1" + bytes([flags]), [drafts_handle, handle])
 
+    def modify_recipients(handle, rows, columns=(), maximum=262144):
+        request = b"\x0e\0\0" + struct.pack("<H", len(columns)) + b"".join(struct.pack("<I", tag) for tag in columns)
+        request += struct.pack("<H", len(rows))
+        for row_id, kind, value in rows:
+            value = value or b""
+            request += struct.pack("<IBH", row_id, kind, len(value)) + value
+        return mail.rops(request, [handle], maximum)
+
+    def smtp_recipient(email, name, extra=()):
+        return struct.pack("<H", 0x025b) + (email + "\0" + name + "\0").encode("utf-16le") + struct.pack("<H", len(extra)) + b"\0" + b"".join(extra)
+
+    def read_native_recipients(handle, start=0, columns=(), details=False):
+        _, response, _ = mail.rops(b"\x0f\0\0" + struct.pack("<IH", start, 0), [handle])
+        assert response[:6] == b"\x0f\0" + b"\0" * 4, response
+        reader = PropertyReader(response[6:])
+        return recipient_rows(reader, reader.integer(1), read=True, columns=columns, details=details)
+
+    def reload_message(handle):
+        _, response, _ = mail.rops(b"\x10\0\0\0\0", [handle])
+        assert response[:7] == b"\x10\0" + b"\0" * 5, response
+        reader = PropertyReader(response[7:])
+        subject = (typed_string(reader) or "") + (typed_string(reader) or "")
+        total, count = reader.integer(2), reader.integer(2)
+        columns = [reader.integer(4) for _ in range(count)]
+        rows = recipient_rows(reader, reader.integer(1), columns=columns, details=True)
+        assert len(rows) == total
+        return subject, columns, rows
+
+    recipient_columns = [0x39fe001f, 0x0ffe0003, 0x5fff0003, 0x5ff70102]
+    recipient_binary = b"one-off\0\xa1\xff"
+    def recipient_extra(email):
+        return [(email + "\0").encode("utf-16le"), struct.pack("<I", 6), struct.pack("<I", 0), struct.pack("<H", len(recipient_binary)) + recipient_binary]
+    # X500 uses the server's Connect address prefix plus a suffix. Its ANSI
+    # display fields and independent Unicode columns use their declared types.
+    address_prefix = dn[:-32]
+    directory_row = struct.pack("<HBB", 0x0551, len(address_prefix), 0) + dn[-32:].encode() + b"\0"
+    directory_row += "Directory café\0Directory\0".encode("cp1252") + struct.pack("<H", 4) + b"\0" + b"".join(recipient_extra("ignored@example.test"))
+    requested_recipients = [(7, 1, smtp_recipient("alice@example.test", "Alice 📨", recipient_extra("alice@example.test"))),
+                            (42, 2, directory_row), (90, 3, smtp_recipient("hidden@example.test", "Hidden")),
+                            (133, 1, smtp_recipient("MixedLocal@recipient.test", "Case"))]
+    expected_recipients = [(7, 1, "alice@example.test", "Alice 📨"), (42, 2, fixture["email"], "Directory café"),
+                           (90, 3, "hidden@example.test", "Hidden"), (133, 1, "MixedLocal@recipient.test", "Case")]
+    assert modify_recipients(draft_handle, requested_recipients, recipient_columns)[1] == b"\x0e\0" + b"\0" * 4
+    assert read_native_recipients(draft_handle) == expected_recipients
+    assert modify_recipients(draft_handle, [(7, 1, smtp_recipient("wrong@example.test", "Wrong"))], maximum=19)[0] == 0x47d
+    assert read_native_recipients(draft_handle) == expected_recipients, "short reply partially changed recipients"
+    _, short_reload, _ = mail.rops(b"\x10\0\0\0\0", [draft_handle], maximum=30)
+    assert struct.unpack_from("<I", short_reload, 2)[0] == 0x47d
+    assert read_native_recipients(draft_handle) == expected_recipients, "failed reload changed the negotiated columns"
+    _, cached_columns, cached_recipients = reload_message(draft_handle)
+    assert [row[:4] for row in cached_recipients] == expected_recipients
+    assert set(cached_columns) == set(recipient_columns + [0x30000003])
+    assert cached_recipients[0][4][0x5ff70102] == recipient_binary
+    assert cached_recipients[1][4][0x39fe001f] == fixture["email"] and cached_recipients[1][5:7] == (dn, "Directory")
+    assert cached_recipients[2][4][0x39fe001f] == {"error": 0x8004010f}
+    assert read_native_recipients(draft_handle, 42, cached_columns) == expected_recipients[1:]
+    assert struct.unpack_from("<I", mail.rops(b"\x0f\0\0" + struct.pack("<IH", 8, 0), [draft_handle])[1], 2)[0] == 0x8004010f
+    assert get_properties(draft_handle, [0x0e04001f, 0x0e03001f, 0x0e02001f])[0] == ["Alice 📨; Case", "Directory café", "Hidden"]
+
     _, changed, _ = set_properties(draft_handle, [unicode_property(0x0037, "Native unsaved draft"), unicode_property(0x1000, "Draft café 📨 body.")])
     assert changed == b"\x0a\0" + b"\0" * 6, changed
     assert get_properties(draft_handle, [0x0037001f, 0x1000001f])[0] == ["Native unsaved draft", "Draft café 📨 body."]
@@ -741,11 +829,53 @@ def run(port, fixture, tls):
     _, saved, _ = save_draft(draft_handle)
     assert saved == b"\x0c\0" + b"\0" * 4 + b"\1" + struct.pack("<Q", draft_mid), saved
     first_saved_id, = jmap("Email/query", {"filter": {"subject": "Native unsaved draft"}})["ids"]
-    first_saved = jmap("Email/get", {"ids": [first_saved_id], "properties": ["keywords", "textBody", "bodyValues"], "fetchAllBodyValues": True})["list"][0]
+    first_saved = jmap("Email/get", {"ids": [first_saved_id], "properties": ["keywords", "textBody", "bodyValues", "to", "cc", "bcc"], "fetchAllBodyValues": True})["list"][0]
     assert first_saved["keywords"]["$draft"] is True
     assert any(body["value"].rstrip("\r\n") == "Draft café 📨 body." for body in first_saved["bodyValues"].values())
+    assert [row["email"] for row in first_saved["to"]] == ["alice@example.test", "MixedLocal@recipient.test"]
+    assert first_saved["cc"][0]["email"] == fixture["email"] and first_saved["bcc"][0]["email"] == "hidden@example.test"
+    assert read_native_recipients(draft_handle, columns=cached_columns) == expected_recipients
+    # A malformed later recipient row must be rejected before an earlier
+    # ModifyRecipients + Save pair can make a persistent change.
+    malformed_recipient = Client(paths[0])
+    assert malformed_recipient.call("Connect", connect)[0] == 0
+    _, _, malformed_store = malformed_recipient.rops(logon, [0xffffffff])
+    _, _, malformed_folder = malformed_recipient.rops(b"\2\0\0\1" + struct.pack("<Q", drafts_fid) + b"\0", [malformed_store[0], 0xffffffff])
+    _, _, malformed_message = open_message(malformed_recipient, malformed_store[0], drafts_fid, draft_mid, mode=1)
+    changed_row = smtp_recipient("wrong@example.test", "Must not persist")
+    operations = b"\x0e\0\1" + struct.pack("<HHIBH", 0, 1, 7, 1, len(changed_row)) + changed_row
+    operations += b"\x0c\0\0\1\2" + b"\x0e\0\1" + struct.pack("<HHIBH", 0, 1, 7, 1, 8) + b"\x5b\2"
+    data = struct.pack("<H", len(operations) + 2) + operations + struct.pack("<II", malformed_folder[1], malformed_message[1])
+    packet = struct.pack("<HHHH", 0, 4, len(data), len(data)) + data
+    assert malformed_recipient.call("Execute", struct.pack("<II", 0, len(packet)) + packet + struct.pack("<II", 262144, 0))[0] == 12
+    assert malformed_recipient.call("PING")[0] == 15
+    assert jmap("Email/get", {"ids": [first_saved_id], "properties": ["id"]})["list"][0]["id"] == first_saved_id
+    assert read_native_recipients(draft_handle, columns=cached_columns) == expected_recipients
+    draft_ews_id = native_ews_id(first_saved_id)
+    soap("UpdateItem", '<m:ItemChanges><t:ItemChange><t:ItemId Id=' + quoteattr(draft_ews_id) + '/><t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Subject"/><t:Message><t:Subject>Native unsaved draft</t:Subject></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>', 'ConflictResolution="AlwaysOverwrite" MessageDisposition="SaveOnly"')
+    assert jmap("Email/get", {"ids": [first_saved_id], "properties": ["id"]})["notFound"] == [first_saved_id]
+    first_saved_id, = jmap("Email/query", {"filter": {"subject": "Native unsaved draft"}})["ids"]
+    mail.rops(b"\1\0\0", [draft_handle])
+    _, _, refreshed_draft = open_message(mail, store, drafts_fid, draft_mid, mode=1)
+    draft_handle = refreshed_draft[1]
+    _, _, preserved_recipients = reload_message(draft_handle)
+    assert [row[:4] for row in preserved_recipients] == expected_recipients
+    assert preserved_recipients[0][4][0x5ff70102] == recipient_binary, "EWS MIME replacement lost native recipient columns"
+    copied = soap("CopyItem", '<m:ToFolderId><t:DistinguishedFolderId Id="drafts"/></m:ToFolderId><m:ItemIds><t:ItemId Id=' + quoteattr(draft_ews_id) + '/></m:ItemIds>')
+    copied_ews_id = copied.find(".//t:Message/t:ItemId", namespaces).attrib["Id"]
+    soap("UpdateItem", '<m:ItemChanges><t:ItemChange><t:ItemId Id=' + quoteattr(copied_ews_id) + '/><t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Subject"/><t:Message><t:Subject>Copied native recipients</t:Subject></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>', 'ConflictResolution="AlwaysOverwrite" MessageDisposition="SaveOnly"')
+    copied_mid = find_draft_mid("Copied native recipients")
+    _, _, copied_handles = open_message(mail, store, drafts_fid, copied_mid)
+    _, copied_columns, copied_rows = reload_message(copied_handles[1])
+    assert copied_columns == cached_columns and copied_rows == preserved_recipients, "copying lost native recipient metadata"
+    mail.rops(b"\1\0\0", [copied_handles[1]])
+    copied_email, = jmap("Email/query", {"filter": {"subject": "Copied native recipients"}})["ids"]
+    assert jmap("Email/set", {"destroy": [copied_email]})["destroyed"] == [copied_email]
     _, _, other_draft = open_message(mail, store, drafts_fid, draft_mid, mode=1)
     other_handle = other_draft[1]
+    assert read_native_recipients(other_handle, columns=cached_columns) == expected_recipients, "saving/reopening renumbered recipients"
+    assert modify_recipients(other_handle, [(7, 1, smtp_recipient("alice@example.test", "Force Alice", recipient_extra("alice@example.test"))), (42, 0, None)], recipient_columns)[1] == b"\x0e\0" + b"\0" * 4
+    assert read_native_recipients(draft_handle, columns=cached_columns) == expected_recipients, "private recipient edit leaked between handles"
     assert set_properties(other_handle, [unicode_property(0x0037, "Native forced draft")])[1] == b"\x0a\0" + b"\0" * 6
     assert get_properties(other_handle, [0x0037001f])[0] == ["Native forced draft"]
     assert get_properties(draft_handle, [0x0037001f])[0] == ["Native unsaved draft"], "uncommitted change leaked between handles"
@@ -756,7 +886,7 @@ def run(port, fixture, tls):
     _, html_created, html_drafts = mail.rops(create_request, [store, 0xffffffff])
     html_draft = html_drafts[1]
     assert mail.rops(b"\x52\0\0", [html_draft])[1] == b"\x52\0" + b"\0" * 6
-    assert mail.rops(b"\x0f\0\0" + struct.pack("<IH", 0, 0), [html_draft])[1] == b"\x0f\0" + b"\0" * 5
+    assert struct.unpack_from("<I", mail.rops(b"\x0f\0\0" + struct.pack("<IH", 0, 0), [html_draft])[1], 2)[0] == 0x8004010f
     _, empty_result, empty_handles = mail.rops(b"\x21\0\0\1\x40", [html_draft, 0xffffffff])
     assert empty_result == b"\x21\1" + b"\0" * 4
     empty_table = empty_handles[1]
@@ -774,15 +904,61 @@ def run(port, fixture, tls):
     stream, length = open_stream(html_draft, 0x10130102)
     assert all_stream(stream, length) == html_pending
     mail.rops(b"\1\0\0", [stream])
-    assert save_draft(html_draft, 1)[1][:6] == b"\x0c\0" + b"\0" * 4
+    assert modify_recipients(html_draft, [(17, 1, smtp_recipient("alice@example.test", "Alice"))])[1] == b"\x0e\0" + b"\0" * 4
+    assert save_draft(html_draft, 2)[1][:6] == b"\x0c\0" + b"\0" * 4
     assert get_properties(html_draft, [0x3fde0003])[0] == [65001]
     stream, length = open_stream(html_draft, 0x10130102)
     assert "HTML café body." in all_stream(stream, length).decode('utf-8')
     mail.rops(b"\1\0\0", [stream])
+    html_mid = struct.unpack_from("<Q", html_created, 7)[0]
+    _, _, html_readonly = open_message(mail, store, drafts_fid, html_mid)
+    assert mail.rops(b"\x0d\0\0" + struct.pack("<I", 0xdeadbeef), [html_draft])[1] == b"\x0d\0" + b"\0" * 4
+    assert get_properties(html_draft, [0x0e04001f])[0] == [""] and get_properties(html_readonly[1], [0x0e04001f])[0] == ["Alice"]
+    assert struct.unpack_from("<I", mail.rops(b"\x0f\0\0" + struct.pack("<IH", 0, 0), [html_draft])[1], 2)[0] == 0x8004010f
+    assert save_draft(html_draft, 1)[1][:6] == b"\x0c\0" + b"\0" * 4
+    assert get_properties(html_readonly[1], [0x0e04001f])[0] == [""]
+    assert struct.unpack_from("<I", mail.rops(b"\x0d\0\0" + b"\0" * 4, [html_readonly[1]])[1], 2)[0] == 0x80070005
+    mail.rops(b"\1\0\0", [html_readonly[1]])
     html_draft_id, = jmap("Email/query", {"filter": {"subject": "Native café HTML draft"}})["ids"]
     assert jmap("Email/set", {"destroy": [html_draft_id]})["destroyed"] == [html_draft_id]
     mail.rops(b"\1\0\0", [html_draft])
 
+    # A message exposed through its original EWS identity can subsequently be
+    # replaced by MAPI even when no EWS mapping existed before that edit.
+    _, _, unmapped_handles = mail.rops(create_request, [store, 0xffffffff])
+    unmapped_handle = unmapped_handles[1]
+    assert set_properties(unmapped_handle, [unicode_property(0x0037, "Unmapped native draft")])[1] == b"\x0a\0" + b"\0" * 6
+    save_draft(unmapped_handle)
+    unmapped_email, = jmap("Email/query", {"filter": {"subject": "Unmapped native draft"}})["ids"]
+    old_ews_id = native_ews_id(unmapped_email)
+    soap("GetItem", '<m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id=' + quoteattr(old_ews_id) + '/></m:ItemIds>')
+    set_properties(unmapped_handle, [unicode_property(0x0037, "Mapped native draft")])
+    save_draft(unmapped_handle, 1)
+    checked = soap("GetItem", '<m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id=' + quoteattr(old_ews_id) + '/></m:ItemIds>')
+    assert checked.find(".//t:Subject", namespaces).text == "Mapped native draft"
+    unmapped_email, = jmap("Email/query", {"filter": {"subject": "Mapped native draft"}})["ids"]
+    assert jmap("Email/set", {"destroy": [unmapped_email]})["destroyed"] == [unmapped_email]
+    mail.rops(b"\1\0\0", [unmapped_handle])
+
+    _, _, large_recipients = mail.rops(create_request, [store, 0xffffffff])
+    large_recipient_handle = large_recipients[1]
+    rows = [(index, 1, smtp_recipient(f"r{index}@example.test", "A")) for index in range(1000)]
+    assert modify_recipients(large_recipient_handle, rows)[1] == b"\x0e\0" + b"\0" * 4
+    _, over_recipient_limit, _ = modify_recipients(large_recipient_handle, [(1000, 1, smtp_recipient("excess@example.test", "Excess"))])
+    assert struct.unpack_from("<I", over_recipient_limit, 2)[0] == 0x8004060c
+    received_recipients = []
+    while len(received_recipients) < 1000:
+        received_recipients.extend(read_native_recipients(large_recipient_handle, len(received_recipients)))
+    assert [row[0] for row in received_recipients] == list(range(1000))
+    assert set_properties(large_recipient_handle, [unicode_property(0x0037, "Thousand native recipients")])[1] == b"\x0a\0" + b"\0" * 6
+    save_draft(large_recipient_handle)
+    assert len(read_native_recipients(large_recipient_handle)) == 255
+    large_recipient_email, = jmap("Email/query", {"filter": {"subject": "Thousand native recipients"}})["ids"]
+    assert len(jmap("Email/get", {"ids": [large_recipient_email], "properties": ["to"]})["list"][0]["to"]) == 1000
+    assert jmap("Email/set", {"destroy": [large_recipient_email]})["destroyed"] == [large_recipient_email]
+    mail.rops(b"\1\0\0", [large_recipient_handle])
+
+    assert modify_recipients(draft_handle, [(90, 3, smtp_recipient("hidden@example.test", "Second Hidden")), (200, 2, smtp_recipient("new@example.test", "Fresh Cc"))])[1] == b"\x0e\0" + b"\0" * 4
     assert set_properties(draft_handle, [unicode_property(0x0037, "Native saved draft"), unicode_property(0x1000, "Second draft body.")])[1] == b"\x0a\0" + b"\0" * 6
     stream, length = open_stream(draft_handle, 0x1000001f)
     assert all_stream(stream, length).decode("utf-16le") == "Second draft body.", "stream ignored pending edits"
@@ -793,8 +969,11 @@ def run(port, fixture, tls):
     assert struct.unpack_from("<I", conflict, 2)[0] == 0x80040109, conflict
     assert save_draft(other_handle, 4)[1] == saved
     final_saved_id, = jmap("Email/query", {"filter": {"subject": "Native forced draft"}})["ids"]
-    final_saved = jmap("Email/get", {"ids": [final_saved_id], "properties": ["textBody", "bodyValues"], "fetchAllBodyValues": True})["list"][0]
+    final_saved = jmap("Email/get", {"ids": [final_saved_id], "properties": ["textBody", "bodyValues", "to", "cc", "bcc"], "fetchAllBodyValues": True})["list"][0]
     assert any(body["value"].rstrip("\r\n") == "Second draft body." for body in final_saved["bodyValues"].values()), "force save lost an unrelated edit"
+    assert [row["name"] for row in final_saved["to"]] == ["Force Alice", "Case"]
+    assert [row["email"] for row in final_saved["cc"]] == ["new@example.test"] and final_saved["bcc"][0]["name"] == "Second Hidden", "force save lost unrelated recipient edits"
+    assert [row[0] for row in read_native_recipients(other_handle, columns=cached_columns)] == [7, 90, 133, 200]
     commit_tags = [0x67090040, 0x30080040, 0x65e20102]
     before_commit = get_properties(other_handle, commit_tags)[0]
     assert save_draft(other_handle, 1)[1] == saved

@@ -3,7 +3,7 @@
 use super::{
     attachments, editors, embedded, messages,
     properties::{self, Properties},
-    read_flags, rpc,
+    read_flags, recipients, rpc,
     session::{Context, Fault, Object},
     store, streams, tables, transport,
     wire::{Reader, Writer},
@@ -57,6 +57,10 @@ enum Operation {
         response: u8,
         flags: u8,
     },
+    ChangeRecipients {
+        changes: Option<recipients::Changes>,
+    },
+    Reload,
     Recipients {
         start: u32,
     },
@@ -169,7 +173,7 @@ impl Request {
             Operation::State => 10,
             Operation::Receive { .. } => 15,
             Operation::Open { .. } => 8,
-            Operation::OpenMessage { .. } => 14,
+            Operation::OpenMessage { .. } | Operation::Reload => 14,
             Operation::CreateMessage { .. } | Operation::Save { .. } => 15,
             Operation::SetProperties { values } => 8 + values.len() * 10,
             Operation::OpenEmbedded { .. } => 23,
@@ -196,7 +200,7 @@ impl Request {
             Operation::Rows { .. } => 9,
             Operation::Position => 14,
             Operation::Seek { .. } => 11,
-            Operation::Fraction { .. } => 6,
+            Operation::Fraction { .. } | Operation::ChangeRecipients { .. } => 6,
         }
     }
 }
@@ -274,6 +278,17 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                     response,
                     flags: rops.byte()?,
                 }
+            }
+            0xd => {
+                rops.u32()?;
+                Operation::ChangeRecipients { changes: None }
+            }
+            0xe => Operation::ChangeRecipients {
+                changes: Some(recipients::Changes::parse(&mut rops)?),
+            },
+            0x10 => {
+                ensure!(rops.u16()? == 0, Fault(12));
+                Operation::Reload
             }
             0xf => {
                 let start = rops.u32()?;
@@ -851,7 +866,7 @@ async fn single(
             ensure!(matches!(codepage, 1252 | 65001), Failure(0x80040102));
             let mut tx = app.pool.begin().await?;
             let item = messages::open(&mut tx, user.id, *folder, *message).await?;
-            item.opening(codepage, out)?;
+            let recipient_columns = std::sync::Arc::new(item.opening(codepage, out)?);
             tx.commit().await?;
             handles[*output as usize] = context.allocate(Object::Message {
                 logon: request.logon,
@@ -862,6 +877,7 @@ async fn single(
                 writable: mode & 1 != 0,
                 version: item.change_number,
                 editor: None,
+                recipient_columns,
             })?;
         }
         Operation::CreateMessage {
@@ -901,6 +917,7 @@ async fn single(
             let handle = context.allocate(Object::Draft {
                 logon: request.logon,
                 editor,
+                recipient_columns: std::sync::Arc::new(Vec::new()),
             })?;
             out.byte(1)?;
             out.u64(mid)?;
@@ -958,6 +975,15 @@ async fn single(
             let flags = flags & 7;
             ensure!(matches!(flags, 0 | 1 | 2 | 4), Failure(0x80070057));
             let selected = object(context, handles, request)?.clone();
+            let recipient_columns = match &selected {
+                Object::Message {
+                    recipient_columns, ..
+                }
+                | Object::Draft {
+                    recipient_columns, ..
+                } => recipient_columns.clone(),
+                _ => std::sync::Arc::new(Vec::new()),
+            };
             let editor = match selected {
                 Object::Draft { editor, .. }
                 | Object::Message {
@@ -1007,6 +1033,7 @@ async fn single(
                 writable,
                 version: saved.version,
                 editor: None,
+                recipient_columns,
             };
             context
                 .handles
@@ -1014,9 +1041,113 @@ async fn single(
             out.byte(request.index)?;
             out.u64(saved.mid)?;
         }
+        Operation::ChangeRecipients { changes } => {
+            let selected = object(context, handles, request)?.clone();
+            let editor = match selected {
+                Object::Draft { editor, .. }
+                | Object::Message {
+                    editor: Some(editor),
+                    writable: true,
+                    ..
+                } => editor,
+                Object::Message {
+                    folder,
+                    id,
+                    blob,
+                    codepage,
+                    writable: true,
+                    version,
+                    ..
+                } => editors::Editor::new(
+                    app,
+                    user,
+                    folder,
+                    codepage,
+                    id,
+                    Some(editors::Saved {
+                        mid: id,
+                        blob,
+                        version,
+                    }),
+                )?,
+                Object::Message {
+                    writable: false, ..
+                } => return Err(CoreError::Forbidden.into()),
+                _ => return Err(Failure(0x4b9).into()),
+            };
+            editor
+                .change_recipients(app, user, changes.is_none(), changes.as_ref())
+                .await?;
+            if let Some(Object::Message {
+                editor: pending, ..
+            }) = context.handles.get_mut(&handles[request.index as usize])
+            {
+                *pending = if editor.dirty()? { Some(editor) } else { None };
+            }
+        }
+        Operation::Reload => {
+            let selected = object(context, handles, request)?.clone();
+            let columns = match selected {
+                Object::Draft { editor, .. }
+                | Object::Message {
+                    editor: Some(editor),
+                    ..
+                } => editor.opening(app, user, out).await?,
+                Object::Message {
+                    folder,
+                    id,
+                    codepage,
+                    ..
+                } => {
+                    let mut tx = app.pool.begin().await?;
+                    let columns = messages::open(&mut tx, user.id, folder, id)
+                        .await?
+                        .opening(codepage, out)?;
+                    tx.commit().await?;
+                    columns
+                }
+                Object::Embedded {
+                    source,
+                    mid,
+                    codepage,
+                    ..
+                } => embedded::reload(app, user, source, mid, codepage, out).await?,
+                _ => return Err(Failure(0x4b9).into()),
+            };
+            if let Some(
+                Object::Message {
+                    recipient_columns, ..
+                }
+                | Object::Draft {
+                    recipient_columns, ..
+                },
+            ) = context.handles.get_mut(&handles[request.index as usize])
+            {
+                *recipient_columns = std::sync::Arc::new(columns);
+            }
+        }
         Operation::Recipients { start } => {
-            if matches!(object(context, handles, request)?, Object::Draft { .. }) {
-                out.byte(0)?;
+            if let Object::Draft {
+                editor,
+                recipient_columns,
+                ..
+            }
+            | Object::Message {
+                editor: Some(editor),
+                recipient_columns,
+                ..
+            } = object(context, handles, request)?
+            {
+                let mut rows = Writer::new(out.remaining().saturating_sub(1));
+                let count = editor.recipients(app, user).await?.write(
+                    *start,
+                    true,
+                    recipient_columns,
+                    editor.codepage,
+                    &mut rows,
+                )?;
+                out.byte(count)?;
+                out.raw(&rows.finish())?;
                 return Ok(());
             }
             if let Object::Embedded {
@@ -1044,6 +1175,7 @@ async fn single(
                 folder,
                 id,
                 codepage,
+                recipient_columns,
                 ..
             } = object(context, handles, request)?
             else {
@@ -1052,11 +1184,13 @@ async fn single(
             let mut tx = app.pool.begin().await?;
             let item = messages::open(&mut tx, user.id, *folder, *id).await?;
             let mut rows = Writer::new(out.remaining().saturating_sub(1));
-            let count = item.recipient_rows(*start as usize, true, *codepage, &mut rows)?;
-            ensure!(
-                count > 0 || *start as usize >= item.recipients()?.len(),
-                Failure(0x47d)
-            );
+            let count = item.recipient_set()?.write(
+                *start,
+                true,
+                recipient_columns,
+                *codepage,
+                &mut rows,
+            )?;
             out.byte(count)?;
             out.raw(&rows.finish())?;
             tx.commit().await?;

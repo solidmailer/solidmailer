@@ -2,6 +2,7 @@
 use super::{
     identifiers,
     properties::{Properties, Value},
+    recipients,
     wire::Writer,
 };
 use crate::core::CoreError;
@@ -20,6 +21,7 @@ pub(super) struct Message {
     pub subject: Option<String>,
     from_address: Option<String>,
     headers: Option<Json>,
+    recipient_state: Option<Json>,
     preview: Option<String>,
     size: i64,
     received_at: DateTime<Utc>,
@@ -35,7 +37,7 @@ pub(super) struct Message {
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -192,6 +194,7 @@ impl Message {
                 "cc":crate::mail::addresses(message.cc()),
                 "bcc":crate::mail::addresses(message.bcc()),
             })),
+            recipient_state: None,
             preview: Some(
                 message
                     .body_preview(256)
@@ -226,31 +229,19 @@ impl Message {
         props.put(0x0ff7, Value::Int(u32::from(writable)));
         Ok(props)
     }
-    pub fn opening(&self, codepage: u32, out: &mut Writer) -> Result<()> {
-        let recipients = self.recipients()?.len();
-        out.byte(0)?;
-        if let Some((prefix, subject)) = self.subjects() {
-            if (prefix.encode_utf16().count() + subject.encode_utf16().count()) * 2 + 6
-                <= out.remaining().saturating_sub(5)
-            {
-                out.byte(4)?;
-                out.unicode(&prefix)?;
-                out.byte(4)?;
-                out.unicode(subject)?;
-            } else {
-                out.byte(0)?;
-                out.byte(0)?;
-            }
-        } else {
-            out.byte(0)?;
-            out.byte(0)?;
-        }
-        out.u16(recipients as u16)?;
-        out.u16(0)?;
-        let mut rows = Writer::new(out.remaining().saturating_sub(1));
-        let count = self.recipient_rows(0, false, codepage, &mut rows)?;
-        out.byte(count)?;
-        out.raw(&rows.finish())
+    pub fn opening(&self, codepage: u32, out: &mut Writer) -> Result<Vec<u32>> {
+        opening(
+            self.subject.as_deref(),
+            &self.recipient_set()?,
+            codepage,
+            out,
+        )
+    }
+    pub fn recipient_set(&self) -> Result<recipients::Set> {
+        recipients::Set::load(
+            self.headers.as_ref().ok_or(CoreError::Quota)?,
+            self.recipient_state.as_ref(),
+        )
     }
     /// Full metadata is loaded only for a property reopened as a stream. The
     /// bounded table/read projection must never become silent truncation.
@@ -431,36 +422,50 @@ impl Message {
         codepage: u32,
         out: &mut Writer,
     ) -> Result<u8> {
-        let mut count = 0u8;
-        for (index, (kind, email, name)) in self
-            .recipients()?
-            .into_iter()
-            .enumerate()
-            .skip(start)
-            .take(255)
-        {
-            let mut row = Writer::new(65535);
-            row.u16(0x025b)?; // SMTP, EmailAddress, DisplayName, same transmittable name, Unicode
-            row.unicode(email)?;
-            row.unicode(name)?;
-            row.u16(0)?; // zero additional recipient columns
-            row.byte(0)?; // empty StandardPropertyRow
-            let row = row.finish();
-            if out.remaining() < row.len() + 7 + if read { 4 } else { 0 } {
-                break;
-            }
-            if read {
-                out.u32(index as u32)?;
-            }
-            out.byte(kind)?;
-            out.u16(codepage as u16)?;
-            out.u16(0)?;
-            out.u16(row.len() as u16)?;
-            out.raw(&row)?;
-            count += 1;
-        }
-        Ok(count)
+        self.recipient_set()?
+            .write(start as u32, read, &[], codepage, out)
     }
+}
+
+pub(super) fn opening(
+    subject: Option<&str>,
+    recipients: &recipients::Set,
+    codepage: u32,
+    out: &mut Writer,
+) -> Result<Vec<u32>> {
+    let columns = recipients.columns()?;
+    ensure!(
+        out.remaining() >= 8 + columns.len() * 4,
+        super::rop::Failure(0x47d)
+    );
+    out.byte(0)?;
+    if let Some(subject) = subject {
+        let (prefix, normalized) = split_subject(subject);
+        if (prefix.encode_utf16().count() + normalized.encode_utf16().count()) * 2 + 6
+            <= out.remaining().saturating_sub(5 + columns.len() * 4)
+        {
+            out.byte(4)?;
+            out.unicode(&prefix)?;
+            out.byte(4)?;
+            out.unicode(normalized)?;
+        } else {
+            out.byte(0)?;
+            out.byte(0)?;
+        }
+    } else {
+        out.byte(0)?;
+        out.byte(0)?;
+    }
+    out.u16(recipients.0.len() as u16)?;
+    out.u16(columns.len() as u16)?;
+    for tag in &columns {
+        out.u32(*tag)?;
+    }
+    let mut rows = Writer::new(out.remaining().saturating_sub(1));
+    let count = recipients.write(0, false, &columns, codepage, &mut rows)?;
+    out.byte(count)?;
+    out.raw(&rows.finish())?;
+    Ok(columns)
 }
 
 /// MS-OXCMAIL 2.2.3.2.6.1 recognizes one short prefix, rather than the

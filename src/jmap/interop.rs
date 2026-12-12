@@ -93,8 +93,9 @@ pub(crate) async fn replace(
             .bind(source)
             .fetch_one(&mut **tx)
             .await?;
-    let public: Option<Uuid> = sqlx::query_scalar("SELECT public_id FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
+    let mapping: Option<(Uuid,Value)> = sqlx::query_as("SELECT public_id,properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
         .bind(owner).bind(source).fetch_optional(&mut **tx).await?;
+    let (public, properties) = mapping.unwrap_or((source, serde_json::json!({})));
     remove(tx, owner, source).await?;
     let saved = insert(app, tx, owner, raw, boxes, flags, received).await?;
     for (mailbox, instance) in instances {
@@ -117,18 +118,16 @@ pub(crate) async fn replace(
     if generated != thread {
         core::thread_changed(tx, owner, generated).await?;
     }
-    if let Some(public) = public {
-        let seq: i64 =
-            sqlx::query_scalar("SELECT change_seq FROM messages WHERE id=$1 AND owner_id=$2")
-                .bind(saved)
-                .bind(owner)
-                .fetch_one(&mut **tx)
-                .await?;
-        sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq) VALUES($1,'message',$2,$3,$4) ON CONFLICT(owner_id,kind,public_id) DO UPDATE SET source_id=EXCLUDED.source_id,deleted=false,change_seq=EXCLUDED.change_seq,modified_at=now()")
-            .bind(owner).bind(saved).bind(public).bind(seq).execute(&mut **tx).await?;
-        sqlx::query("UPDATE exchange_events SET public_id=$1 WHERE owner_id=$2 AND kind='message' AND source_id=$3")
+    let seq: i64 =
+        sqlx::query_scalar("SELECT change_seq FROM messages WHERE id=$1 AND owner_id=$2")
+            .bind(saved)
+            .bind(owner)
+            .fetch_one(&mut **tx)
+            .await?;
+    sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) VALUES($1,'message',$2,$3,$4,$5) ON CONFLICT(owner_id,kind,public_id) DO UPDATE SET source_id=EXCLUDED.source_id,deleted=false,change_seq=EXCLUDED.change_seq,properties=EXCLUDED.properties,modified_at=now()")
+            .bind(owner).bind(saved).bind(public).bind(seq).bind(properties).execute(&mut **tx).await?;
+    sqlx::query("UPDATE exchange_events SET public_id=$1 WHERE owner_id=$2 AND kind='message' AND source_id=$3")
             .bind(public).bind(owner).bind(saved).execute(&mut **tx).await?;
-    }
     Ok(saved)
 }
 pub(crate) async fn remove(

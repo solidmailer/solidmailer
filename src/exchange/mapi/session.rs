@@ -50,10 +50,12 @@ pub(super) enum Object {
         writable: bool,
         version: i64,
         editor: Option<Arc<super::editors::Editor>>,
+        recipient_columns: Arc<Vec<u32>>,
     },
     Draft {
         logon: u8,
         editor: Arc<super::editors::Editor>,
+        recipient_columns: Arc<Vec<u32>>,
     },
     Embedded {
         logon: u8,

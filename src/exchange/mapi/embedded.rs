@@ -107,3 +107,28 @@ pub(super) async fn recipients(
         })
         .await
 }
+pub(super) async fn reload(
+    app: &App,
+    user: &User,
+    source: Source,
+    mid: u64,
+    codepage: u32,
+    out: &mut Writer,
+) -> Result<Vec<u32>> {
+    let maximum = out.remaining();
+    let (columns, bytes) = attachments::load(app, user, source)
+        .await?
+        .run(move |raw, root| {
+            let parsed = crate::mail::parsed(raw)?;
+            let item = root.embedded(
+                attachments::message(&parsed, source)?,
+                identifiers::counter(mid)?,
+            );
+            let mut writer = Writer::new(maximum);
+            let columns = item.opening(codepage, &mut writer)?;
+            Ok((columns, writer.finish()))
+        })
+        .await?;
+    out.raw(&bytes)?;
+    Ok(columns)
+}

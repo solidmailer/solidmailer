@@ -1149,7 +1149,7 @@ async fn exchange_clients(connections: u32) {
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(180),
         child.wait_with_output(),
     )
     .await
@@ -1182,12 +1182,89 @@ async fn exchange_clients(connections: u32) {
         (0, 0),
         "removing the native root must release persistent embedded identities"
     );
+    let metadata:(i64,i64,i64)=sqlx::query_as("SELECT exchange_property_bytes,(SELECT COALESCE(sum(octet_length(properties::text)),0)::bigint FROM exchange_objects WHERE owner_id=$1),(SELECT count(*) FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND deleted AND properties<>'{}'::jsonb) FROM account_resources WHERE owner_id=$1")
+        .bind(admin.id).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        metadata.0, metadata.1,
+        "Exchange metadata byte accounting drifted during replacements and deletion"
+    );
+    assert_eq!(
+        metadata.2, 0,
+        "deleted messages retained quota-bearing recipient metadata"
+    );
     app.pool.close().await;
     fixture.close().await;
 }
 
 fn message(from: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: bob@example.test\r\nSubject: Integration test\r\nMessage-ID: <{}@example.test>\r\n\r\nA durable message.\r\n",Uuid::new_v4()).into_bytes()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies shared Exchange metadata copies and quota reclamation"]
+async fn copied_messages_keep_exchange_metadata_and_permanent_deletion_reclaims_its_quota() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let drafts = fixture.app.mailbox_named(admin.id, "Drafts").await.unwrap();
+    let (source, _) = fixture
+        .app
+        .append(admin.id, inbox.id, message(&admin.email), vec![], None)
+        .await
+        .unwrap();
+    let metadata = serde_json::json!({"marker":"x".repeat(70000)});
+    sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,properties) VALUES($1,'message',$2,$2,$3)")
+        .bind(admin.id).bind(source).bind(&metadata).execute(&fixture.app.pool).await.unwrap();
+    let denied=sqlx::query("UPDATE exchange_objects SET properties=$3 WHERE owner_id=$1 AND source_id=$2 AND kind='message'")
+        .bind(admin.id).bind(source).bind(serde_json::json!({"marker":"x".repeat(1048576)})).execute(&fixture.app.pool).await.unwrap_err();
+    assert!(
+        solidmailer::core::is_quota(&denied.into()),
+        "oversized object metadata did not map to a quota response"
+    );
+    assert_eq!(
+        fixture
+            .app
+            .copy_or_move(admin.id, inbox.id, drafts.id, &[source], false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let copy: Uuid = sqlx::query_scalar(
+        "SELECT message_id FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2",
+    )
+    .bind(admin.id)
+    .bind(drafts.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_ne!(copy, source);
+    let copied:(Uuid,serde_json::Value)=sqlx::query_as("SELECT public_id,properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
+        .bind(admin.id).bind(copy).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(copied, (copy, metadata.clone()));
+    fixture.app.destroy_message(admin.id, source).await.unwrap();
+    let retired:(bool,serde_json::Value)=sqlx::query_as("SELECT deleted,properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2")
+        .bind(admin.id).bind(source).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(retired, (true, serde_json::json!({})));
+    let live:serde_json::Value=sqlx::query_scalar("SELECT properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2")
+        .bind(admin.id).bind(copy).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        live, metadata,
+        "deleting a source altered its independent copy"
+    );
+    fixture.app.destroy_message(admin.id, copy).await.unwrap();
+    let bytes: i64 = sqlx::query_scalar(
+        "SELECT exchange_property_bytes FROM account_resources WHERE owner_id=$1",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        bytes, 4,
+        "retired message metadata continued consuming quota"
+    );
+    fixture.close().await;
 }
 
 #[tokio::test]

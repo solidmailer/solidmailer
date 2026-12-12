@@ -3,6 +3,7 @@
 use super::{
     identifiers, messages,
     properties::{self, Input, Properties, Value},
+    recipients,
     rop::Failure,
 };
 use crate::{
@@ -23,15 +24,18 @@ use uuid::Uuid;
 const MAXIMUM: usize = 128 * 1024;
 struct Owner {
     slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
 }
 pub(super) struct Budgets {
     slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
     owners: Mutex<HashMap<Uuid, Weak<Owner>>>,
 }
 impl Default for Budgets {
     fn default() -> Self {
         Self {
             slots: Arc::new(Semaphore::new(64)),
+            bytes: Arc::new(Semaphore::new(8 * 1024 * 1024)),
             owners: Mutex::new(HashMap::new()),
         }
     }
@@ -40,6 +44,7 @@ struct Admission {
     _global: OwnedSemaphorePermit,
     _own: OwnedSemaphorePermit,
     _owner: Arc<Owner>,
+    bytes: Arc<Semaphore>,
 }
 impl Budgets {
     fn admit(&self, id: Uuid) -> Result<Admission> {
@@ -48,6 +53,7 @@ impl Budgets {
         let owner = owners.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
             Arc::new(Owner {
                 slots: Arc::new(Semaphore::new(16)),
+                bytes: Arc::new(Semaphore::new(2 * 1024 * 1024)),
             })
         });
         owners.insert(id, Arc::downgrade(&owner));
@@ -63,8 +69,78 @@ impl Budgets {
                 .try_acquire_owned()
                 .map_err(|_| CoreError::RateLimited)?,
             _owner: owner,
+            bytes: self.bytes.clone(),
         })
     }
+}
+struct Memory {
+    global: OwnedSemaphorePermit,
+    own: OwnedSemaphorePermit,
+    global_bytes: Arc<Semaphore>,
+    owner_bytes: Arc<Semaphore>,
+    _owner: Arc<Owner>,
+}
+impl Admission {
+    fn memory(&self) -> Result<Memory> {
+        Ok(Memory {
+            global: self
+                .bytes
+                .clone()
+                .try_acquire_many_owned(0)
+                .map_err(|_| CoreError::RateLimited)?,
+            own: self
+                ._owner
+                .bytes
+                .clone()
+                .try_acquire_many_owned(0)
+                .map_err(|_| CoreError::RateLimited)?,
+            global_bytes: self.bytes.clone(),
+            owner_bytes: self._owner.bytes.clone(),
+            _owner: self._owner.clone(),
+        })
+    }
+}
+impl Memory {
+    fn resize(&mut self, size: usize) -> Result<()> {
+        let current = self.global.num_permits();
+        if size > current {
+            let size = u32::try_from(size - current).map_err(|_| CoreError::Quota)?;
+            let own = self
+                .owner_bytes
+                .clone()
+                .try_acquire_many_owned(size)
+                .map_err(|_| CoreError::Quota)?;
+            let global = self
+                .global_bytes
+                .clone()
+                .try_acquire_many_owned(size)
+                .map_err(|_| CoreError::RateLimited)?;
+            self.global.merge(global);
+            self.own.merge(own);
+        } else {
+            drop(self.global.split(current - size));
+            drop(self.own.split(current - size));
+        }
+        Ok(())
+    }
+}
+fn value_bytes(values: &BTreeMap<u16, Value>) -> usize {
+    values
+        .values()
+        .map(|value| {
+            64 + match value {
+                Value::Text(v) => v.len(),
+                Value::Binary(v) => v.len(),
+                _ => 0,
+            }
+        })
+        .sum()
+}
+fn row_bytes(values: &BTreeMap<u32, Option<recipients::Row>>) -> usize {
+    values
+        .values()
+        .map(|value| value.as_ref().map_or(64, recipients::Row::memory))
+        .sum()
 }
 #[derive(Clone, Copy)]
 pub(super) struct Saved {
@@ -75,6 +151,9 @@ pub(super) struct Saved {
 struct State {
     saved: Option<Saved>,
     values: BTreeMap<u16, Value>,
+    clear_recipients: bool,
+    recipients: BTreeMap<u32, Option<recipients::Row>>,
+    memory: Memory,
 }
 pub(super) struct Editor {
     pub folder: u64,
@@ -96,6 +175,8 @@ impl Editor {
         saved: Option<Saved>,
     ) -> Result<Arc<Self>> {
         app.mapi_sessions.collect()?;
+        let admission = app.mapi_sessions.editors.admit(user.id)?;
+        let memory = admission.memory()?;
         Ok(Arc::new(Self {
             folder,
             codepage,
@@ -106,20 +187,19 @@ impl Editor {
             state: Mutex::new(State {
                 saved,
                 values: BTreeMap::new(),
+                clear_recipients: false,
+                recipients: BTreeMap::new(),
+                memory,
             }),
-            _admission: app.mapi_sessions.editors.admit(user.id)?,
+            _admission: admission,
         }))
     }
     pub fn saved(&self) -> Result<Option<Saved>> {
         Ok(self.state.lock().map_err(|_| CoreError::RateLimited)?.saved)
     }
     pub fn dirty(&self) -> Result<bool> {
-        Ok(!self
-            .state
-            .lock()
-            .map_err(|_| CoreError::RateLimited)?
-            .values
-            .is_empty())
+        let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        Ok(!state.values.is_empty() || state.clear_recipients || !state.recipients.is_empty())
     }
     pub async fn validate(&self, app: &App, user: &User) -> Result<()> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
@@ -159,23 +239,96 @@ impl Editor {
                 problems.push((index as u16, *tag, 0x80070005));
             }
         }
-        let size: usize = pending
-            .values()
-            .map(|value| match value {
-                Value::Text(value) => value.len() + 64,
-                Value::Binary(value) => value.len() + 64,
-                _ => 64,
-            })
-            .sum();
+        let size = value_bytes(&pending);
         ensure!(size <= MAXIMUM, CoreError::Quota);
+        let size = size + row_bytes(&state.recipients);
+        state.memory.resize(size)?;
         state.values = pending;
         Ok(problems)
     }
+    pub async fn recipients(&self, app: &App, user: &User) -> Result<recipients::Set> {
+        ensure!(self.owner == user.id, CoreError::Forbidden);
+        let (saved, clear, changes) = {
+            let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+            (
+                state.saved,
+                state.clear_recipients,
+                state.recipients.clone(),
+            )
+        };
+        let mut rows = if let Some(saved) = saved {
+            let mut tx = app.pool.begin().await?;
+            let rows = messages::open(&mut tx, user.id, self.folder, saved.mid)
+                .await?
+                .recipient_set()?;
+            tx.commit().await?;
+            rows
+        } else {
+            recipients::Set::default()
+        };
+        if clear || !changes.is_empty() {
+            rows.apply(clear, &changes)?;
+        }
+        Ok(rows)
+    }
+    pub async fn change_recipients(
+        &self,
+        app: &App,
+        user: &User,
+        clear: bool,
+        changes: Option<&recipients::Changes>,
+    ) -> Result<()> {
+        self.validate(app, user).await?;
+        let normalized = if let Some(changes) = changes {
+            changes.normalize(app, self.codepage).await?
+        } else {
+            Vec::new()
+        };
+        let mut rows = self.recipients(app, user).await?;
+        let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        let mut pending = if clear {
+            BTreeMap::new()
+        } else {
+            state.recipients.clone()
+        };
+        for (id, row) in normalized {
+            pending.insert(id, row);
+        }
+        rows.apply(clear, &pending)?;
+        rows.columns()?;
+        let size = value_bytes(&state.values) + row_bytes(&pending);
+        state.memory.resize(size)?;
+        state.clear_recipients |= clear;
+        state.recipients = pending;
+        Ok(())
+    }
+    pub async fn opening(
+        &self,
+        app: &App,
+        user: &User,
+        out: &mut super::wire::Writer,
+    ) -> Result<Vec<u32>> {
+        let props = self.properties(app, user).await?;
+        let subject = match props.value(0x0037001f, true) {
+            Some((_, Value::Text(value))) => Some(value.as_str()),
+            _ => None,
+        };
+        messages::opening(
+            subject,
+            &self.recipients(app, user).await?,
+            self.codepage,
+            out,
+        )
+    }
     pub async fn properties(&self, app: &App, user: &User) -> Result<Properties> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
-        let (saved, values) = {
+        let (saved, values, recipient_changed) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
-            (state.saved, state.values.clone())
+            (
+                state.saved,
+                state.values.clone(),
+                state.clear_recipients || !state.recipients.is_empty(),
+            )
         };
         let mut props = if let Some(saved) = saved {
             let mut tx = app.pool.begin().await?;
@@ -233,15 +386,23 @@ impl Editor {
             }
             props.put(id, value);
         }
+        if saved.is_none() || recipient_changed {
+            self.recipients(app, user).await?.display(&mut props);
+        }
         props.put(0x0ff4, Value::Int(7));
         props.put(0x0ff7, Value::Int(1));
         Ok(props)
     }
     pub async fn save(&self, app: &App, user: &User, force: bool) -> Result<Saved> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
-        let (saved, values) = {
+        let (saved, values, clear, changes) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
-            (state.saved, state.values.clone())
+            (
+                state.saved,
+                state.values.clone(),
+                state.clear_recipients,
+                state.recipients.clone(),
+            )
         };
         let _transfer = app
             .transfer_slots
@@ -253,13 +414,15 @@ impl Editor {
         let mailbox = messages::mailbox(&mut tx, user.id, self.folder)
             .await?
             .ok_or(CoreError::NotFound)?;
+        let mut recipient_rows = recipients::Set::default();
+        let recipient_changed = clear || !changes.is_empty();
         let source = if let Some(saved) = saved {
             let current = messages::open(&mut tx, user.id, self.folder, saved.mid).await?;
             ensure!(
                 force || current.change_number == saved.version,
                 Failure(0x80040109)
             );
-            if values.is_empty() {
+            if values.is_empty() && !recipient_changed {
                 let saved = Saved {
                     mid: self.mid,
                     blob: current.blob_id,
@@ -270,10 +433,16 @@ impl Editor {
                 self.state.lock().map_err(|_| CoreError::RateLimited)?.saved = Some(saved);
                 return Ok(saved);
             }
+            if recipient_changed {
+                recipient_rows = current.recipient_set()?;
+            }
             Some(current.id)
         } else {
             None
         };
+        if recipient_changed {
+            recipient_rows.apply(clear, &changes)?;
+        }
         let mut value = if let Some(source) = source {
             interop::project(app, &mut tx, user.id, source, &json!({"properties":["mailboxIds","keywords","receivedAt","from","sender","replyTo","to","cc","bcc","messageId","inReplyTo","references","subject","sentAt","bodyStructure","attachments"]})).await?.ok_or(CoreError::NotFound)?
         } else {
@@ -284,6 +453,9 @@ impl Editor {
                 .ok_or(CoreError::NotFound)?;
             json!({"mailboxIds":{mailbox.to_string():true},"keywords":{"$draft":true},"from":[{"name":user.display_name,"email":user.email}],"subject":"","messageId":[format!("{}@{}",self.id.simple(),domain)],"sentAt":self.created.to_rfc3339()})
         };
+        if recipient_changed {
+            recipient_rows.composition(&mut value);
+        }
         if let Some(Value::Text(subject)) = values.get(&0x0037) {
             value["subject"] = subject.clone().into();
         }
@@ -352,6 +524,9 @@ impl Editor {
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+        if recipient_changed {
+            recipient_rows.save(&mut tx, user.id, id).await?;
+        }
         sqlx::query(
             "UPDATE messages SET mapi_committed_at=clock_timestamp() WHERE owner_id=$1 AND id=$2",
         )
@@ -375,8 +550,51 @@ impl Editor {
             let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
             state.saved = Some(saved);
             state.values.clear();
+            state.recipients.clear();
+            state.clear_recipients = false;
+            state.memory.resize(0)?;
         }
         app.notify(user.id, seq, "Email");
         Ok(saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn editing_bytes_share_owner_and_global_limits_and_failed_growth_keeps_no_permits() {
+        let budgets = Budgets::default();
+        let owner = Uuid::new_v4();
+        let first = budgets.admit(owner).unwrap();
+        let second = budgets.admit(owner).unwrap();
+        let mut a = first.memory().unwrap();
+        let mut b = second.memory().unwrap();
+        a.resize(1536 * 1024).unwrap();
+        assert!(b.resize(1024 * 1024).is_err());
+        assert_eq!(
+            budgets.bytes.available_permits(),
+            8 * 1024 * 1024 - 1536 * 1024
+        );
+        assert_eq!(first._owner.bytes.available_permits(), 512 * 1024);
+        a.resize(0).unwrap();
+        b.resize(2 * 1024 * 1024).unwrap();
+        let mut others = Vec::new();
+        for _ in 0..3 {
+            let admission = budgets.admit(Uuid::new_v4()).unwrap();
+            let mut memory = admission.memory().unwrap();
+            memory.resize(2 * 1024 * 1024).unwrap();
+            others.push((admission, memory));
+        }
+        let denied = budgets.admit(Uuid::new_v4()).unwrap();
+        let mut memory = denied.memory().unwrap();
+        assert!(memory.resize(1).is_err());
+        assert_eq!(denied._owner.bytes.available_permits(), 2 * 1024 * 1024);
+        others.pop();
+        memory.resize(1).unwrap();
+        drop(memory);
+        drop(others);
+        drop(b);
+        assert_eq!(budgets.bytes.available_permits(), 8 * 1024 * 1024);
     }
 }
