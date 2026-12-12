@@ -14,6 +14,7 @@ use super::{
     tables,
 };
 mod folder_upload;
+mod hierarchy_delete;
 use crate::{
     core::{self, App, CoreError},
     model::User,

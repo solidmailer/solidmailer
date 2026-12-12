@@ -642,37 +642,7 @@ impl App {
     pub async fn delete_mailbox(&self, owner: Uuid, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        let mailbox: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT name,role FROM mailboxes WHERE id=$1 AND owner_id=$2")
-                .bind(id)
-                .bind(owner)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let (name, role) = mailbox.ok_or(CoreError::NotFound)?;
-        ensure!(role.as_deref() != Some("inbox"), CoreError::Forbidden);
-        ensure!(
-            !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE owner_id=$1 AND starts_with(name,$2))"
-            )
-            .bind(owner)
-            .bind(format!("{name}/"))
-            .fetch_one(&mut *tx)
-            .await?,
-            CoreError::Invalid("mailbox has children".into())
-        );
-        let messages: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1 LIMIT 100001",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        unlink_tx(&mut tx, owner, id, &messages).await?;
-        sqlx::query("DELETE FROM mailboxes WHERE id=$1 AND owner_id=$2")
-            .bind(id)
-            .bind(owner)
-            .execute(&mut *tx)
-            .await?;
-        let seq = change(&mut tx, owner, "Mailbox", &id.to_string(), "destroyed").await?;
+        let seq = delete_mailbox_tx(&mut tx, owner, id).await?;
         tx.commit().await?;
         self.notify(owner, seq, "Mailbox");
         Ok(())
@@ -1320,6 +1290,46 @@ pub(crate) async fn thread_changed(
         if remains { "updated" } else { "destroyed" },
     )
     .await
+}
+
+/// Delete one leaf inside an existing owner-fenced transaction. Batch callers
+/// preflight their complete graph and call this in descendant-first order.
+pub(crate) async fn delete_mailbox_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<i64> {
+    let mailbox: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT name,role FROM mailboxes WHERE id=$1 AND owner_id=$2")
+            .bind(id)
+            .bind(owner)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let (name, role) = mailbox.ok_or(CoreError::NotFound)?;
+    ensure!(role.as_deref() != Some("inbox"), CoreError::Forbidden);
+    ensure!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE owner_id=$1 AND starts_with(name,$2))"
+        )
+        .bind(owner)
+        .bind(format!("{name}/"))
+        .fetch_one(&mut **tx)
+        .await?,
+        CoreError::Invalid("mailbox has children".into())
+    );
+    let messages: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1 LIMIT 100001",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    unlink_tx(tx, owner, id, &messages).await?;
+    sqlx::query("DELETE FROM mailboxes WHERE id=$1 AND owner_id=$2")
+        .bind(id)
+        .bind(owner)
+        .execute(&mut **tx)
+        .await?;
+    change(tx, owner, "Mailbox", &id.to_string(), "destroyed").await
 }
 
 pub(crate) async fn unlink_tx(

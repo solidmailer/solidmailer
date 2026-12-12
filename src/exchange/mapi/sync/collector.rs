@@ -193,9 +193,8 @@ impl Collector {
     pub async fn delete(&self, app: &App, user: &User, flags: u8, keys: &[Vec<u8>]) -> Result<()> {
         ensure!(flags & !3 == 0, Failure(0x80070057));
         ensure!(self.contents == (flags & 1 == 0), Failure(0x80040108));
-        // Hierarchy deletions and retained soft deletions need their own
-        // storage semantics; never silently perform a hard deletion instead.
-        ensure!(self.contents && flags & 2 != 0, Failure(0x80040102));
+        // Retained soft deletion has separate storage semantics.
+        ensure!(flags & 2 != 0, Failure(0x80040102));
         ensure!(keys.len() <= 4096, Failure(0x80070057));
         let mut requested = std::collections::BTreeSet::new();
         for key in keys {
@@ -214,6 +213,24 @@ impl Collector {
             .begin()
             .await?;
         replicas::lock(&mut tx, user).await?;
+        if !self.contents {
+            let keys = requested.into_iter().collect::<Vec<_>>();
+            let seq = super::hierarchy_delete::delete(
+                app,
+                &mut tx,
+                user,
+                self.folder,
+                &keys,
+                &self.memory,
+            )
+            .await?;
+            tx.commit().await?;
+            connection.complete = true;
+            if seq != 0 {
+                app.notify(user.id, seq, "Mailbox");
+            }
+            return Ok(());
+        }
         let mailbox = messages::mailbox(&mut tx, user.id, self.folder)
             .await?
             .ok_or(CoreError::NotFound)?;

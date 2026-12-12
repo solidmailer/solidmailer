@@ -198,8 +198,16 @@ restore a deleted object or reuse its identity elsewhere. Unallocated future
 counters are ignored. The unused-ID hint budget does not limit mail deletions.
 Deleting objects does not acknowledge content or read changes; clients maintain
 their own download Given state.
-Retained soft deletions, hierarchy deletions and associated-message deletion
-remain release work; a soft request is never converted into a hard deletion.
+Hierarchy collectors can hard delete normal-mail folder subtrees. The complete
+subtree, collection scope, protected default folders and total membership count
+are checked before the transaction removes any folder. Descendants are removed
+first through the same shared mail-store operation as the CLI. Mail with labels
+outside the deleted tree keeps its identity and immutable content. Unknown
+allocated folder IDs cannot be imported again, and unused-ID hints attached to
+permanently removed folders are reclaimed.
+Retained soft deletions, typed calendar/contact hierarchy deletion and associated-
+message deletion remain release work; a soft request is never converted into a
+hard deletion.
 The current writable properties include subject, plain/HTML bodies, message
 class, body codepage and read/draft flags. Saved HTML is normalized to UTF-8.
 A clean save advances LocalCommitTime without changing the content version or

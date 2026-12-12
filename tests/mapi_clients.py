@@ -138,6 +138,9 @@ def run(port, fixture, tls, mode=None):
         elif mode == "hard-deletes":
             import mapi_hard_deletes
             mapi_hard_deletes.run(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "hierarchy-deletes":
+            import mapi_hierarchy_deletes
+            mapi_hierarchy_deletes.run(port, fixture, tls, Client, paths[0], connect, logon)
         elif mode == "collector-read":
             import mapi_collector
             mapi_collector.run(port, fixture, tls, Client, paths[0], connect, logon)

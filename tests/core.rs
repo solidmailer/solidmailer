@@ -2408,6 +2408,12 @@ async fn native_hard_deletes_preserve_other_labels_and_reject_partial_batches() 
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies atomic native hierarchy hard deletes and shared mail through independent TLS clients"]
+async fn native_hierarchy_hard_deletes_preserve_scope_defaults_and_shared_mail() {
+    exchange_clients_mode(1, "hierarchy-deletes").await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies the imported-history reader boundary against live leases and lost backends"]
 async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old_pools() {
     let fixture = Fixture::new().await;
@@ -2788,6 +2794,14 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         assert!(
             safe,
             "an unallocated future deletion poisoned the ID namespace"
+        );
+    }
+    if mode == "hierarchy-deletes" {
+        let leaked: i64 = sqlx::query_scalar("SELECT count(*) FROM mapi_folder_holes h JOIN exchange_objects x ON x.id=h.folder_id WHERE h.owner_id=$1 AND x.deleted")
+            .bind(admin.id).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(
+            leaked, 0,
+            "hierarchy hard deletion retained unused-ID hints for dead folders"
         );
     }
     if mode == "table-budget" {
