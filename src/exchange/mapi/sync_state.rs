@@ -137,6 +137,27 @@ impl Ranges {
         }
         Ok(Self(output))
     }
+    /// Merge all inputs in order before enforcing the output limit. Chaining
+    /// pairwise unions can overflow an intermediate set that the third input
+    /// would immediately coalesce.
+    pub fn union_all(sets: &[&Self]) -> Result<Self> {
+        ensure!(sets.len() <= 8, malformed());
+        let mut positions = vec![0; sets.len()];
+        let mut output = Vec::new();
+        loop {
+            let next = sets
+                .iter()
+                .enumerate()
+                .filter_map(|(index, set)| set.0.get(positions[index]).map(|range| (index, *range)))
+                .min_by_key(|(_, range)| *range);
+            let Some((index, range)) = next else {
+                break;
+            };
+            append(&mut output, range)?;
+            positions[index] += 1;
+        }
+        Ok(Self(output))
+    }
     pub fn intersection(&self, other: &Self) -> Result<Self> {
         let (mut a, mut b) = (0, 0);
         let mut output = Vec::new();
@@ -360,6 +381,20 @@ fn globcnt(prefix: &[u8], suffix: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_full_history_can_coalesce_with_all_other_inputs_before_limiting() {
+        let full = Ranges::values((0..MAX_RANGES as u64).map(|id| 2 * id)).unwrap();
+        let last = 2 * MAX_RANGES as u64 + 2;
+        let addition = Ranges::new([(last, last)]).unwrap();
+        assert!(full.union(&addition).is_err());
+        let coverage = Ranges::new([(0, last)]).unwrap();
+        assert_eq!(
+            Ranges::union_all(&[&full, &addition, &coverage])
+                .unwrap()
+                .intervals(),
+            &[(0, last)]
+        );
+    }
     #[test]
     fn limits_include_empty_replicas_and_bitmask_expansion_and_union_is_linear() {
         let mut empty_replicas = Vec::new();

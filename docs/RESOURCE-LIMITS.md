@@ -27,7 +27,8 @@ body search index retains the first 8 MiB of normalized text.
 | MAPI object notifications | 32 subscriptions per context; the existing bounded account journal retains pending details; expired history requires a fresh context |
 | MAPI table notifications | Up to 32 automatic watches per context, separate from object subscriptions; basic events coalesce changes, and live refresh reuses existing row reservations |
 | MAPI sync-state codec | 2 MiB serialized ID set, 128 replicas and 131,072 decoded ranges; ranges remain compressed in memory, and predecessor lists admit 128 namespaces |
-| MAPI hierarchy synchronization | 64 MiB of retained state and metadata work per account; global admission is one eighth of detected RAM, clamped to 16–128 MiB; declared upload buffers, decoded capacities and queued workers retain their charges; the active engine accepts the mailbox's current replica namespace |
+| MAPI synchronization | 64 MiB of retained state and metadata work per account; global admission is one eighth of detected RAM, clamped to 16–128 MiB; declared upload buffers, decoded capacities and queued workers retain their charges; the active engine accepts the mailbox's current replica namespace |
+| MAPI contents downloads | At most 100,000 folder views; preadmitted metadata work of 8 MiB plus 320 bytes per view and four times the retained Given/Seen/Read state size; one immutable message data/index pair at a time; scope expressions have at most 256 nodes and 16 levels |
 | MAPI notification waits | One per mailbox context, up to 5 minutes; separate shared long-poll admission, without retaining an ordinary request guard or database connection while idle |
 | MAPI mailbox wire data | 256 KiB request, 512 ROPs per batch, 256 handle references, 256 properties per get and 128 table columns; bounded 32 KiB property output |
 | MAPI address book | 256 KiB request; 128 rows per page, 128 columns, 256 names and 4096 explicit IDs per request; 1 MiB reply |

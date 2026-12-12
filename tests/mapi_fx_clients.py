@@ -30,7 +30,7 @@ def decode(data, cuts=(), message_list=False, synchronization=False):
         if expect_mid:
             assert tag == 0x674a0014, "messageList MID was missing or out of position"
             expect_mid = False
-        if tag in MARKERS or synchronization and tag in (0x40120003, 0x40130003, 0x40140003, 0x403a0003, 0x403b0003):
+        if tag in MARKERS or synchronization and tag in (0x40120003, 0x40130003, 0x40140003, 0x40150003, 0x402f0003, 0x403a0003, 0x403b0003, 0x4074000b, 0x4075000b):
             if message_list and tag in (0x400c0003, 0x40100003):
                 expect_mid = True
             result.append((tag, None))
@@ -39,7 +39,7 @@ def decode(data, cuts=(), message_list=False, synchronization=False):
         if synchronization and tag == 0x40170003:
             kind = 0x102  # Integer32 tag, Binary value: MS-OXCFXICS 3.2.5.2.1.
         assert tag >> 16 < 0x8000, "named property was missing its descriptor"
-        assert not 0x6600 <= tag >> 16 <= 0x67ff or mandatory_mid or synchronization and tag in (0x67480014, 0x67490014, 0x67a40014, 0x67960102, 0x67e50102), "internal property leaked into transfer"
+        assert not 0x6600 <= tag >> 16 <= 0x67ff or mandatory_mid or synchronization and tag in (0x67480014, 0x67490014, 0x674a0014, 0x67aa000b, 0x67a40014, 0x67960102, 0x67da0102, 0x67d20102, 0x67e50102), "internal property leaked into transfer"
         if kind in (3, 0xa):
             value = atom(4)
         elif kind in (0x14, 0x40):

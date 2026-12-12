@@ -123,6 +123,9 @@ def run(port, fixture, tls, mode=None):
         elif mode == "hierarchy-sync":
             import mapi_hierarchy
             mapi_hierarchy.run(port, fixture, tls, Client, paths[0], connect, logon)
+        elif mode == "contents-sync":
+            import mapi_contents
+            mapi_contents.run(port, fixture, tls, Client, paths[0], connect, logon)
         else:
             mapi_notifications.run(port, fixture, tls, Client, paths[0], connect, logon)
         return

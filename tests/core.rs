@@ -2368,6 +2368,12 @@ async fn native_hierarchy_synchronization_tracks_parents_deletions_and_frozen_st
     exchange_clients_mode(1, "hierarchy-sync").await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; independently decodes native contents changes over actual TLS"]
+async fn native_contents_synchronization_preserves_delivered_versions_and_read_scope() {
+    exchange_clients_mode(1, "contents-sync").await;
+}
+
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
@@ -2405,6 +2411,10 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         .unwrap();
     let mut config = fixture.app.config.clone();
     config.database_connections = connections;
+    if mode == "contents-sync" {
+        config.database_statement_timeout_secs = 2;
+        config.database_lock_timeout_secs = 1;
+    }
     let app = App::open(config).await.unwrap();
     if mode == "hierarchy-sync" {
         // Model a pruned folder history: the client's deleted Given IDs are
@@ -2442,10 +2452,55 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         None
     };
     let tls = TlsManager::open(&app.config).await.unwrap();
-    let router = solidmailer::http::router(HttpState {
+    let mut router = solidmailer::http::router(HttpState {
         app: app.clone(),
         tls: tls.clone(),
     });
+    if mode == "contents-sync" {
+        // The independent client can interrupt an already captured contents
+        // scan with a real PostgreSQL lock timeout, then retry the same handle.
+        let blocked = Arc::new(tokio::sync::Mutex::new(
+            None::<sqlx::Transaction<'static, sqlx::Postgres>>,
+        ));
+        let lock = blocked.clone();
+        let pool = fixture.app.pool.clone();
+        router = router
+            .route(
+                "/__test/contents-lock",
+                axum::routing::post(move || {
+                    let lock = lock.clone();
+                    let pool = pool.clone();
+                    async move {
+                        let mut blocked = lock.lock().await;
+                        assert!(blocked.is_none());
+                        let mut transaction = pool.begin().await.unwrap();
+                        sqlx::query("LOCK TABLE mailbox_messages IN ACCESS EXCLUSIVE MODE")
+                            .execute(&mut *transaction)
+                            .await
+                            .unwrap();
+                        *blocked = Some(transaction);
+                        axum::Json(serde_json::json!({"locked": true}))
+                    }
+                }),
+            )
+            .route(
+                "/__test/contents-unlock",
+                axum::routing::post(move || {
+                    let blocked = blocked.clone();
+                    async move {
+                        blocked
+                            .lock()
+                            .await
+                            .take()
+                            .unwrap()
+                            .rollback()
+                            .await
+                            .unwrap();
+                        axum::Json(serde_json::json!({"locked": false}))
+                    }
+                }),
+            );
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {

@@ -24,6 +24,12 @@ use std::{
     sync::Arc,
 };
 
+mod contents;
+mod filter;
+pub(super) fn matches(restriction: &[u8], props: &Properties) -> Result<bool> {
+    Ok(filter::Restriction::parse(restriction)?.matches(props))
+}
+
 const MAX_WIRE: usize = 2 * 1024 * 1024;
 const MAX_DECODE: usize = 131072 * 64 + 128 * 256 + 8192;
 const GIVEN: u32 = 0x40170003;
@@ -41,38 +47,49 @@ pub(super) struct Configuration {
 impl Configuration {
     fn validate(&self) -> Result<()> {
         ensure!(matches!(self.kind, 1 | 2), Failure(0x80070057));
-        // Contents downloads are connected to the lazy message engine in the
-        // next step. A populated mailbox must never return a fabricated empty
-        // successful synchronization in its place.
-        ensure!(self.kind == 2, Failure(0x80040102));
-        ensure!(
-            self.flags & !0x0103 == 0 && self.restriction.is_empty(),
-            Failure(0x80070057)
-        );
+        let allowed = if self.kind == 2 { 0x0103 } else { 0xe1bf };
+        ensure!(self.flags & !allowed == 0, Failure(0x80070057));
+        if self.kind == 2 {
+            ensure!(self.restriction.is_empty(), Failure(0x80070057));
+        } else {
+            filter::Restriction::parse(&self.restriction)?;
+        }
         ensure!(
             (self.flags & 1 != 0) == (self.options & 1 != 0),
             Failure(0x80070057)
         );
         // Exercise the common send-option validation without allocating files.
-        let _ = Encoder::new(std::io::sink(), std::io::sink(), self.options, 1252)?;
+        let _ = Encoder::new(std::io::sink(), std::io::sink(), self.wire_options(), 1252)?;
         Ok(())
+    }
+    fn wire_options(&self) -> u8 {
+        if self.kind == 1 {
+            self.options & !0x10
+        } else {
+            self.options
+        }
     }
 }
 struct Property {
     value: GuidSet,
     _memory: sync_memory::Charge,
 }
-type State = [Arc<Property>; 2];
+type State = Vec<Arc<Property>>;
 struct Upload {
     index: usize,
     length: usize,
     bytes: Vec<u8>,
     _memory: sync_memory::Charge,
 }
-struct Plan {
+struct Hierarchy {
     cursor: Cursor,
     final_state: State,
     done: bool,
+    prepared: Option<(Cursor, bool)>,
+}
+enum Plan {
+    Hierarchy(Hierarchy),
+    Contents(contents::Plan),
 }
 pub(super) struct Context {
     folder: u64,
@@ -101,9 +118,18 @@ impl Context {
             store::exists(&mut tx, user.id, folder).await?,
             CoreError::NotFound
         );
+        if configuration.kind == 1 {
+            ensure!(
+                super::messages::mailbox(&mut tx, user.id, folder)
+                    .await?
+                    .is_some(),
+                Failure(0x80040102)
+            );
+        }
         tx.commit().await?;
         let memory = app.mapi_sessions.sync_memory.account(user.id)?;
-        let configuration_memory = memory.reserve(1024 + configuration.tags.len() * 4)?;
+        let configuration_memory = memory
+            .reserve(1024 + configuration.tags.len() * 4 + configuration.restriction.len() * 4)?;
         let mut configuration = configuration.clone();
         configuration.tags.sort_unstable_by_key(|tag| *tag >> 16);
         configuration.tags.dedup_by_key(|tag| *tag >> 16);
@@ -111,13 +137,14 @@ impl Context {
             value: GuidSet::default(),
             _memory: memory.reserve(256)?,
         });
+        let state_count = if configuration.kind == 2 { 2 } else { 4 };
         Ok(Self {
             folder,
             configuration,
             codepage,
             memory,
             _configuration_memory: configuration_memory,
-            state: [empty.clone(), empty],
+            state: vec![empty; state_count],
             pending: None,
             plan: None,
             error: None,
@@ -132,6 +159,8 @@ impl Context {
         let index = match tag {
             GIVEN | 0x40170102 => 0,
             SEEN => 1,
+            0x67da0102 if self.configuration.kind == 1 => 2,
+            0x67d20102 if self.configuration.kind == 1 => 3,
             _ => return Err(Failure(0x80070057).into()),
         };
         ensure!(length <= MAX_WIRE, Failure(0x8004060c));
@@ -171,22 +200,18 @@ impl Context {
         Ok(())
     }
     pub async fn checkpoint(&self, app: &App, user: &User) -> Result<Arc<Download>> {
-        let state = if let Some(plan) = &self.plan {
-            if plan.done {
-                &plan.final_state
-            } else {
-                &self.state
-            }
-        } else {
-            &self.state
+        let state = match &self.plan {
+            Some(Plan::Hierarchy(plan)) if plan.done => &plan.final_state,
+            Some(Plan::Contents(plan)) if plan.done() => plan.final_state(),
+            _ => &self.state,
         };
         let state = state.clone();
-        let memory = self.memory.reserve(4 * MAX_WIRE + 65536)?;
+        let memory = self.memory.reserve(2 * state.len() * MAX_WIRE + 65536)?;
         let cpu = app.cpu_permit()?;
         let data = app.mapi_sessions.streams.admit(user.id)?;
         let index = app.mapi_sessions.streams.admit(user.id)?;
         let directory = app.config.data_dir.clone();
-        let options = self.configuration.options;
+        let options = self.configuration.wire_options();
         let codepage = self.codepage;
         tokio::task::spawn_blocking(move || {
             let _memory = memory;
@@ -202,39 +227,57 @@ impl Context {
         })
         .await?
     }
-    pub async fn prepare(
-        &mut self,
-        app: &App,
-        user: &User,
-        count: usize,
-    ) -> Result<(Portion, Option<Cursor>)> {
+    pub async fn prepare(&mut self, app: &App, user: &User, count: usize) -> Result<Portion> {
         ensure!(self.pending.is_none(), Failure(0x80040102));
         if self.plan.is_none() {
             if count == 0 {
-                return Ok((
-                    Portion {
-                        status: 2,
-                        progress: 0,
-                        total: u16::MAX,
-                        bytes: Vec::new(),
-                    },
-                    None,
-                ));
+                return Ok(Portion {
+                    status: 2,
+                    progress: 0,
+                    total: u16::MAX,
+                    bytes: Vec::new(),
+                });
             }
-            self.plan = Some(self.hierarchy(app, user).await?);
+            self.plan = Some(if self.configuration.kind == 2 {
+                Plan::Hierarchy(self.hierarchy(app, user).await?)
+            } else {
+                Plan::Contents(
+                    contents::Plan::capture(
+                        app,
+                        user,
+                        self.folder,
+                        self.configuration.clone(),
+                        self.codepage,
+                        self.memory.clone(),
+                        self.state.clone(),
+                    )
+                    .await?,
+                )
+            });
         }
-        let mut candidate = self.plan.as_ref().expect("built download").cursor.clone();
-        let portion = candidate.buffer(app, user, count).await?;
-        Ok((portion, Some(candidate)))
-    }
-    pub fn commit(&mut self, cursor: Option<Cursor>, done: bool) {
-        if let Some(cursor) = cursor {
-            let plan = self.plan.as_mut().expect("prepared download");
-            plan.cursor = cursor;
-            plan.done = done;
+        match self.plan.as_mut().expect("built download") {
+            Plan::Hierarchy(plan) => {
+                let mut candidate = plan.cursor.clone();
+                let portion = candidate.buffer(app, user, count).await?;
+                plan.prepared = Some((candidate, portion.status == 3));
+                Ok(portion)
+            }
+            Plan::Contents(plan) => plan.prepare(app, user, count).await,
         }
     }
-    async fn hierarchy(&self, app: &App, user: &User) -> Result<Plan> {
+    pub fn commit(&mut self) {
+        match self.plan.as_mut() {
+            Some(Plan::Hierarchy(plan)) => {
+                if let Some((cursor, done)) = plan.prepared.take() {
+                    plan.cursor = cursor;
+                    plan.done = done;
+                }
+            }
+            Some(Plan::Contents(plan)) => plan.commit(),
+            None => {}
+        }
+    }
+    async fn hierarchy(&self, app: &App, user: &User) -> Result<Hierarchy> {
         let cpu = app.cpu_permit()?;
         let data = app.mapi_sessions.streams.admit(user.id)?;
         let index = app.mapi_sessions.streams.admit(user.id)?;
@@ -380,16 +423,17 @@ impl Context {
                 }))
             });
             let [given, seen] = final_state;
-            let final_state = [given?, seen?];
+            let final_state = vec![given?, seen?];
             state_element(&mut out, &final_state)?;
             out.marker(0x40140003)?;
             Ok((fast_transfer::finish(out, None, Some(folder))?, final_state))
         })
         .await??;
-        Ok(Plan {
+        Ok(Hierarchy {
             cursor: Cursor::snapshot(download),
             final_state,
             done: false,
+            prepared: None,
         })
     }
 }
@@ -404,11 +448,19 @@ fn state_element<W: std::io::Write, I: std::io::Write>(
     out: &mut Encoder<W, I>,
     state: &State,
 ) -> Result<()> {
+    state_values(out, state.iter().map(|property| &property.value))
+}
+fn state_values<'a, W: std::io::Write, I: std::io::Write>(
+    out: &mut Encoder<W, I>,
+    values: impl IntoIterator<Item = &'a GuidSet>,
+) -> Result<()> {
     out.marker(0x403a0003)?;
-    // MS-OXCFXICS 3.2.5.2.1: Given retains its Integer32 tag but its value is
-    // serialized as Binary. Both wire tag forms are accepted on upload.
-    for (tag, property) in [GIVEN, SEEN].into_iter().zip(state) {
-        out.binary(tag, &property.value.encode()?)?;
+    // Given keeps its Integer32 tag but serializes a Binary value.
+    for (tag, value) in [GIVEN, SEEN, 0x67da0102, 0x67d20102]
+        .into_iter()
+        .zip(values)
+    {
+        out.binary(tag, &value.encode()?)?;
     }
     out.marker(0x403b0003)
 }

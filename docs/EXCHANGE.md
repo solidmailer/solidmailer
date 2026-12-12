@@ -82,8 +82,8 @@ and the original EntryID. A captured item finishes consistently across later
 edits or deletion; subsequent items are resolved when reached. RecoverMode emits
 an explicit warning for a missing or inaccessible item and continues with the
 next item; without recovery the failure terminates that context. Unsaved
-message-level edits, recursive folder downloads and message-content synchronization
-remain release work and return explicit errors where unsupported.
+message-level edits and recursive folder downloads remain release work and return
+explicit errors where unsupported.
 Per-message and folder-level read/unread operations share native flags and the
 EWS/EAS membership journal. They preserve the content change key, change number
 and modification time while still advancing read-state synchronization. Content
@@ -107,7 +107,7 @@ immutable while it is downloaded.
 Changes made afterward remain available in the next synchronization.
 
 Transfer-state handles contain independent snapshots. They return the initial
-state until the complete hierarchy download has been delivered, then the final
+state until the complete download has been delivered, then the final
 state. Change-number gaps are compacted only through the captured view's ceiling;
 Given IDs describe delivered folders and reported removals. State input and
 metadata work have explicit global and account memory admission, including work
@@ -116,7 +116,26 @@ malformed replacement uploads are refused without replacing the last good input
 state. Atomic folder graph updates preserve native parent IDs through name swaps,
 subtree renames and moves under newly created folders. An additive migration
 repairs stale parent metadata and reports the corrections to native clients.
-Native contents downloads, uploads and conflict handling remain in progress.
+Native contents synchronization downloads normal mail from the shared store.
+It captures bounded folder metadata and resolves each changed message when that
+item is reached. The captured MIME, recipients, attachments and version headers
+then finish consistently through subsequent edits or deletion. Required change
+headers survive property filters. Optional progress records, newest-first order,
+read-only changes, restriction removals and folder-view deletions are covered by
+an independent binary client over TLS. A database timeout leaves the same
+context retryable without treating unqueried messages as deleted.
+
+Clients retain separate state for each folder and restriction. Supported scopes
+combine delivery/modification time, size, associated status and content-versioned
+Draft/attachment flag tests. Unsupported or read-dependent restrictions return
+an explicit error. Read changes do not force a MIME download, and a freshly
+captured message's read flag takes precedence over an older queued read change.
+Only delivered content versions advance Seen state; compaction stays below the
+captured ceiling so a later body cannot hide an earlier post-capture append.
+NoDeletions and IgnoreNoLonger retain the corresponding Given IDs. Associated
+message storage, typed calendar/contact contents, uploads and conflict handling
+remain release work; a populated DAV folder is not reported as an empty mail
+folder. The existing empty associated-message set retains uploaded FAI state.
 Native message creation, property edits and SaveChanges now share the same mail
 store. Unsaved changes remain private to their handle. Saving preserves each
 MAPI folder-view ID and any existing EWS public identity while replacing the
@@ -290,8 +309,7 @@ cursors follow surviving row identities through renames and deletions. Resetting
 a table clears its columns and cursor, and suspends the watch until another
 successful view operation. Hierarchy suppression of the caller's own notifications
 is currently refused explicitly. Informative row notifications, move/copy events
-for message transfers, search-folder events and message-content synchronization remain
-release work.
+for message transfers and search-folder events remain release work.
 Retained stream data uses anonymous files created with mode `0600`, reclaimed
 when handles or contexts are released. Limits apply across all contexts: 32 files
 and 256 MiB per account, 256 files and 512 MiB server-wide. Admission precedes

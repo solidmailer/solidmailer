@@ -30,7 +30,7 @@ pub(super) struct Selection {
     pub children: bool,
 }
 impl Selection {
-    fn allows(&self, tag: u32) -> bool {
+    pub(super) fn allows(&self, tag: u32) -> bool {
         self.tags.iter().any(|value| *value >> 16 == tag >> 16) == self.include
     }
     fn all() -> Self {
@@ -40,6 +40,98 @@ impl Selection {
             children: true,
         }
     }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Synchronized {
+    pub id: u64,
+    pub change: u64,
+    pub read: u64,
+}
+/// Render one actual message change, with its fixed ICS header, from the same
+/// immutable capture as its body and children. No mailbox MIME is prefetched.
+pub(super) async fn synchronize(
+    app: &App,
+    user: &User,
+    folder: u64,
+    mid: u64,
+    configuration: super::sync::Configuration,
+    codepage: u32,
+) -> Result<Option<(Arc<Download>, Synchronized)>> {
+    let data = app.mapi_sessions.streams.admit(user.id)?;
+    let index = app.mapi_sessions.streams.admit(user.id)?;
+    let (source, loaded) = attachments::load_current(app, user, folder, mid).await?;
+    let (record_root, metadata) = loaded.metadata(app, user.id).await?;
+    let identity = user.into();
+    let directory = app.config.data_dir.clone();
+    loaded
+        .run(move |raw, root| {
+            let mut props = root.properties(identity)?;
+            if !super::sync::matches(&configuration.restriction, &props)? {
+                return Ok(None);
+            }
+            let parsed = crate::mail::parsed(raw)?;
+            let message = attachments::message(&parsed, source)?;
+            let mut out = Encoder::new(
+                BufWriter::with_capacity(65536, data.file(&directory)?),
+                BufWriter::with_capacity(8192, index.file(&directory)?),
+                configuration.options & !0x10,
+                codepage,
+            )?;
+            let size = props
+                .value(0x0e080003, true)
+                .ok_or(CoreError::NotFound)?
+                .1
+                .clone();
+            if configuration.flags & 0x8000 != 0 {
+                out.marker(0x4075000b)?;
+                out.property(3, &size)?;
+                out.property(0xb, &Value::Bool(false))?;
+            }
+            out.marker(0x40120003)?;
+            for tag in [0x65e00102, 0x30080040, 0x65e20102, 0x65e30102] {
+                out.property(tag, props.value(tag, true).ok_or(CoreError::NotFound)?.1)?;
+            }
+            out.property(0x67aa000b, &Value::Bool(false))?;
+            if configuration.extra & 1 != 0 {
+                out.property(0x674a0014, &Value::Long(mid))?;
+            }
+            if configuration.extra & 2 != 0 {
+                out.property(0x0e080003, &size)?;
+            }
+            if configuration.extra & 4 != 0 {
+                out.property(
+                    0x67a40014,
+                    &Value::Long(identifiers::short(root.change_number)?),
+                )?;
+            }
+            out.marker(0x40150003)?;
+            for id in [0x65e0, 0x3008, 0x65e2, 0x65e3] {
+                props.remove(id);
+            }
+            let selection = Selection {
+                include: configuration.flags & 0x80 != 0,
+                tags: configuration.tags,
+                children: true,
+            };
+            let mut render = Render {
+                out: &mut out,
+                identity,
+                root,
+                record_root,
+                metadata: metadata.as_ref(),
+                change_metadata: true,
+            };
+            render.message_properties(source, root, message, &selection, 0, props)?;
+            Ok(Some((
+                finish(out, None, None)?,
+                Synchronized {
+                    id: root.counter as u64,
+                    change: root.change_number as u64,
+                    read: root.read_number as u64,
+                },
+            )))
+        })
+        .await
 }
 pub(super) struct Download {
     pub data: Arc<streams::Buffer>,

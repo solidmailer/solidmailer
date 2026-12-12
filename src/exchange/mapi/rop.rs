@@ -1310,7 +1310,7 @@ async fn single(
                     return Err(Failure(code).into());
                 }
                 let maximum = usize::from(*count).min(out.remaining().saturating_sub(9));
-                let (portion, next) = match sync.prepare(app, user, maximum).await {
+                let portion = match sync.prepare(app, user, maximum).await {
                     Ok(result) => result,
                     Err(error) => {
                         if !matches!(core::classify_error(&error), Some(CoreError::RateLimited)) {
@@ -1325,7 +1325,7 @@ async fn single(
                 out.byte(0)?;
                 out.u16(portion.bytes.len() as u16)?;
                 out.raw(&portion.bytes)?;
-                sync.commit(next, portion.status == 3);
+                sync.commit();
                 return Ok(());
             }
             let (mut cursor, error) = match object(context, handles, request)? {
