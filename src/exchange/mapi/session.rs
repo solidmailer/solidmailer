@@ -41,6 +41,13 @@ pub(super) enum Object {
         logon: u8,
         id: u64,
     },
+    Message {
+        logon: u8,
+        folder: u64,
+        id: u64,
+        codepage: u32,
+        writable: bool,
+    },
     Table {
         logon: u8,
         rows: Arc<super::tables::Snapshot>,
@@ -52,9 +59,10 @@ pub(super) enum Object {
 impl Object {
     pub fn logon(&self) -> u8 {
         match self {
-            Self::Store { logon } | Self::Folder { logon, .. } | Self::Table { logon, .. } => {
-                *logon
-            }
+            Self::Store { logon }
+            | Self::Folder { logon, .. }
+            | Self::Message { logon, .. }
+            | Self::Table { logon, .. } => *logon,
         }
     }
 }

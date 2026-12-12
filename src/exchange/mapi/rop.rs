@@ -1,6 +1,7 @@
 //! Parsed ROP batches. Each operation owns its transaction, so delivery can
 //! acquire all recipient fences in the same order as SMTP and JMAP.
 use super::{
+    messages,
     properties::{self, Properties},
     rpc,
     session::{Context, Fault, Object},
@@ -19,7 +20,7 @@ use chrono::{Datelike, Timelike};
 struct Unsupported;
 #[derive(Debug, thiserror::Error)]
 #[error("MAPI operation failed")]
-struct Failure(u32);
+pub(super) struct Failure(pub u32);
 enum Operation {
     Release,
     Logon {
@@ -36,6 +37,16 @@ enum Operation {
         folder: u64,
         mode: u8,
     },
+    OpenMessage {
+        output: u8,
+        codepage: u16,
+        folder: u64,
+        mode: u8,
+        message: u64,
+    },
+    Recipients {
+        start: u32,
+    },
     Properties {
         size: u16,
         unicode: bool,
@@ -47,6 +58,10 @@ enum Operation {
     },
     PropertyList,
     Hierarchy {
+        output: u8,
+        flags: u8,
+    },
+    Contents {
         output: u8,
         flags: u8,
     },
@@ -79,7 +94,11 @@ struct Request {
 }
 impl Request {
     fn response_index(&self) -> u8 {
-        if let Operation::Open { output, .. } | Operation::Hierarchy { output, .. } = self.op {
+        if let Operation::Open { output, .. }
+        | Operation::Hierarchy { output, .. }
+        | Operation::Contents { output, .. }
+        | Operation::OpenMessage { output, .. } = self.op
+        {
             output
         } else {
             self.index
@@ -92,10 +111,12 @@ impl Request {
             Operation::State => 10,
             Operation::Receive { .. } => 15,
             Operation::Open { .. } => 8,
+            Operation::OpenMessage { .. } => 14,
+            Operation::Recipients { .. } => 7,
             Operation::Properties { tags, .. } => 6 + Properties::minimum(tags),
             Operation::AllProperties { .. } => 6 + 2 + 128 * 8,
             Operation::PropertyList => 6 + 2 + 128 * 4,
-            Operation::Hierarchy { .. } => 10,
+            Operation::Hierarchy { .. } | Operation::Contents { .. } => 10,
             Operation::Columns { .. } | Operation::TableStatus => 7,
             Operation::Rows { .. } => 9,
             Operation::Position => 14,
@@ -144,6 +165,18 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 folder: rops.u64()?,
                 mode: rops.byte()?,
             },
+            3 => Operation::OpenMessage {
+                output: rops.byte()?,
+                codepage: rops.u16()?,
+                folder: rops.u64()?,
+                mode: rops.byte()?,
+                message: rops.u64()?,
+            },
+            0xf => {
+                let start = rops.u32()?;
+                ensure!(rops.u16()? == 0, Fault(12));
+                Operation::Recipients { start }
+            }
             7 => {
                 let size = rops.u16()?;
                 let unicode = rops.u16()? != 0;
@@ -165,6 +198,10 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
             },
             9 => Operation::PropertyList,
             4 => Operation::Hierarchy {
+                output: rops.byte()?,
+                flags: rops.byte()?,
+            },
+            5 => Operation::Contents {
                 output: rops.byte()?,
                 flags: rops.byte()?,
             },
@@ -468,10 +505,15 @@ async fn single(
                 app.config.max_message_bytes,
             )
             .await?;
-            let bytes = if let Operation::Properties { tags, .. } = &request.op {
-                props.row(tags, *unicode, context.codepage, *size, out.remaining())?
+            let codepage = if let Object::Message { codepage, .. } = selected {
+                codepage
             } else {
-                props.all(*unicode, context.codepage, *size, out.remaining())?
+                context.codepage
+            };
+            let bytes = if let Operation::Properties { tags, .. } = &request.op {
+                props.row(tags, *unicode, codepage, *size, out.remaining())?
+            } else {
+                props.all(*unicode, codepage, *size, out.remaining())?
             };
             out.raw(&bytes)?;
             tx.commit().await?;
@@ -495,11 +537,15 @@ async fn single(
             }
             tx.commit().await?;
         }
-        Operation::Hierarchy { output, flags } => {
+        Operation::Hierarchy { output, flags } | Operation::Contents { output, flags } => {
             let Object::Folder { id, .. } = object(context, handles, request)? else {
                 return Err(Failure(0x80040102).into());
             };
-            let rows = tables::hierarchy(app, user, *id, *flags).await?;
+            let rows = if matches!(request.op, Operation::Contents { .. }) {
+                tables::contents(app, user, *id, *flags).await?
+            } else {
+                tables::hierarchy(app, user, *id, *flags).await?
+            };
             out.u32(rows.rows.len() as u32)?;
             let unicode = flags & 0x40 != 0;
             handles[*output as usize] = context.allocate(Object::Table {
@@ -509,6 +555,86 @@ async fn single(
                 position: 0,
                 unicode,
             })?;
+        }
+        Operation::OpenMessage {
+            output,
+            codepage,
+            folder,
+            mode,
+            message,
+        } => {
+            ensure!(
+                matches!(
+                    object(context, handles, request)?,
+                    Object::Store { .. } | Object::Folder { .. }
+                ),
+                Failure(0x80040108)
+            );
+            ensure!(mode & 4 == 0, Failure(0x8004010f));
+            let codepage = if *codepage == 0x0fff {
+                context.codepage
+            } else {
+                u32::from(*codepage)
+            };
+            ensure!(matches!(codepage, 1252 | 65001), Failure(0x80040102));
+            let mut tx = app.pool.begin().await?;
+            let item = messages::open(&mut tx, user.id, *folder, *message).await?;
+            let recipients = item.recipients()?.len();
+            out.byte(0)?; // No named properties on MIME mail yet.
+            // TypedString permits absence when a large subject must be read
+            // through its property stream. Leave the fixed recipient fields.
+            if let Some((prefix, subject)) = item.subjects() {
+                if (prefix.encode_utf16().count() + subject.encode_utf16().count()) * 2 + 6
+                    <= out.remaining().saturating_sub(5)
+                {
+                    out.byte(4)?;
+                    out.unicode(&prefix)?;
+                    out.byte(4)?;
+                    out.unicode(subject)?;
+                } else {
+                    out.byte(0)?;
+                    out.byte(0)?;
+                }
+            } else {
+                out.byte(0)?;
+                out.byte(0)?;
+            }
+            out.u16(recipients as u16)?;
+            out.u16(0)?;
+            let mut rows = Writer::new(out.remaining().saturating_sub(1));
+            let count = item.recipient_rows(0, false, codepage, &mut rows)?;
+            out.byte(count)?;
+            out.raw(&rows.finish())?;
+            tx.commit().await?;
+            handles[*output as usize] = context.allocate(Object::Message {
+                logon: request.logon,
+                folder: *folder,
+                id: *message,
+                codepage,
+                writable: mode & 1 != 0,
+            })?;
+        }
+        Operation::Recipients { start } => {
+            let Object::Message {
+                folder,
+                id,
+                codepage,
+                ..
+            } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040102).into());
+            };
+            let mut tx = app.pool.begin().await?;
+            let item = messages::open(&mut tx, user.id, *folder, *id).await?;
+            let mut rows = Writer::new(out.remaining().saturating_sub(1));
+            let count = item.recipient_rows(*start as usize, true, *codepage, &mut rows)?;
+            ensure!(
+                count > 0 || *start as usize >= item.recipients()?.len(),
+                Failure(0x47d)
+            );
+            out.byte(count)?;
+            out.raw(&rows.finish())?;
+            tx.commit().await?;
         }
         Operation::Columns { flags, tags } => {
             ensure!(*flags & !1 == 0, Failure(0x80070057));

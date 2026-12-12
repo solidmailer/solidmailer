@@ -58,15 +58,18 @@ the native flagged/completed keyword stays unchanged.
 
 The MAPI/HTTP development adapter has native binary framing, DIRECT2 decoding,
 authenticated mailbox and address-book context lifecycles, private mailbox logon,
-stable folder IDs, receive-folder lookup, store/folder property reads and folder
-hierarchy tables. Independent TLS checks cover account and credential isolation,
-Unicode property rows, response limits, paging and deletion between pages.
-Hierarchy snapshots share the global mail snapshot budget; each context also has
+stable folder IDs, receive-folder lookup, store/folder/message property reads,
+hierarchy and mail contents tables, message opening and recipient reads.
+Independent TLS checks cover account and credential isolation, native JMAP
+messages, Unicode recipients, typed property errors, response limits, live read
+flags, forward/backward paging and deletion between pages. Contents projections
+use indexed reads and bounded metadata batches instead of loading mailbox MIME.
+Snapshots share the global mail snapshot budget; each context also has
 handle and table limits. MIME replacement and backup/restore preserve the native
 membership IDs reserved for MAPI message instances.
 
-Mailbox content operations, address-book queries, notifications and synchronization
-are still unfinished; the context lifecycle alone does not provide those features.
+Message bodies and attachments, mail mutations and delivery, address-book queries,
+notifications and synchronization are still unfinished.
 EWS calendar/contact operations also remain unfinished. The original v0.0.1 scope
 still includes these paths.
 Classic Outlook for Microsoft 365 on Windows must complete the real-client test

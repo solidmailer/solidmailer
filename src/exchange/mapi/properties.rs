@@ -14,6 +14,9 @@ pub(super) enum Value {
     Text(String),
     Binary(Vec<u8>),
     Time(u64),
+    /// The persisted value exceeds this projection's allocation limit. Keep
+    /// its real type so callers receive NotEnoughMemory and can open a stream.
+    TooLarge(u16),
 }
 impl Value {
     pub fn kind(&self) -> u16 {
@@ -24,10 +27,12 @@ impl Value {
             Self::Text(_) => 0x1f,
             Self::Binary(_) => 0x102,
             Self::Time(_) => 0x40,
+            Self::TooLarge(kind) => *kind,
         }
     }
     fn write(&self, out: &mut Writer, kind: u16, codepage: u32) -> Result<()> {
         match self {
+            Self::TooLarge(_) => Err(malformed()),
             Self::Int(value) => out.u32(*value),
             Self::Long(value) | Self::Time(value) => out.u64(*value),
             Self::Bool(value) => out.byte(u8::from(*value)),
@@ -78,7 +83,7 @@ impl Properties {
         if kind == 0 {
             self.0.range(id..=id | 0xffff).next().map(|(_, value)| {
                 (
-                    if matches!(value, Value::Text(_)) && !unicode {
+                    if matches!(value, Value::Text(_) | Value::TooLarge(0x1f)) && !unicode {
                         0x1e
                     } else {
                         value.kind()
@@ -96,7 +101,7 @@ impl Properties {
         self.0
             .iter()
             .map(|(tag, value)| {
-                if !unicode && matches!(value, Value::Text(_)) {
+                if !unicode && matches!(value, Value::Text(_) | Value::TooLarge(0x1f)) {
                     tag & 0xffff0000 | 0x1e
                 } else {
                     *tag

@@ -1,6 +1,6 @@
 //! Stable hierarchy cursors share the server-wide snapshot admission budget.
 use super::{
-    identifiers,
+    identifiers, messages,
     properties::{Properties, Value},
     store::{self, Folder, Kind},
     wire::Writer,
@@ -17,7 +17,77 @@ use uuid::Uuid;
 
 pub(super) struct Snapshot {
     pub rows: Vec<(u64, u32)>,
+    kind: TableKind,
     _permit: OwnedSemaphorePermit,
+}
+#[derive(Clone, Copy)]
+enum TableKind {
+    Hierarchy,
+    Contents { folder: u64, mailbox: Option<Uuid> },
+}
+pub(super) async fn contents(
+    app: &App,
+    user: &User,
+    folder: u64,
+    flags: u8,
+) -> Result<Arc<Snapshot>> {
+    ensure!(
+        flags & !0x7a == 0,
+        CoreError::Invalid("unsupported contents table flags".into())
+    );
+    let mut tx = app.pool.begin().await?;
+    crate::core::lock_owner(&mut tx, user.id).await?;
+    ensure!(
+        store::exists(&mut tx, user.id, folder).await?,
+        CoreError::NotFound
+    );
+    let mailbox = messages::mailbox(&mut tx, user.id, folder).await?;
+    if mailbox.is_none() {
+        // DAV contents require their typed message adapter; never silently
+        // report a populated calendar or address book as an empty mail table.
+        let dav: bool = sqlx::query_scalar(
+            "SELECT kind='dav_folder' FROM exchange_objects WHERE owner_id=$1 AND id=$2",
+        )
+        .bind(user.id)
+        .bind(identifiers::counter(folder)?)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(!dav, super::rop::Failure(0x80040102));
+    }
+    let count: i64 = if flags & 0x22 == 0 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2",
+        )
+        .bind(user.id)
+        .bind(mailbox)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        0
+    };
+    ensure!(count <= 300000, CoreError::Quota);
+    let permit = app
+        .snapshot_budget
+        .clone()
+        .try_acquire_many_owned(count as u32)
+        .map_err(|_| CoreError::RateLimited)?;
+    let ids: Vec<i64> = if count > 0 {
+        sqlx::query_scalar("SELECT mapi_id FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 ORDER BY mapi_id LIMIT 300001")
+            .bind(user.id).bind(mailbox).fetch_all(&mut *tx).await?
+    } else {
+        Vec::new()
+    };
+    ensure!(ids.len() == count as usize, CoreError::RateLimited);
+    let rows = ids
+        .into_iter()
+        .map(|id| Ok((identifiers::short(id)?, 0)))
+        .collect::<Result<Vec<_>>>()?;
+    tx.commit().await?;
+    Ok(Arc::new(Snapshot {
+        rows,
+        kind: TableKind::Contents { folder, mailbox },
+        _permit: permit,
+    }))
 }
 pub(super) async fn hierarchy(
     app: &App,
@@ -80,6 +150,7 @@ pub(super) async fn hierarchy(
     tx.commit().await?;
     Ok(Arc::new(Snapshot {
         rows,
+        kind: TableKind::Hierarchy,
         _permit: permit,
     }))
 }
@@ -175,6 +246,13 @@ pub(super) async fn query(
         flags & !3 == 0 && !columns.is_empty(),
         CoreError::Invalid("invalid table query".into())
     );
+    if let TableKind::Contents { folder, mailbox } = snapshot.kind {
+        return query_contents(
+            app, user, snapshot, folder, mailbox, columns, position, unicode, codepage, flags,
+            forward, count, out,
+        )
+        .await;
+    }
     let mut tx = app.pool.begin().await?;
     let folders = store::folders(&mut tx, user.id).await?;
     let mapped = folders
@@ -223,6 +301,7 @@ pub(super) async fn query(
     .await?;
     let mut rows = Writer::new(out.remaining().saturating_sub(3));
     let mut returned = 0;
+    let mut row_sizes = Vec::new();
     for (index, folder, depth) in selected {
         // Leave the next row for another request when its minimum error row
         // cannot fit. Never advance past an unreturned live row.
@@ -239,18 +318,160 @@ pub(super) async fn query(
             total,
             unread,
         )?;
-        rows.raw(&props.row(columns, unicode, codepage, 0, rows.remaining())?)?;
+        let encoded = props.row(columns, unicode, codepage, 0, rows.remaining())?;
+        row_sizes.push(encoded.len());
+        rows.raw(&encoded)?;
         returned += 1;
     }
     tx.commit().await?;
-    out.byte(if cursor == 0 {
-        0
-    } else if cursor == snapshot.rows.len() {
+    write_rows(
+        out,
+        cursor,
+        snapshot.rows.len(),
+        forward,
+        returned,
+        rows.finish(),
+        row_sizes,
+    )?;
+    Ok(if flags & 1 != 0 { position } else { cursor })
+}
+
+async fn query_contents(
+    app: &App,
+    user: &User,
+    snapshot: &Snapshot,
+    folder: u64,
+    mailbox: Option<Uuid>,
+    columns: &[u32],
+    position: usize,
+    unicode: bool,
+    codepage: u32,
+    flags: u8,
+    forward: bool,
+    count: u16,
+    out: &mut Writer,
+) -> Result<usize> {
+    let mut tx = app.pool.begin().await?;
+    ensure!(
+        store::exists(&mut tx, user.id, folder).await?,
+        CoreError::NotFound
+    );
+    let mut cursor = position.min(snapshot.rows.len());
+    let mut rows = Writer::new(out.remaining().saturating_sub(3));
+    let mut returned = 0u16;
+    let mut row_sizes = Vec::new();
+    // At most 128 bounded metadata projections are resident at once. Indexed
+    // range reads jump over deleted entries without false end-of-table rows or
+    // thousands of empty metadata queries.
+    while returned < count
+        && rows.remaining() >= Properties::minimum(columns)
+        && if forward {
+            cursor < snapshot.rows.len()
+        } else {
+            cursor > 0
+        }
+    {
+        let Some(mailbox) = mailbox else { break };
+        let lower = identifiers::counter(snapshot.rows[if forward { cursor } else { 0 }].0)?;
+        let upper = identifiers::counter(
+            snapshot.rows[if forward {
+                snapshot.rows.len() - 1
+            } else {
+                cursor - 1
+            }]
+            .0,
+        )?;
+        let messages = messages::range(
+            &mut tx,
+            user.id,
+            folder,
+            mailbox,
+            lower,
+            upper,
+            forward,
+            count - returned,
+        )
+        .await?;
+        if messages.is_empty() {
+            cursor = if forward { snapshot.rows.len() } else { 0 };
+            break;
+        }
+        let mut exhausted = false;
+        for message in messages {
+            let index = snapshot.rows.partition_point(|(id, _)| {
+                identifiers::counter(*id).expect("validated snapshot identifier") < message.counter
+            });
+            let present = snapshot
+                .rows
+                .get(index)
+                .is_some_and(|(id, _)| identifiers::counter(*id).ok() == Some(message.counter));
+            // Freshly inserted memberships outside the captured set cannot
+            // appear in this cursor, including IDs allocated into a gap.
+            if !present {
+                cursor = index;
+                continue;
+            }
+            if rows.remaining() < Properties::minimum(columns) {
+                cursor = if forward { index } else { index + 1 };
+                exhausted = true;
+                break;
+            }
+            let encoded = message.properties(user.id)?.row(
+                columns,
+                unicode,
+                codepage,
+                0,
+                rows.remaining(),
+            )?;
+            row_sizes.push(encoded.len());
+            rows.raw(&encoded)?;
+            returned += 1;
+            cursor = if forward { index + 1 } else { index };
+        }
+        if exhausted {
+            break;
+        }
+    }
+    tx.commit().await?;
+    write_rows(
+        out,
+        cursor,
+        snapshot.rows.len(),
+        forward,
+        returned,
+        rows.finish(),
+        row_sizes,
+    )?;
+    Ok(if flags & 1 != 0 { position } else { cursor })
+}
+
+/// Backward reads select rows preceding the cursor, but the selected window
+/// is serialized in table order (MS-OXCTABL 3.2.5.5), not in traversal order.
+fn write_rows(
+    out: &mut Writer,
+    cursor: usize,
+    total: usize,
+    forward: bool,
+    count: u16,
+    bytes: Vec<u8>,
+    sizes: Vec<usize>,
+) -> Result<()> {
+    out.byte(if forward && cursor == total {
         2
+    } else if !forward && cursor == 0 {
+        0
     } else {
         1
     })?;
-    out.u16(returned)?;
-    out.raw(&rows.finish())?;
-    Ok(if flags & 1 != 0 { position } else { cursor })
+    out.u16(count)?;
+    if forward {
+        out.raw(&bytes)?;
+    } else {
+        let mut end = bytes.len();
+        for size in sizes.into_iter().rev() {
+            end -= size;
+            out.raw(&bytes[end..end + size])?;
+        }
+    }
+    Ok(())
 }

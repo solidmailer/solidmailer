@@ -268,6 +268,7 @@ def run(port, fixture, tls):
     assert by_name["MAPI café"][2:4] == [folders[3], 1]
     assert by_name["Child 📨"][2:4] == [by_name["MAPI café"][1], 2]
     assert by_name["Calendar"][4] == "IPF.Appointment" and by_name["Contacts"][4] == "IPF.Contact"
+    assert table_rows(count=2, forward=False)[1] == found[-2:], "backward hierarchy reads reversed table order"
     seek = b"\x18\0\0\2" + struct.pack("<i", -1) + b"\1"
     assert mail.rops(seek, [table])[1] == b"\x18\0" + b"\0" * 5 + struct.pack("<i", -1)
     assert table_rows(count=1)[1] == [found[-1]]
@@ -277,7 +278,99 @@ def run(port, fixture, tls):
     origin, after_delete = table_rows(count=256)
     assert origin == 2 and len(after_delete) == total - 1 and all(row[0] != "Child 📨" for row in after_delete)
     mail.rops(b"\1\0\0", [table])
-    assert jmap("Mailbox/set", {"destroy": [parent]})["destroyed"] == [parent]
+
+    # Build native JMAP messages, then discover and read the same physical
+    # mailbox views through independent MAPI encoders and property decoders.
+    inbox_id = next(box["id"] for box in jmap("Mailbox/get", {})["list"] if box["role"] == "inbox")
+    long_subject = "L" * 9000
+    created = jmap("Email/set", {"create": {
+        "a": {"mailboxIds": {inbox_id: True}, "keywords": {"$draft": True},
+              "from": [{"email": fixture["email"], "name": "Admin café"}],
+              "to": [{"email": "alice@example.test", "name": "Alice 📨"}],
+              "cc": [{"email": "cc@example.test", "name": "Carbon"}],
+              "bcc": [{"email": "hidden@example.test", "name": "Hidden"}],
+              "subject": "Re: Native café 📨", "sentAt": "2026-01-02T03:04:05Z",
+              "textBody": [{"partId": "text", "type": "text/plain"}],
+              "bodyValues": {"text": {"value": "Shared MAPI message body.\n"}}},
+        "b": {"mailboxIds": {inbox_id: True}, "subject": "Second native message"},
+        "large": {"mailboxIds": {inbox_id: True}, "subject": long_subject},
+    }})
+    assert set(created["created"]) == {"a", "b", "large"}, created
+    native_ids = [created["created"][key]["id"] for key in ("a", "b", "large")]
+    _, contents, content_handles = mail.rops(b"\5\0\0\1\x40", [inbox_handle, 0xffffffff])
+    assert contents[:6] == b"\5\1\0\0\0\0" and struct.unpack_from("<I", contents, 6)[0] == 3
+    table = content_handles[1]
+    table_columns = [0x674a0014, 0x67480014, 0x0037001f, 0x0e070003, 0x0fff0102, 0x00390040]
+    columns_request = b"\x12\0\0\0" + struct.pack("<H", len(table_columns)) + struct.pack("<6I", *table_columns)
+    assert mail.rops(columns_request, [table])[1] == b"\x12\0" + b"\0" * 5
+    assert table_rows(flags=1, count=1) == table_rows(flags=1, count=1)
+    origin, messages = table_rows(count=100)
+    assert origin == 2 and len(messages) == 3
+    assert table_rows(count=2, forward=False)[1] == messages[-2:], "backward content reads reversed table order"
+    message = next(row for row in messages if row[2] == "Re: Native café 📨")
+    mid = message[0]
+    assert all(row[1] == folders[4] for row in messages) and len({row[0] for row in messages}) == 3
+    assert message[3] & 8 and not message[3] & 1
+    assert message[4][20:22] == b"\7\0" and len(message[4]) == 70
+    assert message[4][38:44] == struct.pack("<Q", folders[4])[2:]
+    assert message[4][62:68] == struct.pack("<Q", mid)[2:]
+    assert message[5] == 134117966450000000  # 2026-01-02T03:04:05Z as FILETIME
+    large_mid = next(row[0] for row in messages if row[2] == {"error": 0x8007000e})
+
+    def open_message(client, store_handle, folder, message_id, codepage=0x0fff, mode=0):
+        return client.rops(b"\3\0\0\1" + struct.pack("<HQBQ", codepage, folder, mode, message_id), [store_handle, 0xffffffff])
+
+    _, opened, message_handles = open_message(mail, store, folders[4], mid)
+    assert opened[:7] == b"\3\1" + b"\0" * 5
+    reader = PropertyReader(opened[7:])
+
+    def typed_string(reader):
+        typ = reader.integer(1)
+        if typ == 0:
+            return None
+        if typ == 1:
+            return ""
+        assert typ in (2, 4)
+        return reader.property(0x1e if typ == 2 else 0x1f)
+
+    prefix, normalized = typed_string(reader), typed_string(reader)
+    assert (prefix or "") + (normalized or "") == "Re: Native café 📨"
+    assert reader.integer(2) == 3 and reader.integer(2) == 0
+
+    def recipient_rows(reader, count, read=False):
+        recipients = []
+        for index in range(count):
+            row_id = reader.integer(4) if read else index
+            kind, cpid, reserved, length = reader.integer(1), reader.integer(2), reader.integer(2), reader.integer(2)
+            assert cpid == 1252 and reserved == 0
+            row = PropertyReader(reader.take(length))
+            assert row.integer(2) == 0x025b
+            email, name = row.property(0x1f), row.property(0x1f)
+            assert row.integer(2) == 0 and row.integer(1) == 0 and row.offset == len(row.value)
+            recipients.append((row_id, kind, email, name))
+        assert reader.offset == len(reader.value)
+        return recipients
+
+    recipients = recipient_rows(reader, reader.integer(1))
+    assert recipients == [(0, 1, "alice@example.test", "Alice 📨"), (1, 2, "cc@example.test", "Carbon"), (2, 3, "hidden@example.test", "Hidden")]
+    message_handle = message_handles[1]
+    _, read_recipients, _ = mail.rops(b"\x0f\0\0" + struct.pack("<IH", 1, 0), [message_handle])
+    assert read_recipients[:6] == b"\x0f\0" + b"\0" * 4
+    reader = PropertyReader(read_recipients[6:])
+    assert recipient_rows(reader, reader.integer(1), read=True) == recipients[1:]
+    values, _ = get_properties(message_handle, [0x0037001f, 0x0e1d001f, 0x003d001f, 0x0e04001f, 0x0e03001f, 0x0e02001f, 0x0e070003, 0x0e69000b])
+    assert values == ["Re: Native café 📨", "Native café 📨", "Re: ", "Alice 📨", "Carbon", "Hidden", 8, False], values
+    # Table cells and full-message projections have distinct bounded budgets.
+    _, _, large_handles = open_message(mail, store, folders[4], large_mid)
+    assert get_properties(large_handles[1], [0x0037001f])[0] == [long_subject]
+    assert get_properties(large_handles[1], [0x0037001f], size=64)[0] == [{"error": 0x8007000e}]
+    assert native_ids[0] in jmap("Email/set", {"update": {native_ids[0]: {"keywords/$seen": True}}})["updated"]
+    assert get_properties(message_handle, [0x0e070003, 0x0e69000b])[0] == [9, True]
+    assert open_message(mail, store, folders[6], mid)[1][2:6] == struct.pack("<I", 0x8004010f), "MID opened in a different folder"
+    assert mail.rops(b"\x1a\0\0" + struct.pack("<II", 0, 1), [table])[1] == b"\x1a\0" + b"\0" * 4
+    assert jmap("Email/set", {"destroy": [native_ids[1]]})["destroyed"] == [native_ids[1]]
+    origin, remaining = table_rows(count=100)
+    assert origin == 2 and len(remaining) == 2 and {row[0] for row in remaining} == {mid, large_mid}
     # A release for an unrelated LogonId must not invalidate this mailbox.
     mail.rops(b"\1\1\0", [store])
     _, state, _ = mail.rops(b"\x7b\0\0", [store])
@@ -296,7 +389,14 @@ def run(port, fixture, tls):
     _, _, alice_handles = alice_client.rops(alice_logon, [0xffffffff])
     _, foreign, _ = alice_client.rops(b"\2\0\0\1" + struct.pack("<Q", folders[4]) + b"\0", [alice_handles[0], 0xffffffff])
     assert struct.unpack_from("<I", foreign, 2)[0] == 0x8004010f
+    _, foreign, _ = open_message(alice_client, alice_handles[0], folders[4], mid)
+    assert struct.unpack_from("<I", foreign, 2)[0] == 0x8004010f, "cross-account MID opened"
     assert alice_client.call("Disconnect", b"\0" * 4)[0] == 0
+    assert native_ids[0] in jmap("Email/set", {"update": {native_ids[0]: {"mailboxIds": {parent: True}}}})["updated"]
+    _, vanished, _ = mail.rops(b"\7\0\0" + struct.pack("<HHHI", 0, 1, 1, 0x0037001f), [message_handle])
+    assert vanished == b"\7\0" + struct.pack("<I", 0x8004010f), "deleted folder view remained readable"
+    assert set(jmap("Email/set", {"destroy": [native_ids[0], native_ids[2]]})["destroyed"]) == {native_ids[0], native_ids[2]}
+    assert jmap("Mailbox/set", {"destroy": [parent]})["destroyed"] == [parent]
     mail.rops(b"\1\0\0", [store])
     _, closed, _ = mail.rops(b"\x7b\0\0", [store])
     assert struct.unpack_from("<I", closed, 2)[0] == 0x80040108

@@ -237,6 +237,11 @@ pub(super) async fn properties(
     defaults: &[u64; 13],
     maximum_message: usize,
 ) -> Result<Properties> {
+    if let Object::Message { folder, id, .. } = object {
+        return super::messages::open(tx, user.id, *folder, *id)
+            .await?
+            .properties(user.id);
+    }
     let folders = folders(tx, user.id).await?;
     let mut props = Properties::default();
     let hostname: String = sqlx::query_scalar("SELECT hostname FROM settings WHERE singleton")
@@ -351,6 +356,7 @@ pub(super) async fn properties(
             props.put(0x10f4, Property::Bool(matches!(folder.kind,Kind::Private(ref name) if !matches!(name.as_str(),"root"|"ipm"|"tasks"|"notes"|"journal"))));
         }
         Object::Table { .. } => return Err(CoreError::Forbidden.into()),
+        Object::Message { .. } => unreachable!("message properties handled above"),
     }
     // Both the store and Inbox expose the default folders used by clients.
     for (property, index) in [
