@@ -120,6 +120,16 @@ fn framing(
     let mut bytes = prefix.into_bytes();
     bytes.extend_from_slice(body);
     let mut response = Bytes::from(bytes).into_response();
+    response_headers(&mut response, headers, code, token, endpoint);
+    response
+}
+fn response_headers(
+    response: &mut Response,
+    headers: &HeaderMap,
+    code: u8,
+    token: Option<&str>,
+    endpoint: Endpoint,
+) {
     let out = response.headers_mut();
     out.insert(
         header::CONTENT_TYPE,
@@ -162,7 +172,6 @@ fn framing(
             .expect("generated cookie"),
         );
     }
-    response
 }
 async fn handle(
     state: HttpState,
@@ -172,9 +181,19 @@ async fn handle(
     body: Bytes,
     endpoint: Endpoint,
 ) -> Response {
-    let result = execute(&state, &actor, &parameters, &headers, &body, endpoint).await;
+    let result = async {
+        let (kind, client) = validate(&actor, &parameters, &headers, &body)?;
+        if endpoint == Endpoint::Mail && kind == "Execute" {
+            streamed(state, actor, &headers, body, client)
+        } else {
+            let (body, token) =
+                execute(&state, &actor, &headers, &body, endpoint, kind, client).await?;
+            Ok(framing(&headers, 0, &body, token.as_deref(), endpoint))
+        }
+    }
+    .await;
     match result {
-        Ok((body, token)) => framing(&headers, 0, &body, token.as_deref(), endpoint),
+        Ok(response) => response,
         Err(error) => {
             if let Some(error) = error.downcast_ref::<Fault>() {
                 framing(
@@ -196,14 +215,12 @@ async fn handle(
         }
     }
 }
-async fn execute(
-    state: &HttpState,
+fn validate<'a>(
     actor: &Actor,
     parameters: &Parameters,
-    headers: &HeaderMap,
+    headers: &'a HeaderMap,
     body: &[u8],
-    endpoint: Endpoint,
-) -> Result<(Vec<u8>, Option<String>)> {
+) -> Result<(&'a str, Uuid)> {
     ensure!(
         value(headers, "Content-Type", 128)?
             .split(';')
@@ -226,6 +243,68 @@ async fn execute(
             Fault(11)
         );
     }
+    Ok((kind, client))
+}
+fn streamed(
+    state: HttpState,
+    actor: Actor,
+    headers: &HeaderMap,
+    body: Bytes,
+    client: Uuid,
+) -> Result<Response> {
+    let token = cookie(headers)?.ok_or(Fault(13))?.to_owned();
+    let session =
+        state
+            .app
+            .mapi_sessions
+            .get(&token, actor.user.id, actor.credential, Endpoint::Mail)?;
+    let mut context = session.enter()?;
+    ensure!(context.client == client, Fault(4));
+    let admission = state
+        .app
+        .mapi_sessions
+        .executions
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| CoreError::RateLimited)?;
+    let operation = session.operation();
+    let prepared = super::rop::prepare(&body)?;
+    let execution = async move {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            prepared.execute(&state.app, &actor.user, &mut context),
+        )
+        .await;
+        match result {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(error)) => {
+                session.invalidate();
+                Err(error)
+            }
+            Err(_) => {
+                state.app.mapi_sessions.remove(
+                    &token,
+                    actor.user.id,
+                    actor.credential,
+                    Endpoint::Mail,
+                )?;
+                Err(Fault(1).into())
+            }
+        }
+    };
+    let mut response = super::progress::response(execution, operation, admission);
+    response_headers(&mut response, headers, 0, None, Endpoint::Mail);
+    Ok(response)
+}
+async fn execute(
+    state: &HttpState,
+    actor: &Actor,
+    headers: &HeaderMap,
+    body: &[u8],
+    endpoint: Endpoint,
+    kind: &str,
+    client: Uuid,
+) -> Result<(Vec<u8>, Option<String>)> {
     let connect = (endpoint == Endpoint::Mail && kind == "Connect")
         || (endpoint == Endpoint::AddressBook && kind == "Bind");
     if connect {
@@ -290,30 +369,8 @@ async fn execute(
         .app
         .mapi_sessions
         .get(token, actor.user.id, actor.credential, endpoint)?;
-    let mut context = session.enter()?;
+    let context = session.enter()?;
     ensure!(context.client == client, Fault(4));
-    if endpoint == Endpoint::Mail && kind == "Execute" {
-        let mut operation = session.operation();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            super::rop::execute(&state.app, &actor.user, &mut context, body),
-        )
-        .await;
-        return match result {
-            Ok(Ok(bytes)) => {
-                operation.complete();
-                Ok((bytes, None))
-            }
-            Ok(Err(error)) => Err(error),
-            Err(_) => {
-                state
-                    .app
-                    .mapi_sessions
-                    .remove(token, actor.user.id, actor.credential, endpoint)?;
-                Err(Fault(1).into())
-            }
-        };
-    }
     if kind == "PING" {
         ensure!(body.is_empty(), Fault(12));
         return Ok((Vec::new(), None));

@@ -4,6 +4,7 @@ mod editors;
 mod embedded;
 mod identifiers;
 mod messages;
+mod progress;
 mod properties;
 mod read_flags;
 mod rop;

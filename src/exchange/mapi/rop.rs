@@ -449,12 +449,18 @@ fn too_small(input: &[u8], handles: &[u32], needed: usize, maximum: usize) -> Re
     }
     reply(0, &rpc::pack(&out.finish(), maximum)?)
 }
-pub(super) async fn execute(
-    app: &App,
-    user: &User,
-    context: &mut Context,
-    body: &[u8],
-) -> Result<Vec<u8>> {
+pub(super) struct Prepared(Plan);
+enum Plan {
+    Reply(Vec<u8>),
+    Batch {
+        requests: Vec<Request>,
+        handles: Vec<u32>,
+        maximum: usize,
+    },
+}
+/// Parse and admit the complete binary batch before the transport acknowledges
+/// it. No handle or persistent state is changed during preparation.
+pub(super) fn prepare(body: &[u8]) -> Result<Prepared> {
     let mut input = Reader::new(body);
     input.u32().map_err(|_| Fault(12))?;
     let raw = input.binary32(262144).map_err(|_| Fault(12))?;
@@ -463,11 +469,13 @@ pub(super) async fn execute(
     input.finish().map_err(|_| Fault(12))?;
     let blocks = rpc::unpack(raw, 262144).map_err(|_| Fault(12))?;
     if blocks.len() != 1 {
-        return reply(0x80040102, &[]);
+        return Ok(Prepared(Plan::Reply(reply(0x80040102, &[])?)));
     }
-    let (requests, mut handles) = match parse(&blocks[0]) {
+    let (requests, handles) = match parse(&blocks[0]) {
         Ok(value) => value,
-        Err(error) if error.is::<Unsupported>() => return reply(0x80040102, &[]),
+        Err(error) if error.is::<Unsupported>() => {
+            return Ok(Prepared(Plan::Reply(reply(0x80040102, &[])?)));
+        }
         Err(_) => return Err(Fault(12).into()),
     };
     let needed = 2
@@ -477,69 +485,88 @@ pub(super) async fn execute(
             .map(Request::reserved_response)
             .sum::<usize>();
     if maximum < 8 || needed > maximum - 8 || needed > u16::MAX as usize {
-        return too_small(&blocks[0], &handles, needed, maximum);
+        return Ok(Prepared(Plan::Reply(too_small(
+            &blocks[0], &handles, needed, maximum,
+        )?)));
     }
-    let response_maximum = (maximum - 8).min(u16::MAX as usize);
-    let mut output = Writer::new(response_maximum - 2 - handles.len() * 4);
-    let mut reserved: usize = requests.iter().map(Request::reserved_response).sum();
-    for request in requests {
-        reserved -= request.reserved_response();
-        if matches!(request.op, Operation::Release) {
-            let handle = handles[request.index as usize];
-            if context
-                .handles
-                .get(&handle)
-                .is_some_and(|object| object.logon() == request.logon)
-            {
-                if let Some(object) = context.handles.remove(&handle) {
-                    if matches!(object, Object::Store { .. }) {
-                        context.release_logon(object.logon());
-                    }
-                }
-            }
-            handles[request.index as usize] = u32::MAX;
-            continue;
-        }
-        // Reserve every later operation's mandatory reply before allowing a
-        // variable property value to consume the remaining response buffer.
-        let payload_maximum = (output.remaining() - reserved - 6).min(properties::ROW_LIMIT);
-        let mut payload = Writer::new(payload_maximum);
-        let result = single(app, user, context, &mut handles, &request, &mut payload).await;
-        output.byte(request.tag)?;
-        output.byte(request.response_index())?;
-        match result {
-            Ok(()) => {
-                output.u32(0)?;
-                output.raw(&payload.finish())?;
-            }
-            Err(error) => {
-                let code = if let Some(error) = error.downcast_ref::<Failure>() {
-                    error.0
-                } else {
-                    match core::classify_error(&error) {
-                        Some(CoreError::NotFound) => 0x8004010f,
-                        Some(CoreError::Unauthorized | CoreError::Forbidden) => 0x80070005,
-                        Some(CoreError::Quota) => 0x8004060c,
-                        Some(CoreError::RateLimited) => 0x8004010b,
-                        Some(CoreError::Invalid(_)) => 0x80070057,
-                        _ => {
-                            tracing::error!(error=%error,"MAPI operation failed");
-                            0x80004005
+    Ok(Prepared(Plan::Batch {
+        requests,
+        handles,
+        maximum,
+    }))
+}
+impl Prepared {
+    pub async fn execute(self, app: &App, user: &User, context: &mut Context) -> Result<Vec<u8>> {
+        let (requests, mut handles, maximum) = match self.0 {
+            Plan::Reply(bytes) => return Ok(bytes),
+            Plan::Batch {
+                requests,
+                handles,
+                maximum,
+            } => (requests, handles, maximum),
+        };
+        let response_maximum = (maximum - 8).min(u16::MAX as usize);
+        let mut output = Writer::new(response_maximum - 2 - handles.len() * 4);
+        let mut reserved: usize = requests.iter().map(Request::reserved_response).sum();
+        for request in requests {
+            reserved -= request.reserved_response();
+            if matches!(request.op, Operation::Release) {
+                let handle = handles[request.index as usize];
+                if context
+                    .handles
+                    .get(&handle)
+                    .is_some_and(|object| object.logon() == request.logon)
+                {
+                    if let Some(object) = context.handles.remove(&handle) {
+                        if matches!(object, Object::Store { .. }) {
+                            context.release_logon(object.logon());
                         }
                     }
-                };
-                output.u32(code)?;
+                }
+                handles[request.index as usize] = u32::MAX;
+                continue;
+            }
+            // Reserve every later operation's mandatory reply before allowing a
+            // variable property value to consume the remaining response buffer.
+            let payload_maximum = (output.remaining() - reserved - 6).min(properties::ROW_LIMIT);
+            let mut payload = Writer::new(payload_maximum);
+            let result = single(app, user, context, &mut handles, &request, &mut payload).await;
+            output.byte(request.tag)?;
+            output.byte(request.response_index())?;
+            match result {
+                Ok(()) => {
+                    output.u32(0)?;
+                    output.raw(&payload.finish())?;
+                }
+                Err(error) => {
+                    let code = if let Some(error) = error.downcast_ref::<Failure>() {
+                        error.0
+                    } else {
+                        match core::classify_error(&error) {
+                            Some(CoreError::NotFound) => 0x8004010f,
+                            Some(CoreError::Unauthorized | CoreError::Forbidden) => 0x80070005,
+                            Some(CoreError::Quota) => 0x8004060c,
+                            Some(CoreError::RateLimited) => 0x8004010b,
+                            Some(CoreError::Invalid(_)) => 0x80070057,
+                            _ => {
+                                tracing::error!(error=%error,"MAPI operation failed");
+                                0x80004005
+                            }
+                        }
+                    };
+                    output.u32(code)?;
+                }
             }
         }
+        let mut buffer = Writer::new(u16::MAX as usize);
+        let output = output.finish();
+        buffer.u16((output.len() + 2) as u16)?;
+        buffer.raw(&output)?;
+        for handle in handles {
+            buffer.u32(handle)?;
+        }
+        reply(0, &rpc::pack(&buffer.finish(), maximum.min(262144))?)
     }
-    let mut buffer = Writer::new(u16::MAX as usize);
-    let output = output.finish();
-    buffer.u16((output.len() + 2) as u16)?;
-    buffer.raw(&output)?;
-    for handle in handles {
-        buffer.u32(handle)?;
-    }
-    reply(0, &rpc::pack(&buffer.finish(), maximum.min(262144))?)
 }
 fn object<'a>(context: &'a Context, handles: &[u32], request: &Request) -> Result<&'a Object> {
     object_at(context, handles, request.logon, request.index)

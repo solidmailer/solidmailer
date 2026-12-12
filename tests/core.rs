@@ -595,7 +595,7 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         STANDARD.encode(format!("{}:{}", admin.email, Fixture::setup().password))
     );
     let client = Uuid::new_v4();
-    async fn call(
+    async fn open_request(
         http: &reqwest::Client,
         url: &str,
         auth: &str,
@@ -603,7 +603,7 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         kind: &str,
         cookie: Option<&str>,
         body: Vec<u8>,
-    ) -> (HeaderMap, Vec<u8>) {
+    ) -> reqwest::Response {
         let mut builder = http
             .post(url)
             .header("content-type", "application/mapi-http")
@@ -614,16 +614,38 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         if let Some(cookie) = cookie {
             builder = builder.header("cookie", cookie);
         }
-        let response = builder.body(body).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        let headers = response.headers().clone();
-        let bytes = response.bytes().await.unwrap();
+        builder.body(body).send().await.unwrap()
+    }
+    fn decoded(mut headers: HeaderMap, bytes: &[u8]) -> (HeaderMap, Vec<u8>) {
         let offset = bytes
             .windows(4)
             .position(|part| part == b"\r\n\r\n")
             .unwrap()
             + 4;
+        for line in std::str::from_utf8(&bytes[..offset - 4])
+            .unwrap()
+            .split("\r\n")
+        {
+            if let Some(code) = line.strip_prefix("X-ResponseCode: ") {
+                headers.insert("X-ResponseCode", code.parse().unwrap());
+            }
+        }
         (headers, bytes[offset..].to_vec())
+    }
+    async fn call(
+        http: &reqwest::Client,
+        url: &str,
+        auth: &str,
+        client: Uuid,
+        kind: &str,
+        cookie: Option<&str>,
+        body: Vec<u8>,
+    ) -> (HeaderMap, Vec<u8>) {
+        let response = open_request(http, url, auth, client, kind, cookie, body).await;
+        assert_eq!(response.status(), 200);
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await.unwrap();
+        decoded(headers, &bytes)
     }
     fn execute(rops: &[u8], handles: &[u32]) -> Vec<u8> {
         let mut data = ((rops.len() + 2) as u16).to_le_bytes().to_vec();
@@ -716,9 +738,9 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         rops.extend_from_slice(&properties);
     }
     let started = Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_secs(35),
-        call(
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(3),
+        open_request(
             &http,
             &url,
             &authorization,
@@ -728,9 +750,36 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
             execute(&rops, &[store, u32::MAX]),
         ),
     )
-    .await;
-    let (headers, _) =
-        result.expect("individual query deadlines failed to bound the complete MAPI batch");
+    .await
+    .expect("accepted MAPI request did not return immediate headers");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["X-ResponseCode"], "0");
+    assert_eq!(response.headers()["transfer-encoding"], "chunked");
+    assert_eq!(response.headers()["X-PendingPeriod"], "15000");
+    let headers = response.headers().clone();
+    let mut progress = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    assert_eq!(progress, b"PROCESSING\r\n");
+    let pending = tokio::time::timeout(Duration::from_secs(17), response.chunk())
+        .await
+        .expect("long-running MAPI request did not send its PENDING keepalive")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending, b"PENDING\r\n".as_slice());
+    progress.extend_from_slice(&pending);
+    let rest = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(started + Duration::from_secs(35)),
+        response.bytes(),
+    )
+    .await
+    .expect("individual query deadlines failed to bound the complete MAPI batch")
+    .unwrap();
+    progress.extend_from_slice(&rest);
+    let (headers, _) = decoded(headers, &progress);
     assert_eq!(headers["X-ResponseCode"], "1");
     assert!(started.elapsed() < Duration::from_secs(35));
     let (headers, _) = call(
@@ -766,8 +815,8 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
     )
     .await;
     assert_eq!(headers["X-ResponseCode"], "0");
-    // Also cover cancellation by an upstream HTTP future, not just the native
-    // deadline: the operation might already have allocated unreturned handles.
+    // Dropping a streaming HTTP body must cancel its operation. The upstream
+    // five-second handler timeout ends once immediate headers have been sent.
     let cookie = headers["set-cookie"]
         .to_str()
         .unwrap()
@@ -799,7 +848,7 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         Duration::from_secs(5),
     ));
     let (short_port, short_server) = start(short, tls).await;
-    let response = http
+    let mut response = http
         .post(format!("https://127.0.0.1:{short_port}/mapi/emsmdb/"))
         .header("content-type", "application/mapi-http")
         .header("authorization", &authorization)
@@ -811,7 +860,16 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 408);
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    drop(response);
     lock.rollback().await.unwrap();
     let (headers, _) = call(
         &http,
@@ -834,13 +892,175 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         client,
         "Connect",
         Some(&cookie),
-        connect,
+        connect.clone(),
     )
     .await;
     assert_eq!(
         headers["X-ResponseCode"], "0",
         "a fresh context did not recover after cancellation"
     );
+
+    // The outer HTTP concurrency limit is released at headers. Eight active
+    // streamed requests still consume their own slots across separate contexts.
+    let mut bounded_config = app.config.clone();
+    bounded_config.database_connections = 12;
+    let bounded = App::open(bounded_config).await.unwrap();
+    let bounded_tls = TlsManager::open(&bounded.config).await.unwrap();
+    let bounded_router = solidmailer::http::router(HttpState {
+        app: bounded.clone(),
+        tls: bounded_tls.clone(),
+    });
+    let (bounded_port, bounded_server) = start(bounded_router, bounded_tls).await;
+    let bounded_url = format!("https://127.0.0.1:{bounded_port}/mapi/emsmdb/");
+    let mut contexts = Vec::new();
+    for _ in 0..9 {
+        let client = Uuid::new_v4();
+        let (headers, _) = call(
+            &http,
+            &bounded_url,
+            &authorization,
+            client,
+            "Connect",
+            None,
+            connect.clone(),
+        )
+        .await;
+        let cookie = headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let (_, opened) = call(
+            &http,
+            &bounded_url,
+            &authorization,
+            client,
+            "Execute",
+            Some(&cookie),
+            execute(&logon, &[u32::MAX]),
+        )
+        .await;
+        let store = u32::from_le_bytes(
+            opened[opened.len() - 8..opened.len() - 4]
+                .try_into()
+                .unwrap(),
+        );
+        contexts.push((client, cookie, store));
+    }
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    solidmailer::core::lock_owner(&mut lock, admin.id)
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for (client, cookie, store) in &contexts[..8] {
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(3),
+            open_request(
+                &http,
+                &bounded_url,
+                &authorization,
+                *client,
+                "Execute",
+                Some(cookie),
+                execute(&rops, &[*store, u32::MAX]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), response.chunk())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"PROCESSING\r\n".as_slice()
+        );
+        held.push(response);
+    }
+    let (last_client, last_cookie, last_store) = &contexts[8];
+    let refused = open_request(
+        &http,
+        &bounded_url,
+        &authorization,
+        *last_client,
+        "Execute",
+        Some(last_cookie),
+        execute(&rops, &[*last_store, u32::MAX]),
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        503,
+        "streaming bypassed execution admission after headers"
+    );
+    assert_eq!(refused.headers()["retry-after"], "1");
+    drop(refused);
+    let (headers, _) = call(
+        &http,
+        &bounded_url,
+        &authorization,
+        *last_client,
+        "PING",
+        Some(last_cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        headers["X-ResponseCode"], "0",
+        "streamed work retained the outer handler slots"
+    );
+    drop(held);
+    let mut recovered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = open_request(
+                &http,
+                &bounded_url,
+                &authorization,
+                *last_client,
+                "Execute",
+                Some(last_cookie),
+                execute(&rops, &[*last_store, u32::MAX]),
+            )
+            .await;
+            if response.status() == 200 {
+                break response;
+            }
+            assert_eq!(response.status(), 503);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("disconnected requests did not release their workers and admission");
+    assert_eq!(
+        recovered.chunk().await.unwrap().unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    drop(recovered);
+    lock.rollback().await.unwrap();
+    for (client, cookie, _) in &contexts[..8] {
+        let (headers, _) = call(
+            &http,
+            &bounded_url,
+            &authorization,
+            *client,
+            "PING",
+            Some(cookie),
+            Vec::new(),
+        )
+        .await;
+        assert_ne!(
+            headers["X-ResponseCode"], "0",
+            "disconnected execution kept its context live"
+        );
+    }
+    bounded_server.abort();
+    let _ = bounded_server.await;
+    tokio::time::timeout(Duration::from_secs(3), bounded.pool.close())
+        .await
+        .unwrap();
     short_server.abort();
     server.abort();
     let _ = short_server.await;

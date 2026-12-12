@@ -12,7 +12,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use uuid::Uuid;
 
 const IDLE: u64 = 900;
@@ -136,6 +136,9 @@ pub(super) struct Session {
     context: Arc<AsyncMutex<Context>>,
 }
 impl Session {
+    pub fn invalidate(&self) {
+        self.invalid.store(true, Ordering::Release);
+    }
     pub fn operation(self: &Arc<Self>) -> Operation {
         Operation {
             session: self.clone(),
@@ -179,10 +182,14 @@ pub(crate) struct Registry {
     sessions: Mutex<HashMap<[u8; 32], Arc<Session>>>,
     pub streams: super::streams::Budgets,
     pub editors: super::editors::Budgets,
+    // HTTP handler admission ends at the response headers. A streamed request
+    // retains this separate admission until both work and body are released.
+    pub executions: Arc<Semaphore>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
+            executions: Arc::new(Semaphore::new(8)),
             started: Instant::now(),
             sessions: Mutex::new(HashMap::new()),
             streams: super::streams::Budgets::default(),

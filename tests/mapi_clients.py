@@ -48,10 +48,16 @@ def run(port, fixture, tls):
             assert response.getheader("X-RequestId") == request_id
             assert response.getheader("X-RequestType") == kind
             code = int(response.getheader("X-ResponseCode"))
-            assert result.startswith(b"PROCESSING\r\nDONE\r\n")
             metadata, result = result.split(b"\r\n\r\n", 1)
-            assert (b"X-ResponseCode: " + str(code).encode()) in metadata
-            assert response.getheader("Content-Type").startswith("application/mapi-http" if code == 0 else "text/html")
+            lines = metadata.split(b"\r\n")
+            assert lines[0] == b"PROCESSING" and b"DONE" in lines
+            done = lines.index(b"DONE")
+            assert all(line == b"PENDING" for line in lines[1:done])
+            completed = dict(line.split(b": ", 1) for line in lines[done + 1:])
+            code = int(completed.get(b"X-ResponseCode", str(code).encode()))
+            assert int(completed[b"X-ElapsedTime"]) >= 0 and completed[b"X-StartTime"]
+            content_type = completed.get(b"Content-Type", response.getheader("Content-Type").encode()).decode()
+            assert content_type.startswith("application/mapi-http" if code == 0 else "text/html")
             if returned:
                 assert "Secure" in returned and "HttpOnly" in returned
                 self.cookie = returned.split(";", 1)[0]

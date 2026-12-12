@@ -92,8 +92,15 @@ Snapshots share the global mail snapshot budget; each context also has
 handle and table limits. MIME replacement and backup/restore preserve the native
 membership IDs reserved for MAPI message instances.
 An Execute batch has a 30-second deadline in addition to the database deadlines.
+Validated batches receive an immediate chunked `PROCESSING` response and
+`PENDING` keepalives every 15 seconds. The final `DONE` section reports the
+completion code and actual elapsed time. The server bounds ordinary streamed
+executions separately from HTTP handler admission, which ends at the headers.
+The response lifecycle is specified in
+[MS-OXCMAPIHTTP section 3.2.5.2](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcmapihttp/90d8899f-c7ba-4d3e-9006-907c13b52c0b).
 Canceled or incomplete operations invalidate their context, including when an
-outer HTTP timeout interrupts a batch after some handles have been allocated.
+HTTP body is abandoned after earlier operations have allocated handles or
+committed changes. Admission also follows chunks retained by the socket writer.
 A client must establish a fresh context after such a failure.
 Retained stream data uses anonymous files created with mode `0600`, reclaimed
 when handles or contexts are released. Limits apply across all contexts: 32 files
