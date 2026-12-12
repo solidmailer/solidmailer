@@ -88,6 +88,13 @@ with smtplib.SMTP(host, submit_port, timeout=15) as smtp:
     assert smtp.mail("forged@example.org")[0] == 553
     smtp.rset()
     outgoing = raw.replace(b"Sender <sender@example.org>", username.encode())
+    for fields in [b"Sender: forged@external.test\r\nSender: " + username.encode() + b"\r\n",
+                   b"Sender: " + username.encode() + b", forged@external.test\r\n",
+                   b"Sender:\r\n"]:
+        assert smtp.mail(username)[0] == 250
+        assert smtp.rcpt(username)[0] == 250
+        assert smtp.data(fields + outgoing)[0] >= 500, "SMTP accepted ambiguous or empty Sender"
+        smtp.rset()
     smtp.sendmail(username, [username], outgoing)
 
 pop = poplib.POP3(host, pop_port, timeout=15)

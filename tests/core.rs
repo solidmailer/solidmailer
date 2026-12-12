@@ -2076,6 +2076,20 @@ async fn delivery_rejects_relay_and_spoofing_without_partial_writes() {
             .await
             .is_err()
     );
+    let ambiguous = format!("From: {}\r\nSender: forged@external.test\r\nSender: {}\r\nTo: {}\r\nSubject: Ambiguous submission sender\r\n\r\nbody\r\n", admin.email, admin.email, admin.email).into_bytes();
+    assert!(
+        fixture
+            .app
+            .deliver(
+                &admin.email,
+                &[admin.email.clone()],
+                ambiguous,
+                Some(&admin)
+            )
+            .await
+            .is_err(),
+        "duplicate Sender fields bypassed submission authorization"
+    );
     assert!(
         fixture
             .app

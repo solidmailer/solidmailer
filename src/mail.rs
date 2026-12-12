@@ -270,27 +270,32 @@ fn sort_address(addresses: Option<AddressList<'_>>) -> String {
 pub fn sender_addresses(raw: &[u8]) -> Result<Vec<String>> {
     let parsed = parser().parse(raw).context("Cannot parse mail message")?;
     ensure!(
-        parsed.all_from().count() == 1,
+        parsed.headers().all("From").count() == 1,
         "exactly one From header is required for message submission"
     );
-    let from: Vec<_> = parsed
-        .from()
-        .into_iter()
-        .flat_map(|list| list.mailboxes())
-        .filter_map(|m| m.address().map(str::to_string))
-        .collect();
+    let sender_count = parsed.headers().all("Sender").count();
     ensure!(
-        from.len() == 1,
-        "exactly one From address is required for message submission"
+        sender_count <= 1,
+        "multiple Sender headers are not allowed for message submission"
     );
-    let mut senders = from;
-    for sender in parsed
-        .sender()
-        .into_iter()
-        .flat_map(|list| list.mailboxes())
-        .filter_map(|m| m.address().map(str::to_string))
-    {
-        senders.push(sender);
+    let single = |list: Option<AddressList<'_>>, field: &str| -> Result<String> {
+        let list = list.with_context(|| format!("missing {field} address"))?;
+        let mut entries = list.mailboxes();
+        let entry = entries
+            .next()
+            .with_context(|| format!("missing {field} mailbox"))?;
+        let address = entry
+            .address()
+            .with_context(|| format!("invalid {field} mailbox"))?;
+        ensure!(
+            entries.next().is_none(),
+            "exactly one {field} mailbox is required for message submission"
+        );
+        Ok(address.to_owned())
+    };
+    let mut senders = vec![single(parsed.from(), "From")?];
+    if sender_count == 1 {
+        senders.push(single(parsed.sender(), "Sender")?);
     }
     Ok(senders)
 }
@@ -424,6 +429,22 @@ mod tests {
     fn rejects_multiple_sender_headers_and_bad_flags() {
         assert!(
             sender_addresses(b"From: a@example.com\r\nFrom: b@example.com\r\n\r\nbody").is_err()
+        );
+        for value in [
+            "Sender: forged@example.com\r\nSender: a@example.com\r\n",
+            "Sender: a@example.com, b@example.com\r\n",
+            "Sender:\r\n",
+            "Sender: Missing address\r\n",
+        ] {
+            assert!(
+                sender_addresses(format!("From: a@example.com\r\n{value}\r\nbody").as_bytes())
+                    .is_err(),
+                "accepted ambiguous or empty Sender: {value:?}"
+            );
+        }
+        assert_eq!(
+            sender_addresses(b"From: a@example.com\r\nSender: b@example.com\r\n\r\nbody").unwrap(),
+            ["a@example.com", "b@example.com"]
         );
         assert!(normalize_flags(&["\\Seen\r\nX".into()]).is_err());
         assert!(normalize_flags(&["\\Unknown".into()]).is_err());
