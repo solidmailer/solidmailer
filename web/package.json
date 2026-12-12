@@ -9,6 +9,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build && node scripts/generate-notices.mjs",
     "test": "node tests/panel.mjs",
+    "test:api": "node --test tests/api-session.mjs",
     "format": "prettier --write src tests scripts *.json *.ts index.html",
     "format:check": "prettier --check src tests scripts *.json *.ts index.html"
   },

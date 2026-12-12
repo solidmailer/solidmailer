@@ -39,6 +39,7 @@ and is not required on an installed server.
 
 ```sh
 pnpm --dir web install --frozen-lockfile --ignore-scripts
+pnpm --dir web test:api
 pnpm --dir web build
 cargo build --locked
 ```

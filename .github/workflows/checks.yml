@@ -79,6 +79,7 @@ jobs:
           pnpm audit
           pnpm exec playwright install --with-deps chromium
           pnpm format:check
+          pnpm test:api
           pnpm build
       - name: Install independent DKIM verifier
         run: |

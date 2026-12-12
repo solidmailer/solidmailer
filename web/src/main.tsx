@@ -1,7 +1,7 @@
-import { Component, useEffect, useState } from 'react';
+import { Component, useEffect, useRef, useState } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, RequestError } from './api';
+import { api, invalidateSession, isCurrentSession, RequestError, sessionVersion } from './api';
 import type { User } from './api';
 import { Authentication } from './auth';
 import { Mail } from './mail';
@@ -21,44 +21,73 @@ function App() {
   const [error, setError] = useState('');
   const [route, setRoute] = useState(location.hash.slice(1) || 'mail');
   const [toast, setToast] = useState<{ message: string; error: boolean }>();
-  const notify = (message: string, error = false) => setToast({ message, error });
+  const account = useRef<User | null | undefined>(undefined);
+  const principal = useRef(0);
+  const view = principal.current;
+  const notify = (message: string, error = false) => {
+    if (view === principal.current) setToast({ message, error });
+  };
+  function changeAccount(next: User | null, clearToast = true) {
+    invalidateSession();
+    principal.current++;
+    account.current = next;
+    setUser(next);
+    setError('');
+    if (clearToast) setToast(undefined);
+  }
+  function refreshAccount(next: User) {
+    if (account.current?.id !== next.id) changeAccount(next);
+    else {
+      account.current = next;
+      setUser(next);
+    }
+  }
   async function load() {
+    const version = sessionVersion();
     setError('');
     try {
       const result = await api<Status>('/api/status');
+      if (!isCurrentSession(version)) return;
       setStatus(result);
       if (!result.configured) {
-        setUser(null);
+        changeAccount(null);
         return;
       }
       try {
-        setUser(await api<User>('/api/me'));
+        const next = await api<User>('/api/me');
+        if (isCurrentSession(version)) refreshAccount(next);
       } catch (reason) {
-        if (reason instanceof RequestError && reason.status === 401) setUser(null);
+        if (!isCurrentSession(version)) return;
+        if (reason instanceof RequestError && reason.status === 401) changeAccount(null);
         else throw reason;
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The server is unavailable.');
+      if (isCurrentSession(version))
+        setError(reason instanceof Error ? reason.message : 'The server is unavailable.');
     }
   }
   useEffect(() => {
     const hash = () => setRoute(location.hash.slice(1) || 'mail');
-    const expired = () => {
-      setToast(undefined);
-      setUser(null);
+    const expired = (event: Event) => {
+      if (isCurrentSession((event as CustomEvent<number>).detail)) changeAccount(null);
     };
     window.addEventListener('hashchange', hash);
     window.addEventListener('solidmailer:unauthorized', expired);
     void load();
     const timer = setInterval(() => {
+      if (!account.current) return;
+      const version = sessionVersion();
       void api<User>('/api/me')
-        .then(setUser)
+        .then((next) => {
+          if (isCurrentSession(version)) refreshAccount(next);
+        })
         .catch(() => undefined);
     }, 60000);
     return () => {
       window.removeEventListener('hashchange', hash);
       window.removeEventListener('solidmailer:unauthorized', expired);
       clearInterval(timer);
+      invalidateSession();
     };
   }, []);
   useEffect(() => {
@@ -87,16 +116,19 @@ function App() {
         <Authentication
           setup={!status.configured}
           ready={(account) => {
-            setUser(account);
+            changeAccount(account);
             setStatus({ ...status, configured: true });
+            const version = sessionVersion();
             void api<Status>('/api/status')
-              .then(setStatus)
+              .then((next) => {
+                if (isCurrentSession(version)) setStatus(next);
+              })
               .catch(() => undefined);
             location.hash = 'mail';
           }}
         />
       ) : (
-        <div className="workspace">
+        <div className="workspace" key={principal.current}>
           <aside className="rail">
             <a className="rail-brand" href="#mail" aria-label="solidMailer home">
               <img src="/assets/mark.svg" alt="solidMailer" />
@@ -127,8 +159,7 @@ function App() {
                 onClick={async () => {
                   try {
                     await api('/api/logout', 'POST');
-                    setToast(undefined);
-                    setUser(null);
+                    changeAccount(null);
                   } catch (reason) {
                     notify(reason instanceof Error ? reason.message : 'Sign out failed.', true);
                   }
@@ -154,7 +185,11 @@ function App() {
               {administration ? (
                 <Admin section={route.split('/')[1] || 'overview'} notify={notify} />
               ) : page === 'settings' ? (
-                <AccountSettings user={user} notify={notify} signedOut={() => setUser(null)} />
+                <AccountSettings
+                  user={user}
+                  notify={notify}
+                  signedOut={() => changeAccount(null, false)}
+                />
               ) : (
                 <Mail user={user} notify={notify} />
               )}

@@ -86,12 +86,35 @@ export interface Fault {
   properties?: string[];
 }
 export class RequestError extends Error {
-  constructor(
-    message: string,
-    public status = 0,
-    public retryAfter = 0,
-  ) {
+  status: number;
+  retryAfter: number;
+  constructor(message: string, status = 0, retryAfter = 0) {
     super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+let session = 0;
+let authentication: number | undefined;
+const sessionRequests = new Set<AbortController>();
+export function sessionVersion(): number {
+  return session;
+}
+export function isCurrentSession(version: number): boolean {
+  return version === session;
+}
+export function invalidateSession(): void {
+  session++;
+  for (const controller of sessionRequests) controller.abort();
+  sessionRequests.clear();
+}
+function ensureSession(version: number): void {
+  if (!isCurrentSession(version)) throw new RequestError('Your sign-in changed. Please try again.');
+}
+function ensureResponseSession(version: number, response: Response): void {
+  if (!isCurrentSession(version)) {
+    void response.body?.cancel().catch(() => undefined);
+    ensureSession(version);
   }
 }
 export function fault(value?: Fault): string {
@@ -120,40 +143,70 @@ export function fault(value?: Fault): string {
   );
 }
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    redirect: 'error',
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event('solidmailer:unauthorized'));
-    const data = await response.json().catch(() => ({}));
-    const retry = response.headers.get('Retry-After') || '';
-    const seconds = Number(retry);
-    const retryAfter =
-      Math.max(
-        0,
-        Math.min(5000, Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - Date.now()),
-      ) || 0;
-    throw new RequestError(
-      data.message ||
-        (
-          {
-            401: 'Please sign in again.',
-            403: 'Permission denied.',
-            413: 'The request is too large.',
-            503: 'The server is busy. Please try again shortly.',
-          } as Record<number, string>
-        )[response.status] ||
-        'The server could not complete this request.',
-      response.status,
-      retryAfter,
-    );
+  // Cookie changes have a beginning and an end. Do not let an old queued call
+  // acquire the new cookie, or start another call while that cookie changes.
+  const boundary =
+    method !== 'GET' && ['/api/login', '/api/setup', '/api/logout', '/api/password'].includes(path);
+  if (authentication !== undefined)
+    throw new RequestError('Please wait for the account change to finish.');
+  if (boundary) invalidateSession();
+  const version = sessionVersion();
+  if (boundary) authentication = version;
+  const controller = new AbortController();
+  sessionRequests.add(controller);
+  try {
+    const response = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      redirect: 'error',
+      signal: controller.signal,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    ensureResponseSession(version, response);
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      ensureSession(version);
+      if (response.status === 401)
+        window.dispatchEvent(new CustomEvent('solidmailer:unauthorized', { detail: version }));
+      const retry = response.headers.get('Retry-After') || '';
+      const seconds = Number(retry);
+      const retryAfter =
+        Math.max(
+          0,
+          Math.min(
+            5000,
+            Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - Date.now(),
+          ),
+        ) || 0;
+      throw new RequestError(
+        data.message ||
+          (
+            {
+              401: 'Please sign in again.',
+              403: 'Permission denied.',
+              413: 'The request is too large.',
+              503: 'The server is busy. Please try again shortly.',
+            } as Record<number, string>
+          )[response.status] ||
+          'The server could not complete this request.',
+        response.status,
+        retryAfter,
+      );
+    }
+    const content = await response.text();
+    ensureSession(version);
+    return content ? (JSON.parse(content) as T) : (undefined as T);
+  } catch (reason) {
+    if (!(reason instanceof RequestError)) ensureSession(version);
+    throw reason;
+  } finally {
+    sessionRequests.delete(controller);
+    if (boundary && authentication === version) {
+      authentication = undefined;
+      invalidateSession();
+    }
   }
-  const content = await response.text();
-  return content ? (JSON.parse(content) as T) : (undefined as T);
 }
 export const CORE = 'urn:ietf:params:jmap:core';
 export const MAIL = 'urn:ietf:params:jmap:mail';
@@ -178,35 +231,61 @@ const readMethods = new Set([
   'Thread/changes',
 ]);
 let activeBatches = 0;
-const waitingBatches: (() => void)[] = [];
-async function requestBatch(calls: Call[]): Promise<Call[]> {
-  // Each server request reserves parsing and response memory. Keep enough room
-  // for two ordinary batches, and bound work queued by rapid UI refreshes.
-  if (activeBatches >= 2) {
+let exclusiveBatch = false;
+const waitingBatches: { exclusive: boolean; ready: () => void }[] = [];
+function canStart(exclusive: boolean): boolean {
+  return !exclusiveBatch && activeBatches < (exclusive ? 1 : 2);
+}
+function startBatch(exclusive: boolean): void {
+  activeBatches++;
+  exclusiveBatch = exclusive;
+}
+function drainBatches(): void {
+  while (waitingBatches.length) {
+    const next = waitingBatches[0];
+    if (!canStart(next.exclusive)) break;
+    waitingBatches.shift();
+    startBatch(next.exclusive);
+    next.ready();
+  }
+}
+async function requestBatch(calls: Call[], version: number): Promise<Call[]> {
+  ensureSession(version);
+  // Result references require additional server memory beyond an ordinary
+  // envelope. Keep them and mutations exclusive; admit two ordinary reads.
+  // FIFO prevents background refreshes from starving a pending mutation.
+  const exclusive = calls.some(
+    ([name, args]) =>
+      !readMethods.has(name) || Object.keys(args).some((key) => key.startsWith('#')),
+  );
+  if (waitingBatches.length || !canStart(exclusive)) {
     if (waitingBatches.length >= 32)
       throw new RequestError('The server is busy. Please try again shortly.', 503);
-    await new Promise<void>((resolve) => waitingBatches.push(resolve));
+    await new Promise<void>((ready) => waitingBatches.push({ exclusive, ready }));
   } else {
-    activeBatches++;
+    startBatch(exclusive);
   }
   try {
+    ensureSession(version);
     const response = await api<{ methodResponses: Call[] }>('/jmap', 'POST', {
       using: [CORE, MAIL, SUBMISSION],
       methodCalls: calls,
     });
     return response.methodResponses;
   } finally {
-    const next = waitingBatches.shift();
-    if (next) next();
-    else activeBatches--;
+    activeBatches--;
+    if (exclusive) exclusiveBatch = false;
+    drainBatches();
   }
 }
 export async function batch(calls: Call[]): Promise<Call[]> {
+  const version = sessionVersion();
   const attempts = calls.every(([name]) => readMethods.has(name)) ? 3 : 1;
   for (let attempt = 0; attempt < attempts; attempt++) {
     let delay = 250 * (attempt + 1);
     try {
-      const responses = await requestBatch(calls);
+      const responses = await requestBatch(calls, version);
+      ensureSession(version);
       if (
         attempt + 1 === attempts ||
         !responses.some(([name, value]) => name === 'error' && value.type === 'serverUnavailable')
@@ -233,6 +312,7 @@ export async function jmap<T>(
   return result[1] as T;
 }
 export async function mailboxes(owner: string): Promise<Mailbox[]> {
+  const version = sessionVersion();
   const found = new Map<string, Mailbox>();
   for (let position = 0; position < 1024; position += 256) {
     const query = await jmap<Query>(owner, 'Mailbox/query', {
@@ -241,7 +321,9 @@ export async function mailboxes(owner: string): Promise<Mailbox[]> {
       calculateTotal: true,
       sort: [{ property: 'sortOrder' }, { property: 'name' }],
     });
+    ensureSession(version);
     const page = await jmap<Get<Mailbox>>(owner, 'Mailbox/get', { ids: query.ids });
+    ensureSession(version);
     for (const folder of page.list) found.set(folder.id, folder);
     if (query.ids.length < 256 || position + query.ids.length >= (query.total || 0))
       return [...found.values()];
@@ -264,20 +346,36 @@ export function download(
   return `/jmap/download/${encodeURIComponent(owner)}/${encodeURIComponent(blob)}/${encodeURIComponent(name || 'attachment')}?type=${encodeURIComponent(type)}`;
 }
 export async function upload(owner: string, file: File): Promise<{ blobId: string; size: number }> {
-  const response = await fetch(`/jmap/upload/${encodeURIComponent(owner)}`, {
-    method: 'POST',
-    credentials: 'same-origin',
-    redirect: 'error',
-    headers: { 'Content-Type': file.type || 'application/octet-stream' },
-    body: file,
-  });
-  if (!response.ok)
-    throw new RequestError(
-      response.status === 413
-        ? 'This attachment is too large.'
-        : 'The attachment could not be uploaded.',
-    );
-  return response.json();
+  if (authentication !== undefined)
+    throw new RequestError('Please wait for the account change to finish.');
+  const version = sessionVersion();
+  const controller = new AbortController();
+  sessionRequests.add(controller);
+  try {
+    const response = await fetch(`/jmap/upload/${encodeURIComponent(owner)}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      redirect: 'error',
+      signal: controller.signal,
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    ensureResponseSession(version, response);
+    if (!response.ok)
+      throw new RequestError(
+        response.status === 413
+          ? 'This attachment is too large.'
+          : 'The attachment could not be uploaded.',
+      );
+    const result = await response.json();
+    ensureSession(version);
+    return result;
+  } catch (reason) {
+    if (!(reason instanceof RequestError)) ensureSession(version);
+    throw reason;
+  } finally {
+    sessionRequests.delete(controller);
+  }
 }
 export function bytes(value: number): string {
   if (value < 1024) return `${value} B`;

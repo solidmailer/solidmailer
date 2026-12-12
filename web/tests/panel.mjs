@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, expect } from '@playwright/test';
+import { verifySessionRaces } from './session.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
@@ -21,6 +22,22 @@ const page = await context.newPage();
 const errors = [];
 const external = [];
 const pendingJmap = new Set();
+const jmapResults = [];
+page.on('response', async (response) => {
+  if (response.url() !== `${base}/jmap`) return;
+  const result = {
+    methods: response
+      .request()
+      .postDataJSON()
+      ?.methodCalls?.map(([name]) => name),
+    status: response.status(),
+  };
+  jmapResults.push(result);
+  const body = await response.json().catch(() => undefined);
+  result.errors = body?.methodResponses
+    ?.filter(([name]) => name === 'error')
+    .map(([, value]) => value.type);
+});
 page.on('request', (request) => {
   if (request.url() === `${base}/jmap` && request.method() === 'POST') pendingJmap.add(request);
 });
@@ -335,10 +352,12 @@ try {
   await page.getByRole('button', { name: 'Back to messages', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   assert.equal(errors.length, 0, errors.join('\n'));
+  await verifySessionRaces(browser, base, fixture, artifacts);
   console.log(
     'Browser setup, administration, draft, delivery, attachment, isolation, hostile HTML, tracking and mobile checks passed.',
   );
 } catch (error) {
+  console.error('Recent JMAP results:', jmapResults.slice(-20));
   console.error(
     'Outstanding JMAP methods:',
     [...pendingJmap].map((request) => request.postDataJSON()?.methodCalls?.map(([name]) => name)),
