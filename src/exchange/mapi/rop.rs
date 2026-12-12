@@ -3,7 +3,7 @@
 use super::{
     attachments, embedded, messages,
     properties::{self, Properties},
-    rpc,
+    read_flags, rpc,
     session::{Context, Fault, Object},
     store, streams, tables, transport,
     wire::{Reader, Writer},
@@ -46,6 +46,14 @@ enum Operation {
     },
     Recipients {
         start: u32,
+    },
+    ReadMessage {
+        response: u8,
+        flags: u8,
+    },
+    ReadMessages {
+        flags: u8,
+        ids: Vec<u64>,
     },
     OpenStream {
         output: u8,
@@ -122,6 +130,9 @@ struct Request {
 }
 impl Request {
     fn response_index(&self) -> u8 {
+        if let Operation::ReadMessage { response, .. } = self.op {
+            return response;
+        }
         if let Operation::Open { output, .. }
         | Operation::Hierarchy { output, .. }
         | Operation::Contents { output, .. }
@@ -146,6 +157,7 @@ impl Request {
             Operation::OpenMessage { .. } => 14,
             Operation::OpenEmbedded { .. } => 23,
             Operation::Recipients { .. } => 7,
+            Operation::ReadMessage { .. } | Operation::ReadMessages { .. } => 7,
             Operation::OpenStream { .. } | Operation::StreamSize => 10,
             // A nonempty read needs at least one data byte. Reserving only
             // DataSize could otherwise turn buffer exhaustion into false EOF.
@@ -181,7 +193,7 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
         ensure!(requests.len() < 512, Fault(9));
         let tag = rops.byte()?;
         let logon = rops.byte()?;
-        let index = rops.byte()?;
+        let mut index = rops.byte()?;
         let op = match tag {
             1 => Operation::Release,
             0xfe => {
@@ -222,6 +234,25 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 let start = rops.u32()?;
                 ensure!(rops.u16()? == 0, Fault(12));
                 Operation::Recipients { start }
+            }
+            0x11 => {
+                let response = index;
+                index = rops.byte()?;
+                Operation::ReadMessage {
+                    response,
+                    flags: rops.byte()?,
+                }
+            }
+            0x66 => {
+                rops.boolean()?; // Synchronous completion is permitted.
+                let flags = rops.byte()?;
+                let count = rops.u16()? as usize;
+                let ids = rops
+                    .take(count * 8)?
+                    .chunks_exact(8)
+                    .map(|id| u64::from_le_bytes(id.try_into().unwrap()))
+                    .collect();
+                Operation::ReadMessages { flags, ids }
             }
             0x2b => Operation::OpenStream {
                 output: rops.byte()?,
@@ -466,12 +497,20 @@ pub(super) async fn execute(
     reply(0, &rpc::pack(&buffer.finish(), maximum.min(262144))?)
 }
 fn object<'a>(context: &'a Context, handles: &[u32], request: &Request) -> Result<&'a Object> {
+    object_at(context, handles, request.logon, request.index)
+}
+fn object_at<'a>(
+    context: &'a Context,
+    handles: &[u32],
+    logon: u8,
+    index: u8,
+) -> Result<&'a Object> {
     let object = context
         .handles
-        .get(&handles[request.index as usize])
+        .get(&handles[index as usize])
         .ok_or(Failure(0x80040108))?;
     ensure!(
-        object.logon() == request.logon && context.logons.contains_key(&request.logon),
+        object.logon() == logon && context.logons.contains_key(&logon),
         Failure(0x80040108)
     );
     Ok(object)
@@ -501,7 +540,7 @@ async fn projected(
         return attachments::properties(app, user, *source, *number, *writable).await;
     }
     let mut tx = app.pool.begin().await?;
-    let props = store::properties(
+    let mut props = store::properties(
         &mut tx,
         user,
         object,
@@ -510,6 +549,13 @@ async fn projected(
     )
     .await?;
     tx.commit().await?;
+    if let Object::Message { writable, .. } = object {
+        props.put(
+            0x0ff4,
+            properties::Value::Int(if *writable { 7 } else { 2 }),
+        );
+        props.put(0x0ff7, properties::Value::Int(u32::from(*writable)));
+    }
     Ok(props)
 }
 fn message_source(object: &Object) -> Result<(attachments::Source, u32, bool)> {
@@ -773,6 +819,34 @@ async fn single(
             out.byte(count)?;
             out.raw(&rows.finish())?;
             tx.commit().await?;
+        }
+        Operation::ReadMessage { response, flags } => {
+            ensure!(
+                !matches!(object(context, handles, request)?, Object::Embedded { .. }),
+                Failure(0x80040102)
+            );
+            let Object::Message { folder, id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x4b9).into());
+            };
+            let Object::Folder { id: parent, .. } =
+                object_at(context, handles, request.logon, *response)?
+            else {
+                return Err(Failure(0x4b9).into());
+            };
+            ensure!(*parent == *folder, Failure(0x80070057));
+            ensure!(
+                !read_flags::set(app, user, *folder, &[*id], *flags).await?,
+                CoreError::NotFound
+            );
+            out.byte(0)?; // ReadStatusChanged is zero in private-store mode.
+        }
+        Operation::ReadMessages { flags, ids } => {
+            let Object::Folder { id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x4b9).into());
+            };
+            out.byte(u8::from(
+                read_flags::set(app, user, *id, ids, *flags).await?,
+            ))?;
         }
         Operation::OpenStream { output, tag, mode } => {
             ensure!(*mode == 0, Failure(0x80040102));

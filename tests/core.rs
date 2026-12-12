@@ -275,6 +275,220 @@ async fn certificate_coordination_does_not_hold_the_runtime_pool_during_network_
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; upgrades an actual pre-content-version schema"]
+async fn mapi_content_metadata_upgrade_preserves_existing_mail() {
+    let url = std::env::var("SOLIDMAILER_TEST_DATABASE_URL").unwrap();
+    let maintenance = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let database = format!("sm_test_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&maintenance)
+        .await
+        .unwrap();
+    let mut parsed = url::Url::parse(&url).unwrap();
+    parsed.set_path(&format!("/{database}"));
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(parsed.as_str())
+        .await
+        .unwrap();
+    let all = sqlx::migrate!("./migrations");
+    let legacy = sqlx::migrate::Migrator::with_migrations(
+        all.iter()
+            .filter(|migration| migration.version <= 19)
+            .cloned()
+            .collect(),
+    );
+    legacy.run(&pool).await.unwrap();
+    let (owner, mailbox, blob, id) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let raw = message("legacy@example.test");
+    sqlx::query("INSERT INTO domains(name,dkim_selector,dkim_private_key,dkim_public_key) VALUES('example.test','sm1','unused fixture key','unused fixture key')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,email,domain,password_hash) VALUES($1,'legacy@example.test','example.test','unused fixture password hash')").bind(owner).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO mailboxes(id,owner_id,name,role,uid_next) VALUES($1,$2,'INBOX','inbox',2)",
+    )
+    .bind(mailbox)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO blobs(id,sha256,raw) VALUES($1,encode(sha256($2),'hex'),$2)")
+        .bind(blob)
+        .bind(&raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO messages(id,owner_id,blob_id,thread_id,size,received_at) VALUES($1,$2,$3,$4,$5,'2025-01-02T03:04:05Z')").bind(id).bind(owner).bind(blob).bind(Uuid::new_v4()).bind(raw.len() as i64).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO mailbox_messages(mailbox_id,message_id,uid,flags) VALUES($1,$2,1,$3)")
+        .bind(mailbox)
+        .bind(id)
+        .bind(vec!["\\Seen".to_string()])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (seq, modified): (i64,chrono::DateTime<chrono::Utc>) = sqlx::query_as("INSERT INTO changes(owner_id,entity,object_id,operation) VALUES($1,'Email',$2,'created') RETURNING seq,created_at").bind(owner).bind(id.to_string()).fetch_one(&pool).await.unwrap();
+    let before: (i64, i64, i64) =
+        sqlx::query_as("SELECT uid,mapi_id,modseq FROM mailbox_messages WHERE message_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    all.run(&pool).await.unwrap();
+    let after: (i64, i64, i64) =
+        sqlx::query_as("SELECT uid,mapi_id,modseq FROM mailbox_messages WHERE message_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
+    let metadata: (i64, i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT change_seq,mapi_change_number,mapi_modified_at FROM messages WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(metadata.0, seq);
+    assert!(metadata.1 > 0 && metadata.1 != before.1);
+    assert_eq!(metadata.2, modified);
+    let restored: Vec<u8> = sqlx::query_scalar("SELECT raw FROM blobs WHERE id=$1")
+        .bind(blob)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(restored, raw);
+    all.run(&pool).await.unwrap(); // Repeat startup must retain the assigned version.
+    let repeated: i64 = sqlx::query_scalar("SELECT mapi_change_number FROM messages WHERE id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(repeated, metadata.1);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
+        .execute(&maintenance)
+        .await
+        .unwrap();
+    maintenance.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies read/content separation and real journal compaction"]
+async fn mapi_content_versions_survive_read_changes_rollback_and_compaction() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
+    let raw = message(&admin.email);
+    let (id, _) = fixture
+        .app
+        .append(admin.id, inbox.id, raw.clone(), vec![], None)
+        .await
+        .unwrap();
+    let before: (Uuid,i64,i64,i64,i64,i64,chrono::DateTime<chrono::Utc>) = sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq,m.mapi_change_number,m.mapi_modified_at FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.owner_id=$1 AND m.id=$2")
+        .bind(admin.id).bind(id).fetch_one(&fixture.app.pool).await.unwrap();
+    fixture
+        .app
+        .store_flags(admin.id, inbox.id, id, "add", &["\\Seen".into()])
+        .await
+        .unwrap();
+    let after: (Uuid,i64,i64,i64,i64,i64,chrono::DateTime<chrono::Utc>) = sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq,m.mapi_change_number,m.mapi_modified_at FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.owner_id=$1 AND m.id=$2")
+        .bind(admin.id).bind(id).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        (after.0, after.1, after.2, after.5, after.6),
+        (before.0, before.1, before.2, before.5, before.6)
+    );
+    assert!(
+        after.3 > before.3 && after.4 > before.4,
+        "read status still needs IMAP/JMAP synchronization"
+    );
+    fixture
+        .app
+        .store_flags(admin.id, inbox.id, id, "add", &["\\Seen".into()])
+        .await
+        .unwrap();
+    let unchanged: i64 = sqlx::query_scalar("SELECT change_seq FROM messages WHERE id=$1")
+        .bind(id)
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged, after.4,
+        "repeated flags must not flood change journals"
+    );
+    fixture
+        .app
+        .store_flags(admin.id, inbox.id, id, "add", &["\\Flagged".into()])
+        .await
+        .unwrap();
+    let content: (i64, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT mapi_change_number,mapi_modified_at FROM messages WHERE id=$1")
+            .bind(id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert!(
+        content.0 > after.5 && content.1 >= after.6,
+        "other message properties must create a content version"
+    );
+    let mut tx = fixture.app.pool.begin().await.unwrap();
+    solidmailer::core::lock_owner(&mut tx, admin.id)
+        .await
+        .unwrap();
+    solidmailer::core::change(&mut tx, admin.id, "Email", &id.to_string(), "updated")
+        .await
+        .unwrap();
+    let staged: i64 = sqlx::query_scalar("SELECT mapi_change_number FROM messages WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(staged > content.0);
+    tx.rollback().await.unwrap();
+    let restored: (i64, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT mapi_change_number,mapi_modified_at FROM messages WHERE id=$1")
+            .bind(id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        restored, content,
+        "transaction failure must also roll back content metadata"
+    );
+    // Drive the real statement-level retention trigger past its threshold.
+    // The content-version event is pruned while later read-state events remain.
+    sqlx::query("INSERT INTO changes(owner_id,entity,object_id,operation,read_state_only) SELECT $1,'Email',$2,'updated',true FROM generate_series(1,110000)")
+        .bind(admin.id).bind(id.to_string()).execute(&fixture.app.pool).await.unwrap();
+    let compacted: (i64, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT mapi_change_number,mapi_modified_at FROM messages WHERE id=$1")
+            .bind(id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(compacted, content);
+    let floor: i64 = sqlx::query_scalar(
+        "SELECT floor_seq FROM entity_states WHERE owner_id=$1 AND entity='Email'",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    assert!(
+        floor > after.4,
+        "the fixture must actually compact old message history"
+    );
+    assert_eq!(fixture.app.raw_message(admin.id, id).await.unwrap(), raw);
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; upgrades legacy derived MIME metadata"]
 async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity() {
     let fixture = Fixture::new().await;

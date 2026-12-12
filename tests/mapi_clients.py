@@ -399,6 +399,44 @@ def run(port, fixture, tls):
     assert recipient_rows(reader, reader.integer(1), read=True) == recipients[1:]
     values, _ = get_properties(message_handle, [0x0037001f, 0x0e1d001f, 0x003d001f, 0x0e04001f, 0x0e03001f, 0x0e02001f, 0x0e070003, 0x0e69000b])
     assert values == ["Re: Native café 📨", "Native café 📨", "Re: ", "Alice 📨", "Carbon", "Hidden", 24, False], values
+    assert get_properties(message_handle, [0x0ff40003, 0x0ff70003])[0] == [2, 0]
+    versions = [0x30080040, 0x67a40014, 0x65e20102]
+    version = get_properties(message_handle, versions)[0]
+    assert len(version[2]) == 22 and version[2] == uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", version[1])[2:]
+    source_key = uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", mid)[2:]
+    parent_key = uuid.UUID(fixture["owner"]).bytes_le + struct.pack("<Q", folders[4])[2:]
+    assert get_properties(message_handle, [0x65e00102, 0x65e10102])[0] == [source_key, parent_key]
+
+    def mark_read(flags, maximum=262144):
+        return mail.rops(b"\x11\0\0\1" + bytes([flags]), [inbox_handle, message_handle], maximum=maximum)
+
+    assert mark_read(0, maximum=24)[0] == 0x47d
+    assert get_properties(message_handle, [0x0e69000b])[0] == [False], "short reply mutated read state"
+    # Validate every handle index before executing any operation in a batch.
+    malformed = Client(paths[0])
+    assert malformed.call("Connect", connect)[0] == 0
+    _, _, malformed_store = malformed.rops(logon, [0xffffffff])
+    _, _, malformed_folder = malformed.rops(b"\2\0\0\1" + struct.pack("<Q", folders[4]) + b"\0", [malformed_store[0], 0xffffffff])
+    _, _, malformed_message = open_message(malformed, malformed_store[0], folders[4], mid)
+    operations = b"\x11\0\0\1\0" + b"\x11\0\2\xff\0"
+    data = struct.pack("<H", len(operations) + 2) + operations + struct.pack("<II", malformed_folder[1], malformed_message[1])
+    packet = struct.pack("<HHHH", 0, 4, len(data), len(data)) + data
+    assert malformed.call("Execute", struct.pack("<II", 0, len(packet)) + packet + struct.pack("<II", 262144, 0))[0] == 12
+    assert malformed.call("PING")[0] == 15
+    assert get_properties(message_handle, [0x0e69000b])[0] == [False]
+    assert mark_read(0)[1] == b"\x11\0" + b"\0" * 5, "private-store ReadStatusChanged must be zero"
+    assert get_properties(message_handle, [0x0e070003, 0x0e69000b])[0] == [25, True]
+    read_email = jmap("Email/get", {"ids": [native_ids[0]], "properties": ["id", "keywords"]})
+    assert read_email["list"][0]["keywords"]["$seen"] is True
+    for flags in [1, 0x0b, 0x10, 0x20, 0x40, 0x60]:
+        assert mark_read(flags)[1] == b"\x11\0" + b"\0" * 5
+    assert jmap("Email/get", {"ids": [native_ids[0]], "properties": ["id"]})["state"] == read_email["state"], "unchanged/notification-only read flags generated changes"
+    assert get_properties(message_handle, versions)[0] == version, "read status changed the content version or time"
+    _, invalid, _ = mark_read(0x14)
+    assert struct.unpack_from("<I", invalid, 2)[0] == 0x80070057
+    assert mark_read(5)[1] == b"\x11\0" + b"\0" * 5
+    assert get_properties(message_handle, [0x0e070003, 0x0e69000b])[0] == [24, False]
+    assert get_properties(message_handle, versions)[0] == version
     # Table cells and full-message projections have distinct bounded budgets.
     _, _, large_handles = open_message(mail, store, folders[4], large_mid)
     assert get_properties(large_handles[1], [0x0037001f])[0] == [long_subject]
@@ -411,6 +449,25 @@ def run(port, fixture, tls):
     assert get_properties(message_handle, best_body)[0] == [streamed, missing, missing, False, 1]
     html_mid = next(row[0] for row in messages if row[2] == "Second native message")
     _, _, html_handles = open_message(mail, store, folders[4], html_mid)
+    html_version = get_properties(html_handles[1], versions)[0]
+    missing_mid = int.from_bytes(b"\1\0" + b"\xff" * 6, "little")
+
+    def mark_many(flags, ids, folder_handle=inbox_handle, asynchronous=False):
+        request = b"\x66\0\0" + bytes([int(asynchronous), flags]) + struct.pack("<H", len(ids)) + struct.pack("<" + "Q" * len(ids), *ids)
+        return mail.rops(request, [folder_handle])
+
+    _, partial, _ = mark_many(1, [mid, mid, html_mid, missing_mid, 2], asynchronous=True)
+    assert partial == b"\x66\0" + b"\0" * 4 + b"\1"
+    assert get_properties(message_handle, [0x0e69000b])[0] == [True]
+    assert get_properties(html_handles[1], [0x0e69000b])[0] == [True]
+    assert get_properties(message_handle, versions)[0] == version
+    assert get_properties(html_handles[1], versions)[0] == html_version
+    assert mark_many(5, [mid, html_mid])[1] == b"\x66\0" + b"\0" * 5
+    _, _, sent_folder = mail.rops(b"\2\0\0\1" + struct.pack("<Q", folders[6]) + b"\0", [store, 0xffffffff])
+    assert mark_many(0, [mid], folder_handle=sent_folder[1])[1] == b"\x66\0" + b"\0" * 4 + b"\1"
+    mail.rops(b"\1\0\0", [sent_folder[1]])
+    assert get_properties(message_handle, [0x0e69000b])[0] == [False]
+    assert get_properties(html_handles[1], [0x0e69000b])[0] == [False]
     assert get_properties(html_handles[1], best_body)[0] == [streamed, missing, streamed, False, 3]
     assert get_properties(html_handles[1], [0x1000001f, 0x10160003])[0] == [streamed, 1], "best body did not fit requested formats"
     assert get_properties(html_handles[1], [0x3fde0003])[0] == [65001]
@@ -476,7 +533,7 @@ def run(port, fixture, tls):
     assert "HTML café ? & text." in all_stream(stream, length).decode("cp1252")
     mail.rops(b"\1\0\0", [stream])
     stream, length = open_stream(message_handle, 0x65e00102)
-    assert length == 24 and all_stream(stream, length)[:16] == uuid.UUID(fixture["owner"]).bytes_le
+    assert length == 22 and all_stream(stream, length) == source_key
     mail.rops(b"\1\0\0", [stream])
     stream, length = open_stream(html_handles[1], 0x007d001f)
     assert "Subject: Second native message" in all_stream(stream, length).decode("utf-16le")

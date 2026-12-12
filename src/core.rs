@@ -963,6 +963,7 @@ impl App {
                 .ok_or(CoreError::NotFound)?,
         )
         .map_err(invalid)?;
+        let previous = updated.clone();
         match operation {
             "replace" => updated = flags,
             "add" => {
@@ -975,7 +976,23 @@ impl App {
             "remove" => updated.retain(|flag| !flags.contains(flag)),
             _ => return Err(CoreError::Invalid("invalid flag operation".into()).into()),
         }
-        let mut seq = change(&mut tx, owner, "Email", &id.to_string(), "updated").await?;
+        updated = mail::normalize_flags(&updated).map_err(invalid)?;
+        if updated == previous {
+            tx.commit().await?;
+            return Ok(updated);
+        }
+        let without_read = |flags: &[String]| {
+            flags
+                .iter()
+                .filter(|flag| flag.as_str() != "\\Seen")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut seq = if without_read(&updated) == without_read(&previous) {
+            read_state_change(&mut tx, owner, id).await?
+        } else {
+            change(&mut tx, owner, "Email", &id.to_string(), "updated").await?
+        };
         for (box_id, old) in rows {
             let mut shared: Vec<_> = updated
                 .iter()
@@ -1226,8 +1243,25 @@ pub async fn change(
     id: &str,
     operation: &str,
 ) -> Result<i64> {
-    let seq:i64=sqlx::query_scalar("INSERT INTO changes(owner_id,entity,object_id,operation) VALUES($1,$2,$3,$4) RETURNING seq")
-        .bind(owner).bind(entity).bind(id).bind(operation).fetch_one(&mut **tx).await?;
+    record_change(tx, owner, entity, id, operation, false).await
+}
+pub(crate) async fn read_state_change(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<i64> {
+    record_change(tx, owner, "Email", &id.to_string(), "updated", true).await
+}
+async fn record_change(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    entity: &str,
+    id: &str,
+    operation: &str,
+    read_state_only: bool,
+) -> Result<i64> {
+    let seq:i64=sqlx::query_scalar("INSERT INTO changes(owner_id,entity,object_id,operation,read_state_only) VALUES($1,$2,$3,$4,$5) RETURNING seq")
+        .bind(owner).bind(entity).bind(id).bind(operation).bind(read_state_only).fetch_one(&mut **tx).await?;
     sqlx::query("UPDATE users SET change_seq=$1 WHERE id=$2")
         .bind(seq)
         .bind(owner)

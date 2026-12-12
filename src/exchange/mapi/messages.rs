@@ -29,12 +29,12 @@ pub(super) struct Message {
     has_attachment: bool,
     pub has_html: bool,
     flags: Vec<String>,
-    modseq: i64,
+    pub change_number: i64,
 }
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,COALESCE(c.created_at,m.received_at) modified_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,mm.modseq FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id LEFT JOIN changes c ON c.seq=m.change_seq AND c.owner_id=m.owner_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -203,14 +203,14 @@ impl Message {
             sent_at: message
                 .date()
                 .and_then(|date| DateTime::from_timestamp(date.to_timestamp(), 0)),
-            modified_at: self.modified_at,
+            modified_at: self.received_at,
             message_id: Some(message.message_id().unwrap_or_default().replace('\0', "")),
             has_attachment: message.attachments().next().is_some(),
             has_html: message
                 .html_body()
                 .any(|part| matches!(part.kind(), mail_parser::PartKind::Html)),
             flags: Vec::new(),
-            modseq: self.modseq,
+            change_number: counter,
         }
     }
     pub fn embedded_properties(&self, owner: Uuid, writable: bool) -> Result<Properties> {
@@ -284,10 +284,14 @@ impl Message {
             Value::Binary(identifiers::folder_entry(owner, self.folder as u64)?),
         );
         props.put(0x0ff9, Value::Binary(identifiers::long_term(owner, mid)?));
-        props.put(0x65e0, Value::Binary(identifiers::long_term(owner, mid)?));
+        // Source keys are 22-byte GIDs, unlike padded 24-byte LongTermIDs.
+        props.put(
+            0x65e0,
+            Value::Binary(identifiers::long_term(owner, mid)?[..22].to_vec()),
+        );
         props.put(
             0x65e1,
-            Value::Binary(identifiers::long_term(owner, self.folder as u64)?),
+            Value::Binary(identifiers::long_term(owner, self.folder as u64)?[..22].to_vec()),
         );
         props.put(0x0ff6, Value::Binary(mid.to_le_bytes().to_vec()));
         props.put(0x674d, Value::Long(mid));
@@ -330,7 +334,12 @@ impl Message {
         );
         props.put(0x3007, Value::Time(filetime(self.received_at)));
         props.put(0x3008, Value::Time(filetime(self.modified_at)));
-        props.put(0x67a4, Value::Long(self.modseq.max(0) as u64));
+        let change = identifiers::short(self.change_number)?;
+        props.put(0x67a4, Value::Long(change));
+        props.put(
+            0x65e2,
+            Value::Binary(identifiers::long_term(owner, change)?[..22].to_vec()),
+        );
         text(&mut props, 0x0037, &self.subject);
         text(&mut props, 0x5d01, &self.from_address);
         text(&mut props, 0x5d02, &self.from_address);

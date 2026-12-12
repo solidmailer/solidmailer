@@ -56,6 +56,7 @@ pub(super) async fn open(
         sqlx::query_scalar("INSERT INTO mapi_embedded_messages(owner_id,root_mid,blob_id,message_index) VALUES($1,$2,$3,$4) RETURNING mapi_id")
             .bind(user.id).bind(root).bind(source.blob).bind(source.message as i32).fetch_one(&mut *tx).await?
     };
+    item.change_number = item.counter;
     tx.commit().await?;
     Ok((source, item))
 }

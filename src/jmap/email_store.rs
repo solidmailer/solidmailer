@@ -190,7 +190,15 @@ pub(super) async fn update(
     if boxes == old_boxes && value.get("keywords") == old.get("keywords") {
         return Ok(());
     }
-    let seq = core::change(tx, owner, "Email", &id.to_string(), "updated").await?;
+    let mut before = old["keywords"].clone();
+    before.as_object_mut().unwrap().remove("$seen");
+    let mut after = value.get("keywords").cloned().unwrap_or_else(|| json!({}));
+    after.as_object_mut().unwrap().remove("$seen");
+    let seq = if boxes == old_boxes && before == after {
+        core::read_state_change(tx, owner, id).await?
+    } else {
+        core::change(tx, owner, "Email", &id.to_string(), "updated").await?
+    };
     for mailbox in old_boxes.union(&boxes) {
         if !boxes.contains(mailbox) {
             sqlx::query("DELETE FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2")
