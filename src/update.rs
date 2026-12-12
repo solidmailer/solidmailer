@@ -782,7 +782,7 @@ mod tests {
         assert!(check_upgrade(&Version::new(0, 0, 3), &manifest()).is_err());
         assert!(check_upgrade(&Version::new(0, 0, 1), &manifest()).is_ok());
         let mut old_reader = manifest();
-        old_reader.database_schema = 2;
+        old_reader.database_schema = DATABASE_SCHEMA - 1;
         let bytes = serde_json::to_vec(&old_reader).unwrap();
         let verified_old = verified_manifest(
             &bytes,

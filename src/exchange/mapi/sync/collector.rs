@@ -55,10 +55,23 @@ impl Collector {
         current.values[index] = value;
         Ok(())
     }
-    fn start(&self) -> State {
+    pub(super) fn start(&self) -> State {
         let mut current = self.current();
         current.started = true;
         current.values.clone()
+    }
+    pub async fn hierarchy(
+        &self,
+        app: &App,
+        user: &User,
+        hierarchy: &[(u32, Input)],
+        values: &[(u32, Input)],
+        codepage: u32,
+    ) -> Result<()> {
+        ensure!(!self.contents, Failure(0x80040108));
+        let _memory = self.memory.reserve(128 * 1024)?;
+        super::folder_upload::import(app, user, self.folder, self, hierarchy, values, codepage)
+            .await
     }
     pub async fn message(
         self: &Arc<Self>,
@@ -130,13 +143,18 @@ impl Collector {
         app: &App,
         user: &User,
         change: Option<i64>,
-        read: i64,
+        read: Option<i64>,
     ) -> Result<Prepared> {
         let initial = self.snapshot();
+        ensure!(read.is_none() || self.contents, Failure(0x80040108));
+        let numbers = [(1, change), (3, read)]
+            .into_iter()
+            .filter_map(|(index, number)| number.map(|number| (index, number)))
+            .collect::<Vec<_>>();
         let mut memory = self.memory.reserve(
-            [1, 3]
+            numbers
                 .iter()
-                .map(|index| initial[*index].value.storage_bytes() * 3 + 8192)
+                .map(|(index, _)| initial[*index].value.storage_bytes() * 3 + 8192)
                 .sum(),
         )?;
         let cpu = app.cpu_permit()?;
@@ -144,10 +162,7 @@ impl Collector {
         tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
             let mut values = Vec::with_capacity(2);
-            for (index, number) in [(1, change), (3, Some(read))]
-                .into_iter()
-                .filter_map(|(index, number)| number.map(|number| (index, number)))
-            {
+            for (index, number) in numbers {
                 let value = {
                     let previous = ranges(&initial[index].value, replica);
                     GuidSet::one(

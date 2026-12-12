@@ -38,6 +38,10 @@ fn failure_code(error: &anyhow::Error) -> u32 {
     }
 }
 enum Operation {
+    ImportHierarchy {
+        hierarchy: Vec<(u32, properties::Input)>,
+        values: Vec<(u32, properties::Input)>,
+    },
     ImportMessage {
         output: u8,
         flags: u8,
@@ -281,7 +285,7 @@ impl Request {
     }
     fn reserved_response(&self) -> usize {
         match &self.op {
-            Operation::ImportMessage { .. } => 14,
+            Operation::ImportMessage { .. } | Operation::ImportHierarchy { .. } => 14,
             Operation::ReserveIds { .. } => 28,
             Operation::FastTransfer { .. }
             | Operation::Collector { .. }
@@ -470,6 +474,24 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
             }
             0x7b => Operation::State,
             0x7f => Operation::ReserveIds { count: rops.u32()? },
+            0x73 => {
+                let mut arrays = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let count = rops.u16()? as usize;
+                    ensure!(count <= 256, Fault(9));
+                    let mut values = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let tag = rops.u32()?;
+                        values.push((tag, properties::input(&mut rops, tag as u16)?));
+                    }
+                    arrays.push(values);
+                }
+                let values = arrays.pop().expect("property values");
+                Operation::ImportHierarchy {
+                    hierarchy: arrays.pop().expect("hierarchy values"),
+                    values,
+                }
+            }
             0x72 => {
                 let output = rops.byte()?;
                 let flags = rops.byte()?;
@@ -1043,6 +1065,7 @@ async fn projected(
     }
     let mut tx = app.pool.begin().await?;
     let mut props = store::properties(
+        app,
         &mut tx,
         user,
         object,
@@ -1210,6 +1233,17 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::ImportHierarchy { hierarchy, values } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            let upload = sync.lock().await.upload()?;
+            upload
+                .hierarchy(app, user, hierarchy, values, context.codepage)
+                .await?;
+            out.u64(0)?;
+        }
         Operation::ImportMessage {
             output,
             flags,
@@ -1528,7 +1562,7 @@ async fn single(
             );
             ensure!(open & 1 == 0 || user.role == "admin", Failure(0x80070005));
             let mut tx = app.pool.begin().await?;
-            let folders = store::folders(&mut tx, user.id).await?;
+            let folders = store::folders(app, &mut tx, user.id).await?;
             let seq: i64 = sqlx::query_scalar("SELECT change_seq FROM users WHERE id=$1")
                 .bind(user.id)
                 .fetch_one(&mut *tx)

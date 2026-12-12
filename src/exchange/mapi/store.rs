@@ -5,14 +5,17 @@ use super::{
     session::Object,
 };
 use crate::{
-    core::{self, CoreError},
+    core::{self, App, CoreError},
     mailbox_store,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 const PRIVATE: &[(&str, &str)] = &[
@@ -47,6 +50,45 @@ pub(super) struct Folder {
     pub parent: Option<u64>,
     pub change_number: i64,
     pub modified_at: chrono::DateTime<chrono::Utc>,
+    pub sync: Option<Value>,
+    values: Option<Value>,
+    _history: Arc<super::sync_memory::Charge>,
+}
+impl Folder {
+    pub fn changes(&self, identity: identifiers::Identity, props: &mut Properties) -> Result<()> {
+        let change = identifiers::short(self.change_number)?;
+        let (key, history) =
+            super::origin::current(identity.replica, self.change_number, self.sync.as_ref())?;
+        props.put(0x67a4, Property::Long(change));
+        props.put(0x65e2, Property::Binary(key));
+        props.put(0x65e3, Property::Binary(history.encode()?));
+        let exact = self
+            .sync
+            .as_ref()
+            .filter(|value| value["counter"].as_i64() == Some(self.change_number))
+            .and_then(|value| value["modified"].as_u64());
+        props.put(
+            0x3008,
+            Property::Time(exact.unwrap_or_else(|| super::messages::filetime(self.modified_at))),
+        );
+        Ok(())
+    }
+    pub fn extras(&self, props: &mut Properties) -> Result<()> {
+        if let Some(values) = &self.values {
+            let values: BTreeMap<u16, Property> = serde_json::from_value(values.clone())?;
+            for (id, value) in values {
+                if matches!(
+                    (id, &value),
+                    (0x3004, Property::Text(_))
+                        | (0x3613, Property::Text(_))
+                        | (0x10f4, Property::Bool(_))
+                ) {
+                    props.put(id, value);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 pub(super) struct Folders {
     pub defaults: [u64; 13],
@@ -107,7 +149,11 @@ struct Row {
     change_number: i64,
     modified_at: chrono::DateTime<chrono::Utc>,
 }
-pub(super) async fn folders(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<Folders> {
+pub(super) async fn folders(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+) -> Result<Folders> {
     core::lock_owner(tx, owner).await?;
     let outbox = outbox(tx, owner).await?;
     // Statement-level accounting keeps these bulk mappings linear in folder
@@ -121,7 +167,16 @@ pub(super) async fn folders(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> 
         sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,properties) VALUES($1,'associated',$2,$2,$3) ON CONFLICT(owner_id,kind,source_id) DO NOTHING")
             .bind(owner).bind(source).bind(json!({"folderRole":role,"name":name})).execute(&mut **tx).await?;
     }
-    let rows:Vec<Row>=sqlx::query_as("SELECT x.id,x.source_id,x.kind,jsonb_build_object('folderRole',x.properties->'folderRole','name',x.properties->'name') properties,COALESCE(m.name,d.path,'') path,m.role,d.content_type,x.mapi_change_number change_number,x.modified_at FROM exchange_objects x LEFT JOIN mailboxes m ON x.kind='folder' AND m.owner_id=x.owner_id AND m.id=x.source_id LEFT JOIN dav_nodes d ON x.kind='dav_folder' AND d.owner_id=x.owner_id AND d.id=x.source_id AND d.collection WHERE x.owner_id=$1 AND NOT x.deleted AND ((x.kind='folder' AND m.id IS NOT NULL) OR (x.kind='dav_folder' AND d.content_type IN('text/calendar','text/vcard')) OR (x.kind='associated' AND x.properties ? 'folderRole')) ORDER BY x.id LIMIT 12001")
+    // Imported history is additional metadata, not part of the existing path
+    // allowance. Charge it before decoding; clones keep admission alive too.
+    let bytes:i64=sqlx::query_scalar("SELECT COALESCE(sum(6::bigint*(COALESCE(octet_length((properties->'mapiSync')::text),0)+COALESCE(octet_length((properties->'mapiFolderValues')::text),0))),0)::bigint FROM exchange_objects WHERE owner_id=$1 AND NOT deleted AND (kind IN('folder','dav_folder') OR (kind='associated' AND properties ? 'folderRole'))").bind(owner).fetch_one(&mut **tx).await?;
+    let history = Arc::new(
+        app.mapi_sessions
+            .sync_memory
+            .account(owner)?
+            .reserve(usize::try_from(bytes).map_err(|_| CoreError::Quota)?)?,
+    );
+    let rows:Vec<Row>=sqlx::query_as("SELECT x.id,x.source_id,x.kind,jsonb_build_object('folderRole',x.properties->'folderRole','name',x.properties->'name','sync',x.properties->'mapiSync','values',x.properties->'mapiFolderValues') properties,COALESCE(m.name,d.path,'') path,m.role,d.content_type,x.mapi_change_number change_number,x.modified_at FROM exchange_objects x LEFT JOIN mailboxes m ON x.kind='folder' AND m.owner_id=x.owner_id AND m.id=x.source_id LEFT JOIN dav_nodes d ON x.kind='dav_folder' AND d.owner_id=x.owner_id AND d.id=x.source_id AND d.collection WHERE x.owner_id=$1 AND NOT x.deleted AND ((x.kind='folder' AND m.id IS NOT NULL) OR (x.kind='dav_folder' AND d.content_type IN('text/calendar','text/vcard')) OR (x.kind='associated' AND x.properties ? 'folderRole')) ORDER BY x.id LIMIT 12001")
         .bind(owner).fetch_all(&mut **tx).await?;
     ensure!(rows.len() <= 12000, CoreError::Quota);
     let mut all = Vec::new();
@@ -156,6 +211,17 @@ pub(super) async fn folders(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> 
             parent: None,
             change_number: row.change_number,
             modified_at: row.modified_at,
+            sync: row
+                .properties
+                .get("sync")
+                .filter(|value| !value.is_null())
+                .cloned(),
+            values: row
+                .properties
+                .get("values")
+                .filter(|value| !value.is_null())
+                .cloned(),
+            _history: history.clone(),
         });
     }
     let private = all
@@ -237,6 +303,7 @@ pub(super) async fn exists(
 }
 
 pub(super) async fn properties(
+    app: &App,
     tx: &mut Transaction<'_, Postgres>,
     user: &crate::model::User,
     object: &Object,
@@ -248,7 +315,7 @@ pub(super) async fn properties(
             .await?
             .properties(user.into());
     }
-    let folders = folders(tx, user.id).await?;
+    let folders = folders(app, tx, user.id).await?;
     let mut props = Properties::default();
     let hostname: String = sqlx::query_scalar("SELECT hostname FROM settings WHERE singleton")
         .fetch_one(&mut **tx)
@@ -297,23 +364,7 @@ pub(super) async fn properties(
                 .iter()
                 .find(|folder| folder.id == *id)
                 .ok_or(CoreError::NotFound)?;
-            let change = identifiers::short(folder.change_number)?;
-            props.put(0x67a4, Property::Long(change));
-            props.put(
-                0x65e2,
-                Property::Binary(identifiers::long_term(user.sync_id, change)?[..22].to_vec()),
-            );
-            props.put(
-                0x65e3,
-                Property::Binary(
-                    super::sync_state::Predecessors::native(user.sync_id, folder.change_number)?
-                        .encode()?,
-                ),
-            );
-            props.put(
-                0x3008,
-                Property::Time(super::messages::filetime(folder.modified_at)),
-            );
+            folder.changes(user.into(), &mut props)?;
             let children = folders
                 .all
                 .iter()
@@ -377,6 +428,7 @@ pub(super) async fn properties(
             };
             props.put(0x3613, Property::Text(class.into()));
             props.put(0x10f4, Property::Bool(matches!(folder.kind,Kind::Private(ref name) if !matches!(name.as_str(),"root"|"ipm"|"tasks"|"notes"|"journal"))));
+            folder.extras(&mut props)?;
         }
         Object::Notification { .. }
         | Object::Table { .. }

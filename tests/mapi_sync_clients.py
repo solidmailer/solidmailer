@@ -51,7 +51,7 @@ def run(port, fixture, tls, Client, path, connect, logon):
     current = properties(message)
     assert int.from_bytes(current[1][16:], "big") > int.from_bytes(original[1][16:], "big")
     assert current[3] >= original[3]
-    assert properties(inbox)[0] != folder_before[0]
+    assert properties(inbox) == folder_before, "saving message MIME changed the containing folder's hierarchy version"
 
     # A virtual IPM parent also has a durable change key. Creating a child
     # versions it; merely reopening its properties must not allocate a version.

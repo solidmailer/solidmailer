@@ -145,7 +145,7 @@ python3 -I - "$sm_tmp" "$sm_target" "$sm_version" <<'PY'
 import json,re,pathlib,sys
 root=pathlib.Path(sys.argv[1]); data=(root/"manifest.json").read_bytes(); assert len(data)<=65536
 m=json.loads(data); assert set(m)=={"format","repository","version","database_schema","assets"}
-assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"]==3
+assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"]==4
 v=m["version"]; assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",v)
 assert sys.argv[3] in ("latest",v),"Requested version and signed manifest disagree"
 assert 1<=len(m["assets"])<=4

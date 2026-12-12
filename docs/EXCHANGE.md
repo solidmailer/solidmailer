@@ -153,8 +153,15 @@ ICS transfers each original version with its own history instead of the wrapper.
 The collector leaves that result unseen so the client can download the alternates.
 Repeated conflicts flatten the originals and discard only dominated versions.
 A direct message edit resolves the note and preserves the merged lineage.
-Hierarchy uploads, import moves/deletes, associated messages and destination
-FastTransfer uploads also remain release work.
+Normal mail-folder uploads retain reserved FIDs from creation through parent moves
+and subtree renames. They preserve foreign predecessors, native comment/visibility
+properties and exact modification times. Folder conflicts merge history and choose
+the later writer; an equal timestamp keeps the server version. The conflict result
+remains unseen for the client to download. Mail delivery/read-count updates leave
+the folder's own version intact, while real name, parent and property changes
+advance it. Immutable checkpoints, validation and allocation claims commit with
+the final hierarchy. Typed folder uploads, import moves/deletes, associated messages
+and destination FastTransfer uploads remain release work.
 
 Offline ID reservations publish contiguous ranges from the shared allocator only
 after committing their sequence boundary and account/replica-bound free ledger.
@@ -165,7 +172,7 @@ foreign change key; direct server edits create a native key and retain imported
 predecessors. Server namespace rotation also retains foreign predecessor history.
 NoForeignIdentifiers affects source identifiers, without replacing change history.
 
-Database compatibility generation 3 excludes older readers that do not understand
+Database compatibility generation 4 excludes older readers that do not understand
 this history. Its migration requires other processes to stop and changes the internal
 connection-admission identity, preserving mailbox and address-book namespaces.
 Native message creation, property edits and SaveChanges now share the same mail

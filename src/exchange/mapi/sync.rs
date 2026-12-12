@@ -13,6 +13,7 @@ use super::{
     sync_state::{GuidSet, Ranges},
     tables,
 };
+mod folder_upload;
 use crate::{
     core::{self, App, CoreError},
     model::User,
@@ -359,7 +360,7 @@ impl Context {
             .map_err(|_| CoreError::Quota)?
             .saturating_add(state_bytes.saturating_mul(8));
         let memory = self.memory.reserve(estimate)?;
-        let folders = store::folders(&mut tx, user.id).await?;
+        let folders = store::folders(app, &mut tx, user.id).await?;
         ensure!(
             folders.all.iter().any(|folder| folder.id == self.folder),
             CoreError::NotFound

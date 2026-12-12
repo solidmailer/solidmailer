@@ -637,6 +637,7 @@ pub(super) async fn open(
         Object::Folder { id, .. } if !selection.children => {
             let mut tx = app.pool.begin().await?;
             let props = super::store::properties(
+                app,
                 &mut tx,
                 user,
                 object,

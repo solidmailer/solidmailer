@@ -1017,7 +1017,12 @@ impl Editor {
             Some(
                 import
                     .collector
-                    .acknowledge(app, user, resolution.is_none().then_some(version), read)
+                    .acknowledge(
+                        app,
+                        user,
+                        resolution.is_none().then_some(version),
+                        Some(read),
+                    )
                     .await?,
             )
         } else {

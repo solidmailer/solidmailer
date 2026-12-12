@@ -299,7 +299,7 @@ pub(super) async fn hierarchy(
         CoreError::Invalid("invalid hierarchy flags".into())
     );
     let mut tx = app.pool.begin().await?;
-    let folders = store::folders(&mut tx, user.id).await?;
+    let folders = store::folders(app, &mut tx, user.id).await?;
     ensure!(
         folders.all.iter().any(|entry| entry.id == folder),
         CoreError::NotFound
@@ -487,7 +487,7 @@ pub(super) async fn refresh_live(
                 snapshot.rows.truncate(index);
             }
             TableKind::Hierarchy { folder, flags } => {
-                let folders = store::folders(&mut tx, user.id).await?;
+                let folders = store::folders(app, &mut tx, user.id).await?;
                 ensure!(
                     folders.all.iter().any(|entry| entry.id == folder),
                     CoreError::NotFound
@@ -533,20 +533,7 @@ pub(super) fn folder_properties(
     props.put(0x3001, Value::Text(folder.name.clone()));
     props.put(0x0ffe, Value::Int(3));
     props.put(0x6748, Value::Long(folder.id));
-    let change = identifiers::short(folder.change_number)?;
-    props.put(0x67a4, Value::Long(change));
-    props.put(
-        0x65e2,
-        Value::Binary(identifiers::long_term(identity.replica, change)?[..22].to_vec()),
-    );
-    props.put(
-        0x65e3,
-        Value::Binary(
-            super::sync_state::Predecessors::native(identity.replica, folder.change_number)?
-                .encode()?,
-        ),
-    );
-    props.put(0x3008, Value::Time(messages::filetime(folder.modified_at)));
+    folder.changes(identity, &mut props)?;
     props.put(
         0x65e0,
         Value::Binary(identifiers::long_term(identity.replica, folder.id)?[..22].to_vec()),
@@ -594,6 +581,7 @@ pub(super) fn folder_properties(
     };
     props.put(0x3613, Value::Text(class.into()));
     props.put(0x10f4,Value::Bool(matches!(&folder.kind,Kind::Private(name) if !matches!(name.as_str(),"root"|"ipm"|"tasks"|"notes"|"journal"))));
+    folder.extras(&mut props)?;
     Ok(props)
 }
 
@@ -725,7 +713,7 @@ pub(super) async fn query(
         return Ok(if flags & 1 != 0 { position } else { cursor });
     }
     let mut tx = app.pool.begin().await?;
-    let folders = store::folders(&mut tx, user.id).await?;
+    let folders = store::folders(app, &mut tx, user.id).await?;
     let mapped = folders
         .all
         .iter()

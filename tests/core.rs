@@ -2003,7 +2003,11 @@ async fn native_sync_versions_survive_read_changes_parent_moves_and_journal_prun
         (original.0, original.2, original.3)
     );
     assert!(seen.1 > original.1);
-    assert!(folder(&fixture.app.pool, admin.id, inbox.id).await > original_folder);
+    assert_eq!(
+        folder(&fixture.app.pool, admin.id, inbox.id).await,
+        original_folder,
+        "read-count changes altered the folder's own hierarchy version"
+    );
     fixture
         .app
         .store_flags(admin.id, inbox.id, id, "add", &["\\Seen".into()])
@@ -2018,6 +2022,11 @@ async fn native_sync_versions_survive_read_changes_parent_moves_and_journal_prun
     let flagged = state(&fixture.app.pool, admin.id, id).await;
     assert!(flagged.0 > seen.0);
     assert_eq!((flagged.1, flagged.2, flagged.3), (seen.1, seen.2, seen.3));
+    assert_eq!(
+        folder(&fixture.app.pool, admin.id, inbox.id).await,
+        original_folder,
+        "message content changes altered the folder's own hierarchy version"
+    );
 
     let parent = fixture
         .app
@@ -2375,6 +2384,12 @@ async fn native_contents_synchronization_preserves_delivered_versions_and_read_s
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL; independently imports native folder history and subtree moves over TLS"]
+async fn native_folder_imports_preserve_ids_history_and_atomic_parent_changes() {
+    exchange_clients_mode(1, "folder-uploads").await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies contiguous native client ID reservations against concurrent server writes"]
 async fn native_client_id_reservations_cannot_overlap_server_changes_or_failed_work() {
     exchange_clients_mode(4, "replica-ids").await;
@@ -2399,13 +2414,13 @@ async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old
         .fetch_one(&fixture.app.pool)
         .await
         .unwrap();
-    // Model the last additive generation-2 schema with an already-live reader.
+    // Model the last additive generation-3 schema with an already-live reader.
     // Its database lease and reconnect guard are the same cooperative protocol.
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=34")
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=35")
         .execute(&fixture.app.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE settings SET database_schema=2 WHERE singleton")
+    sqlx::query("UPDATE settings SET database_schema=3 WHERE singleton")
         .execute(&fixture.app.pool)
         .await
         .unwrap();
@@ -2425,7 +2440,7 @@ async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old
             .await
             .unwrap();
     assert_eq!(
-        generation, 2,
+        generation, 3,
         "failed reader exclusion changed the compatibility generation"
     );
     // Kill only backends in this fixture's unique, disposable database. Keep
