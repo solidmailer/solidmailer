@@ -20,6 +20,12 @@ const context = await browser.newContext({
 const page = await context.newPage();
 const errors = [];
 const external = [];
+const pendingJmap = new Set();
+page.on('request', (request) => {
+  if (request.url() === `${base}/jmap` && request.method() === 'POST') pendingJmap.add(request);
+});
+page.on('requestfinished', (request) => pendingJmap.delete(request));
+page.on('requestfailed', (request) => pendingJmap.delete(request));
 let holdMailboxReload = false;
 let releaseMailboxReload;
 let rejectedMailboxReloads = 0;
@@ -212,6 +218,18 @@ try {
   await downloaded.saveAs(downloadedPath);
   assert.deepEqual(await fs.readFile(downloadedPath), Buffer.from([0, 1, 2, 255]));
   assert.equal(external.length, 0, 'Unexpected external network request');
+  // Fixture imports bypass the UI's bounded request queue. Leave the mail
+  // view and finish its reads before preparing another message, so seeding
+  // cannot race the reader and folder refresh for JSON admission.
+  await page.getByRole('link', { name: 'Account', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Make yourself at home.', exact: true }),
+  ).toBeVisible();
+  await expect(page.locator('.identity-settings summary strong')).toHaveText([
+    'bob@example.test',
+    'team@example.test',
+  ]);
+  await expect.poll(() => pendingJmap.size).toBe(0);
   const raw =
     'From: Attacker <attacker@remote.example>\r\nTo: bob@example.test\r\nSubject: An untrusted HTML message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=browser-mail\r\n\r\n' +
     '--browser-mail\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n<b>literal header</b>\r\n' +
@@ -249,7 +267,7 @@ try {
         }
         if (!wire.ok || result?.[0] !== name)
           throw new Error(
-            `Unable to prepare browser fixture: HTTP ${wire.status}, ${result?.[1]?.type || response.type || 'missing response'}`,
+            `Unable to prepare browser fixture ${name}: HTTP ${wire.status}, ${result?.[1]?.type || response.type || 'missing response'}`,
           );
         return result[1];
       }
@@ -268,6 +286,7 @@ try {
     });
     if (!result.created?.hostile) throw new Error('Unable to import browser fixture');
   }, raw);
+  await page.getByRole('link', { name: 'Mail', exact: true }).click();
   await page.getByRole('button', { name: /An untrusted HTML message/ }).click();
   const frame = page.frameLocator('iframe[title="Message content"]');
   await expect(
@@ -317,6 +336,10 @@ try {
     'Browser setup, administration, draft, delivery, attachment, isolation, hostile HTML, tracking and mobile checks passed.',
   );
 } catch (error) {
+  console.error(
+    'Outstanding JMAP methods:',
+    [...pendingJmap].map((request) => request.postDataJSON()?.methodCalls?.map(([name]) => name)),
+  );
   releaseMailboxReload?.();
   await page
     .screenshot({ path: path.join(artifacts, 'failure.png'), fullPage: true })
