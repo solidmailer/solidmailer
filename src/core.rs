@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use mail_auth::{
     crypto::{RsaKey, Sha256},
-    dkim::{DkimSigner, generate::DkimKeyPair},
+    dkim::DkimSigner,
     headers::HeaderWriter,
 };
 use sha2::{Digest, Sha256 as Digest256};
@@ -888,9 +888,11 @@ impl App {
         let permit = self.cpu_permit()?;
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let _permit = permit;
-            let key = RsaKey::<Sha256>::from_key_der(rustls::pki_types::PrivateKeyDer::Pkcs1(
-                key.into(),
-            ))?;
+            // Existing installations store PKCS#1; current native key
+            // generation emits PKCS#8. Keep both formats readable.
+            let key = RsaKey::<Sha256>::from_key_der(
+                rustls::pki_types::PrivateKeyDer::try_from(key).map_err(anyhow::Error::msg)?,
+            )?;
             let signature = DkimSigner::from_key(key)
                 .domain(domain)
                 .selector(selector)
@@ -1411,10 +1413,10 @@ async fn create_user_tx(
 
 async fn generate_dkim() -> Result<(String, String)> {
     tokio::task::spawn_blocking(|| -> Result<_> {
-        let pair = DkimKeyPair::generate_rsa(2048)?;
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)?;
         Ok((
-            STANDARD.encode(pair.private_key()),
-            pair.encoded_public_key(),
+            STANDARD.encode(pair.serialized_der()),
+            STANDARD.encode(pair.public_key_raw()),
         ))
     })
     .await?

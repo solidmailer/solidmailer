@@ -354,17 +354,20 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 .await?;
             let mut output = json!({"version":solidmailer::VERSION,"settings":settings,"database_version":version,"pending_deliveries":pending,"failed_deliveries":failed});
             if matches!(command, Command::Doctor) && settings.configured {
-                let resolver = hickory_resolver::TokioResolver::builder(
-                    hickory_resolver::name_server::TokioConnectionProvider::default(),
-                )?
-                .build();
+                let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
                 let mx = resolver
                     .mx_lookup(&settings.primary_domain)
                     .await
                     .map(|records| {
                         records
+                            .answers()
                             .iter()
-                            .map(|record| format!("{} {}", record.preference(), record.exchange()))
+                            .filter_map(|record| match &record.data {
+                                hickory_resolver::proto::rr::RData::MX(record) => {
+                                    Some(format!("{} {}", record.preference, record.exchange))
+                                }
+                                _ => None,
+                            })
                             .collect::<Vec<_>>()
                     })
                     .map_err(|error| error.to_string());
@@ -376,12 +379,34 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 let spf = resolver
                     .txt_lookup(&settings.primary_domain)
                     .await
-                    .map(|records| records.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .map(|records| {
+                        records
+                            .answers()
+                            .iter()
+                            .filter_map(|record| match &record.data {
+                                hickory_resolver::proto::rr::RData::TXT(record) => {
+                                    Some(record.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
                     .map_err(|error| error.to_string());
                 let dmarc = resolver
                     .txt_lookup(format!("_dmarc.{}", settings.primary_domain))
                     .await
-                    .map(|records| records.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .map(|records| {
+                        records
+                            .answers()
+                            .iter()
+                            .filter_map(|record| match &record.data {
+                                hickory_resolver::proto::rr::RData::TXT(record) => {
+                                    Some(record.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
                     .map_err(|error| error.to_string());
                 output["dns"] = json!({"mx":mx,"addresses":ips,"txt":spf,"dmarc":dmarc});
             }

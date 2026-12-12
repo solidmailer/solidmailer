@@ -9,6 +9,30 @@ concurrency:
   group: checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Audit locked Rust dependencies
+        run: |
+          set -eu
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 'https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz' --output "$RUNNER_TEMP/cargo-audit.tgz"
+          printf '%s  %s\n' '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811' "$RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          python3 - "$RUNNER_TEMP/cargo-audit.tgz" "$RUNNER_TEMP/cargo-audit" <<'PY'
+          import pathlib, sys, tarfile
+          with tarfile.open(sys.argv[1], 'r:gz') as archive:
+              entries = [item for item in archive.getmembers() if item.name.rsplit('/', 1)[-1] == 'cargo-audit']
+              assert len(entries) == 1 and entries[0].isreg() and entries[0].size < 50_000_000
+              binary = archive.extractfile(entries[0]).read(50_000_001)
+              assert len(binary) == entries[0].size
+              destination = pathlib.Path(sys.argv[2])
+              destination.write_bytes(binary)
+              destination.chmod(0o700)
+          PY
+          "$RUNNER_TEMP/cargo-audit" audit --db "$RUNNER_TEMP/solidmailer-advisories"
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -44,7 +68,7 @@ jobs:
           deb [signed-by=/usr/share/keyrings/solidmailer-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main
           EOF
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev clang cmake musl-tools shellcheck postgresql-client-19 python3-venv
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev openssl clang cmake musl-tools shellcheck postgresql-client-19 python3-venv
           echo '/usr/lib/postgresql/19/bin' >> "$GITHUB_PATH"
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy,rust-docs
           npm install --global pnpm@12.29.0
@@ -52,6 +76,7 @@ jobs:
         working-directory: web
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
+          pnpm audit
           pnpm exec playwright install --with-deps chromium
           pnpm format:check
           pnpm build

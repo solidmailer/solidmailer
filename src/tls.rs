@@ -4,11 +4,12 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
     NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Serialize;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
-    io::{BufReader, Cursor, Write},
+    io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::Arc,
@@ -324,11 +325,10 @@ fn name_matches(pattern: &str, hostname: &str) -> bool {
 }
 
 fn make_config(certificate: &[u8], key: &[u8]) -> Result<rustls::ServerConfig> {
-    let certs = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(certificate)))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let certs =
+        CertificateDer::pem_slice_iter(certificate).collect::<std::result::Result<Vec<_>, _>>()?;
     ensure!(!certs.is_empty(), "certificate chain is empty");
-    let key = rustls_pemfile::private_key(&mut BufReader::new(Cursor::new(key)))?
-        .context("private key is missing")?;
+    let key = PrivateKeyDer::from_pem_slice(key).context("private key is missing or invalid")?;
     Ok(rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?)
@@ -337,7 +337,7 @@ fn make_config(certificate: &[u8], key: &[u8]) -> Result<rustls::ServerConfig> {
 fn certificate_binding(pem: &[u8]) -> Result<Option<[u8; 16]>> {
     use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
     use x509_parser::signature_algorithm::SignatureAlgorithm;
-    let der = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(pem)))
+    let der = CertificateDer::pem_slice_iter(pem)
         .next()
         .context("certificate chain is empty")??;
     let (_, certificate) = X509Certificate::from_der(&der)
@@ -372,7 +372,7 @@ fn certificate_binding(pem: &[u8]) -> Result<Option<[u8; 16]>> {
 }
 
 fn certificate_info(pem: &[u8]) -> Result<CertificateInfo> {
-    let der = rustls_pemfile::certs(&mut BufReader::new(Cursor::new(pem)))
+    let der = CertificateDer::pem_slice_iter(pem)
         .next()
         .context("certificate is empty")??;
     let (_, cert) =

@@ -1,6 +1,6 @@
 use crate::{core::App, net::BoxConnection};
 use anyhow::{Context, Result, bail, ensure};
-use hickory_resolver::{TokioResolver, name_server::TokioConnectionProvider};
+use hickory_resolver::TokioResolver;
 use mail_send::{Credentials, SmtpClient, SmtpClientBuilder, smtp::message::Message};
 use sqlx::Row;
 use std::{
@@ -42,8 +42,8 @@ pub async fn attempt_notice(app: &App) -> Result<bool> {
 }
 
 pub async fn worker(app: Arc<App>) {
-    let resolver = match TokioResolver::builder(TokioConnectionProvider::default()) {
-        Ok(builder) => builder.build(),
+    let resolver = match TokioResolver::builder_tokio().and_then(|builder| builder.build()) {
+        Ok(resolver) => resolver,
         Err(error) => {
             tracing::error!(error=%error,"outbound DNS initialization failed");
             return;
@@ -259,8 +259,14 @@ async fn send(
     let mut hosts = match resolver.mx_lookup(domain).await {
         Ok(records) => {
             let mut mx: Vec<_> = records
+                .answers()
                 .iter()
-                .map(|record| (record.preference(), record.exchange().to_utf8()))
+                .filter_map(|record| match &record.data {
+                    hickory_resolver::proto::rr::RData::MX(record) => {
+                        Some((record.preference, record.exchange.to_utf8()))
+                    }
+                    _ => None,
+                })
                 .collect();
             // RFC 7505 null MX explicitly states that a domain accepts no mail.
             ensure!(

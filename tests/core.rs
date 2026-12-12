@@ -1601,11 +1601,10 @@ async fn permanent_delivery_failure_is_retired_even_when_the_sender_mailbox_is_f
         .execute(&app.pool)
         .await
         .unwrap();
-    let resolver = hickory_resolver::TokioResolver::builder(
-        hickory_resolver::name_server::TokioConnectionProvider::default(),
-    )
-    .unwrap()
-    .build();
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()
+        .unwrap()
+        .build()
+        .unwrap();
     assert!(
         solidmailer::delivery::attempt(&app, &resolver)
             .await
@@ -1815,9 +1814,9 @@ async fn dkim_signatures_verify_independently_and_align_with_the_visible_sender(
             .fetch_one(&fixture.app.pool)
             .await
             .unwrap();
-    let input=serde_json::to_vec(&serde_json::json!({"domain":"secondary.test","public_key":public,"raw":base64::engine::general_purpose::STANDARD.encode(raw)})).unwrap();
+    let input=serde_json::to_vec(&serde_json::json!({"domain":"secondary.test","public_key":public,"raw":base64::engine::general_purpose::STANDARD.encode(&raw)})).unwrap();
     let python = std::env::var("SOLIDMAILER_TEST_PYTHON").unwrap_or("python3".into());
-    let mut child = tokio::process::Command::new(python)
+    let mut child = tokio::process::Command::new(&python)
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dkim_client.py"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1830,6 +1829,70 @@ async fn dkim_signatures_verify_independently_and_align_with_the_visible_sender(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Preserve installations whose existing DKIM key is PKCS#1. Convert a
+    // fresh PKCS#8 key independently without embedding private test material.
+    let private: String =
+        sqlx::query_scalar("SELECT dkim_private_key FROM domains WHERE name='secondary.test'")
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    let mut convert = tokio::process::Command::new("openssl")
+        .args(["rsa", "-inform", "DER", "-outform", "DER", "-traditional"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    convert
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            &base64::engine::general_purpose::STANDARD
+                .decode(private)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let converted = convert.wait_with_output().await.unwrap();
+    assert!(
+        converted.status.success(),
+        "OpenSSL could not convert the private fixture key"
+    );
+    assert!(
+        matches!(
+            rustls::pki_types::PrivateKeyDer::try_from(converted.stdout.as_slice()),
+            Ok(rustls::pki_types::PrivateKeyDer::Pkcs1(_))
+        ),
+        "the compatibility fixture must actually use PKCS#1"
+    );
+    sqlx::query("UPDATE domains SET dkim_private_key=$1 WHERE name='secondary.test'")
+        .bind(base64::engine::general_purpose::STANDARD.encode(converted.stdout))
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let signed = fixture
+        .app
+        .sign_message("abuse@secondary.test", raw)
+        .await
+        .unwrap();
+    let input=serde_json::to_vec(&serde_json::json!({"domain":"secondary.test","public_key":public,"raw":base64::engine::general_purpose::STANDARD.encode(signed)})).unwrap();
+    let mut child = tokio::process::Command::new(python)
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dkim_client.py"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).await.unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "legacy DKIM key interoperability failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     fixture.close().await;
@@ -2345,11 +2408,10 @@ async fn jmap_works_with_an_independent_https_json_client() {
         assert_eq!(parsed.all_bcc().count(), 0);
         assert!(raw.windows(15).any(|bytes| bytes == b"DKIM-Signature:"));
     }
-    let resolver = hickory_resolver::TokioResolver::builder(
-        hickory_resolver::name_server::TokioConnectionProvider::default(),
-    )
-    .unwrap()
-    .build();
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()
+        .unwrap()
+        .build()
+        .unwrap();
     for _ in 0..3 {
         assert!(
             solidmailer::delivery::attempt(&app, &resolver)
