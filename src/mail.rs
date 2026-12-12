@@ -207,7 +207,7 @@ pub fn metadata(raw: &[u8]) -> Result<Metadata> {
         from,
         recipients: to.clone(),
         headers: json!({
-            "from":addresses(parsed.from()), "to":to,
+            "from":addresses(parsed.from()), "sender":addresses(parsed.sender()), "to":to,
             "cc":addresses(parsed.cc()), "bcc":addresses(parsed.bcc()),
             "replyTo":addresses(parsed.reply_to()),
             "messageId":parsed.message_id().map(|id| vec![id.replace('\0', "")]),

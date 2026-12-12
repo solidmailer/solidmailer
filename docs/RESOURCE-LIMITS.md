@@ -51,9 +51,14 @@ and return a retryable busy response. New pool connections receive the same limi
 migrations use a separate connection so runtime deadlines do not interrupt them.
 Runtime connections also enable PostgreSQL's one-second
 [`client_connection_check_interval`](https://www.postgresql.org/docs/19/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL).
-Native MAPI saves hard-close canceled SQL connections so abandoned work releases
-both the runtime pool slot and a backend blocked on an account lock. MIME
-workers retain the save's allocation reservation until their work finishes.
+Native MAPI saves and submissions hard-close canceled SQL connections so
+abandoned work releases both the runtime pool slot and a backend blocked on an
+account lock. MIME
+and signing workers retain the operation's allocation reservation until their
+work finishes. Native submissions use the same 100 distinct recipient limit,
+queue admission, account quotas and settings/queue/account lock order as shared
+delivery. Saving a draft and delivering it are separate transactions; recipient
+delivery, Sent archival and post-submit source disposition are atomic together.
 
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or

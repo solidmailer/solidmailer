@@ -13,6 +13,7 @@ pub(super) enum Value {
     Bool(bool),
     Text(String),
     Binary(Vec<u8>),
+    ServerId(Vec<u8>),
     Time(u64),
     /// The persisted value exceeds this projection's allocation limit. Keep
     /// its real type so callers receive NotEnoughMemory and can open a stream.
@@ -27,6 +28,7 @@ impl Value {
             Self::Bool(_) => 0xb,
             Self::Text(_) => 0x1f,
             Self::Binary(_) => 0x102,
+            Self::ServerId(_) => 0xfb,
             Self::Time(_) => 0x40,
             Self::TooLarge(kind) | Self::Error(kind, _) => *kind,
         }
@@ -50,7 +52,7 @@ impl Value {
                 }
                 out.byte(0)
             }
-            Self::Binary(value) => {
+            Self::Binary(value) | Self::ServerId(value) => {
                 out.u16(u16::try_from(value.len()).map_err(|_| malformed())?)?;
                 out.raw(value)
             }
@@ -99,6 +101,7 @@ pub(super) fn input(reader: &mut super::wire::Reader<'_>, kind: u16) -> Result<I
         0x1f => Value::Text(reader.unicode(32768)?),
         0x1e => return Ok(Input::String8(reader.string8(65535)?.to_vec())),
         0x102 => Value::Binary(reader.binary16(65535)?.to_vec()),
+        0xfb => Value::ServerId(reader.binary16(65535)?.to_vec()),
         1 => return Ok(Input::Other),
         2 => {
             reader.u16()?;
@@ -154,7 +157,7 @@ impl Properties {
             .map(|value| {
                 64 + match value {
                     Value::Text(value) => value.len(),
-                    Value::Binary(value) => value.len(),
+                    Value::Binary(value) | Value::ServerId(value) => value.len(),
                     _ => 0,
                 }
             })

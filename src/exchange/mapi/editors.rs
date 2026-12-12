@@ -132,7 +132,7 @@ pub(super) fn value_bytes(values: &BTreeMap<u16, Value>) -> usize {
         .map(|value| {
             64 + match value {
                 Value::Text(v) => v.len(),
-                Value::Binary(v) => v.len(),
+                Value::Binary(v) | Value::ServerId(v) => v.len(),
                 _ => 0,
             }
         })
@@ -163,9 +163,9 @@ struct SaveHold {
     _transfer: OwnedSemaphorePermit,
     _editor: Arc<Editor>,
 }
-struct SavingConnection {
-    connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
-    complete: bool,
+pub(super) struct SavingConnection {
+    pub connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    pub complete: bool,
 }
 impl Drop for SavingConnection {
     fn drop(&mut self) {
@@ -236,6 +236,12 @@ impl Editor {
             .lock()
             .map_err(|_| CoreError::RateLimited)?
             .writable = value;
+        Ok(())
+    }
+    pub fn submitted(&self, saved: Saved) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
+        state.saved = Some(saved);
+        state.writable = false;
         Ok(())
     }
     pub fn retained(&self) -> Result<bool> {
@@ -329,7 +335,9 @@ impl Editor {
                 (0x1013, 0x102, Some(Value::Binary(value))) => !value.contains(&0),
                 (0x3fde, 3, Some(Value::Int(value))) => matches!(value, 1252 | 65001),
                 (0x0e07, 3, Some(Value::Int(value))) => value & !0x3ff == 0,
-                _ => false,
+                _ => normalized.as_ref().is_some_and(|value| {
+                    super::submission::valid(self.owner, id, *tag as u16, value)
+                }),
             };
             if accepted {
                 let mut value = normalized.unwrap();
@@ -670,6 +678,7 @@ impl Editor {
         if let Some(Value::Text(subject)) = values.get(&0x0037) {
             value["subject"] = subject.clone().into();
         }
+        super::submission::from(&mut tx, user, &mut value, &values).await?;
         if values.contains_key(&0x1000) || values.contains_key(&0x1013) {
             value.as_object_mut().unwrap().remove("bodyStructure");
             value.as_object_mut().unwrap().remove("textBody");
@@ -787,6 +796,7 @@ impl Editor {
         if recipient_changed {
             recipient_rows.save(&mut tx, user.id, id).await?;
         }
+        super::submission::persist(&mut tx, user.id, id, &values).await?;
         if let Some(ready) = &ready {
             ready.persist(&mut tx, user.id, id, blob).await?;
         }

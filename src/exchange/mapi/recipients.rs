@@ -336,7 +336,7 @@ impl Row {
                 .map(|value| {
                     64 + match value {
                         Value::Text(text) => text.len(),
-                        Value::Binary(bytes) => bytes.len(),
+                        Value::Binary(bytes) | Value::ServerId(bytes) => bytes.len(),
                         _ => 0,
                     }
                 })

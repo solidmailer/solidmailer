@@ -15,6 +15,7 @@ mod rpc;
 mod session;
 mod store;
 mod streams;
+mod submission;
 mod tables;
 mod transport;
 mod wire;

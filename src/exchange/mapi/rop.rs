@@ -29,6 +29,12 @@ enum Operation {
         dn: String,
     },
     State,
+    Submit {
+        flags: u8,
+        transport: bool,
+    },
+    AddressTypes,
+    TransportFolder,
     Receive {
         class: String,
     },
@@ -200,6 +206,15 @@ impl Request {
             Operation::Release => 0,
             Operation::Logon { .. } => 166,
             Operation::State => 10,
+            Operation::Submit { transport, .. } => {
+                if *transport {
+                    7
+                } else {
+                    6
+                }
+            }
+            Operation::AddressTypes => 18,
+            Operation::TransportFolder => 14,
             Operation::Receive { .. } => 15,
             Operation::Open { .. } => 8,
             Operation::OpenMessage { .. } | Operation::Reload => 14,
@@ -277,6 +292,16 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 }
             }
             0x7b => Operation::State,
+            0x32 => Operation::Submit {
+                flags: rops.byte()?,
+                transport: false,
+            },
+            0x4a => Operation::Submit {
+                flags: 0,
+                transport: true,
+            },
+            0x49 => Operation::AddressTypes,
+            0x6d => Operation::TransportFolder,
             0x27 => Operation::Receive {
                 class: rops.ascii(255)?.to_string(),
             },
@@ -994,6 +1019,74 @@ async fn single(
                 Failure(0x80040108)
             );
             out.u32(0)?;
+        }
+        Operation::AddressTypes => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Store { .. }),
+                Failure(0x4b9)
+            );
+            out.u16(2)?;
+            out.u16(8)?;
+            out.ascii("SMTP")?;
+            out.ascii("EX")?;
+        }
+        Operation::TransportFolder => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Store { .. }),
+                Failure(0x4b9)
+            );
+            out.u64(context.logons[&request.logon][5])?;
+        }
+        Operation::Submit { flags, transport } => {
+            ensure!(*flags <= 1, Failure(0x80040102));
+            let selected = object(context, handles, request)?.clone();
+            let columns = match &selected {
+                Object::Draft {
+                    recipient_columns, ..
+                }
+                | Object::Message {
+                    recipient_columns, ..
+                } => recipient_columns.clone(),
+                _ => return Err(Failure(0x80040102).into()),
+            };
+            let editor = message_editor(app, user, context, handles, request, true)?;
+            // Implicit Save may complete before delivery is rejected. Retain
+            // its current version so a caller can repair and retry its draft.
+            keep_editor(context, handles[request.index as usize], &editor);
+            let saved = super::submission::submit(app, user, &editor, *flags)
+                .await
+                .map_err(|error| {
+                    // MS-OXOMSG 3.3.5.7: a transport that cannot handle a
+                    // message returns ecNotSupported so the spooler can try
+                    // another transport. Never report success without either
+                    // accepting delivery or producing a durable NDR.
+                    if *transport {
+                        tracing::debug!(error=%error,"native transport did not accept message");
+                        Failure(0x80040102).into()
+                    } else if core::is_quota(&error) {
+                        Failure(0x4d9).into()
+                    } else {
+                        error
+                    }
+                })?;
+            let retained = editor.retained()?.then(|| editor.clone());
+            context.handles.insert(
+                handles[request.index as usize],
+                Object::Message {
+                    logon: request.logon,
+                    folder: editor.folder,
+                    id: saved.mid,
+                    blob: saved.blob,
+                    codepage: editor.codepage,
+                    writable: false,
+                    version: saved.version,
+                    editor: retained,
+                    recipient_columns: columns,
+                },
+            );
+            if *transport {
+                out.byte(1)?;
+            }
         }
         Operation::Receive { class } => {
             ensure!(

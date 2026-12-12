@@ -5,7 +5,7 @@ use anyhow::Result;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-const VERSION: i16 = 4;
+const VERSION: i16 = 5;
 pub async fn store(
     tx: &mut Transaction<'_, Postgres>,
     blob: Uuid,
@@ -39,6 +39,10 @@ pub async fn initialize(pool: &PgPool) -> Result<()> {
                 .fetch_optional(&mut *tx)
                 .await?;
         if retained.is_some() {
+            // Sender is a derived MIME projection. Backfilling it must not
+            // replace mail, reallocate UIDs, or advance content/read versions.
+            sqlx::query("UPDATE messages SET headers=jsonb_set(headers,'{sender}',$2::jsonb) WHERE blob_id=$1")
+                .bind(blob).bind(&metadata.headers["sender"]).execute(&mut *tx).await?;
             store(&mut tx, blob, &metadata).await?;
         }
         tx.commit().await?;

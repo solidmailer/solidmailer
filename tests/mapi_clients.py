@@ -6,7 +6,9 @@ import struct
 import uuid
 import xml.etree.ElementTree as ET
 from email.message import EmailMessage
+from email.parser import BytesParser
 from email.policy import SMTP
+from email.utils import getaddresses
 from xml.sax.saxutils import escape, quoteattr
 from urllib.parse import urlsplit
 from dissect.util.compression import lzxpress
@@ -161,7 +163,7 @@ def run(port, fixture, tls):
                 return self.integer(8)
             if kind == 0xb:
                 return bool(self.integer(1))
-            if kind == 0x102:
+            if kind in (0x102, 0xfb):
                 return self.take(self.integer(2))
             if kind in (0x1e, 0x1f):
                 unit = 1 if kind == 0x1e else 2
@@ -1434,6 +1436,179 @@ def run(port, fixture, tls):
     for handle in [readonly_writer, alias_writer, alias_child, alias_draft]:
         mail.rops(b"\1\0\0", [handle])
     assert jmap("Email/set", {"destroy": [alias_email]})["destroyed"] == [alias_email]
+
+    # Native submission implicitly saves private changes, then uses the shared
+    # sender checks, DKIM and transactional delivery. Default disposition keeps
+    # the source; an explicit Sent destination + delete flag moves the result.
+    _, address_types, _ = mail.rops(b"\x49\0\0", [store])
+    assert address_types == b"\x49\0" + b"\0" * 4 + struct.pack("<HH", 2, 8) + b"SMTP\0EX\0"
+    assert mail.rops(b"\x6d\0\0", [store])[1] == b"\x6d\0" + b"\0" * 4 + struct.pack("<Q", folders[5])
+    def native_submit(handle, flags=0, transport=False, maximum=262144):
+        return mail.rops(b"\x4a\0\0" if transport else b"\x32\0\0" + bytes([flags]), [handle], maximum=maximum)
+
+    def send_draft(subject, sender=None):
+        _, response, handles = mail.rops(create_request, [store, 0xffffffff])
+        handle, mid = handles[1], struct.unpack_from("<Q", response, 7)[0]
+        properties = [unicode_property(0x0037, subject), unicode_property(0x1000, "Native delivery body.\r\n")]
+        if sender:
+            properties.append(unicode_property(0x5d02, sender))
+        assert set_properties(handle, properties)[1] == b"\x0a\0" + b"\0" * 6
+        modify_recipients(handle, [(0, 1, smtp_recipient(fixture["email"], "Native self"))])
+        return handle, mid
+
+    def management(method, path, value=None):
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+        connection.request(method, path, json.dumps(value).encode() if value is not None else None,
+                           {"Authorization": "Bearer " + fixture["management_token"], "Content-Type": "application/json"})
+        response = connection.getresponse()
+        result = response.read()
+        assert response.status in (200, 204), (method, path, response.status, result[:100])
+        connection.close()
+        return json.loads(result) if result else None
+
+    def native_mime(email_id):
+        blob = jmap("Email/get", {"ids": [email_id], "properties": ["blobId"]})["list"][0]["blobId"]
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=30)
+        connection.request("GET", f'/jmap/download/{fixture["owner"]}/{blob}/message.eml', headers={"Authorization": authorization})
+        response = connection.getresponse()
+        result = response.read()
+        assert response.status == 200
+        connection.close()
+        return BytesParser(policy=SMTP).parsebytes(result)
+
+    send_handle, send_mid = send_draft("Native submitted mail")
+    send_child, _ = create_attachment(send_handle)
+    send_payload = b"native delivery\0\xff\xfeattachment"
+    set_properties(send_child, [unicode_property(0x3707, "native.bin"), (0x37010102, struct.pack("<H", len(send_payload)) + send_payload)])
+    save_attachment(send_handle, send_child)
+    mail.rops(b"\1\0\0", [send_child])
+    assert native_submit(send_handle, flags=2)[1] == b"\x32\0" + struct.pack("<I", 0x80040102)
+    assert jmap("Email/query", {"filter": {"subject": "Native submitted mail"}})["ids"] == [], "unsupported spooler submission committed a private message"
+    assert native_submit(send_handle, maximum=16)[0] == 0x47d
+    assert jmap("Email/query", {"filter": {"subject": "Native submitted mail"}})["ids"] == []
+    assert native_submit(send_handle)[1] == b"\x32\0" + b"\0" * 4
+    submitted_ids = jmap("Email/query", {"filter": {"subject": "Native submitted mail"}})["ids"]
+    assert len(submitted_ids) == 2, "native delivery did not retain the default source and one recipient copy"
+    for email_id in submitted_ids:
+        assert native_attachment_bytes(email_id)[1] == [send_payload]
+    assert get_properties(send_handle, [0x0ff70003, 0x0e070003])[0] == [0, 16]
+    assert get_properties(send_handle, [0x00390040])[0][0] > 0
+    assert struct.unpack_from("<I", native_submit(send_handle)[1], 2)[0] == 0x80070005
+    _, _, replay_handles = open_message(mail, store, drafts_fid, send_mid, mode=1)
+    assert struct.unpack_from("<I", native_submit(replay_handles[1])[1], 2)[0] == 0x80040102
+    assert set(jmap("Email/query", {"filter": {"subject": "Native submitted mail"}})["ids"]) == set(submitted_ids), "a repeated native submission delivered twice"
+    set_properties(replay_handles[1], [unicode_property(0x1000, "A later content edit.\r\n")])
+    assert struct.unpack_from("<I", native_submit(replay_handles[1])[1], 2)[0] == 0x80040102
+    submitted_ids = jmap("Email/query", {"filter": {"subject": "Native submitted mail"}})["ids"]
+    assert len(submitted_ids) == 2, "replacing submitted MIME cleared its duplicate-delivery protection"
+    mail.rops(b"\1\0\0", [replay_handles[1]])
+    mail.rops(b"\1\0\0", [send_handle])
+    assert set(jmap("Email/set", {"destroy": submitted_ids})["destroyed"]) == set(submitted_ids)
+
+    transport_handle, _ = send_draft("Native transport mail")
+    sent_server = b"\1" + struct.pack("<QQI", folders[6], 0, 0)
+    assert set_properties(transport_handle, [(0x0e01000b, b"\1"), (0x674000fb, struct.pack("<H", len(sent_server)) + sent_server)])[1] == b"\x0a\0" + b"\0" * 6
+    save_draft(transport_handle)
+    transport_email, = jmap("Email/query", {"filter": {"subject": "Native transport mail"}})["ids"]
+    mail.rops(b"\1\0\0", [transport_handle])
+    _, _, transport_reopened = open_message(mail, store, drafts_fid, find_draft_mid("Native transport mail"), mode=1)
+    transport_handle = transport_reopened[1]
+    assert get_properties(transport_handle, [0x0e01000b, 0x674000fb])[0] == [True, sent_server], "submission options did not survive reopening"
+    assert native_submit(transport_handle, transport=True)[1] == b"\x4a\0" + b"\0" * 4 + b"\1"
+    assert jmap("Email/get", {"ids": [transport_email], "properties": ["id"]})["notFound"] == [transport_email]
+    transport_ids = jmap("Email/query", {"filter": {"subject": "Native transport mail"}})["ids"]
+    assert len(transport_ids) == 2
+    boxes = jmap("Email/get", {"ids": transport_ids, "properties": ["mailboxIds", "keywords"]})["list"]
+    sent_box = next(box["id"] for box in jmap("Mailbox/get", {})["list"] if box.get("role") == "sent")
+    assert sum(sent_box in item["mailboxIds"] for item in boxes) == 1 and all(not item["keywords"].get("$draft") for item in boxes)
+    mail.rops(b"\1\0\0", [transport_handle])
+    jmap("Email/set", {"destroy": transport_ids})
+
+    # An authorized alias is the represented sender. The real submitting
+    # account stays the actual Sender, and Bcc is private to the sender's copy.
+    alias_handle, _ = send_draft("Native alias Bcc mail", sender="native-alias@example.test")
+    modify_recipients(alias_handle, [(0, 1, smtp_recipient(fixture["email"], "Native self")),
+                                    (1, 3, smtp_recipient("native-alias@example.test", "Hidden alias"))])
+    sent_entry, = get_properties(store, [0x35e40102])[0]
+    foreign_entry = bytearray(sent_entry)
+    foreign_entry[4:20] = foreign_entry[22:38] = uuid.uuid4().bytes_le
+    _, problem, _ = set_properties(alias_handle, [(0x0e0a0102, struct.pack("<H", len(foreign_entry)) + foreign_entry)])
+    assert problem == b"\x0a\0" + b"\0" * 4 + struct.pack("<HHII", 1, 0, 0x0e0a0102, 0x80070005)
+    assert set_properties(alias_handle, [(0x0e0a0102, struct.pack("<H", len(sent_entry)) + sent_entry)])[1] == b"\x0a\0" + b"\0" * 6
+    assert native_submit(alias_handle)[1] == b"\x32\0" + b"\0" * 4
+    alias_ids = jmap("Email/query", {"filter": {"subject": "Native alias Bcc mail"}})["ids"]
+    alias_messages = jmap("Email/get", {"ids": alias_ids, "properties": ["id", "mailboxIds"]})["list"]
+    assert len(alias_messages) == 3, "two addresses for the same recipient account produced duplicate deliveries"
+    for alias_item in alias_messages:
+        mime = native_mime(alias_item["id"])
+        assert getaddresses(mime.get_all("From"))[0][1] == "native-alias@example.test"
+        assert getaddresses(mime.get_all("Sender"))[0][1] == fixture["email"]
+        if inbox_id in alias_item["mailboxIds"]:
+            assert mime["Bcc"] is None and mime["DKIM-Signature"], "recipient MIME leaked Bcc or was unsigned"
+        else:
+            assert getaddresses(mime.get_all("Bcc"))[0][1] == "native-alias@example.test"
+    assert get_properties(alias_handle, [0x5d01001f, 0x5d02001f])[0] == [fixture["email"], "native-alias@example.test"], "actual and represented native sender properties were conflated"
+    mail.rops(b"\1\0\0", [alias_handle])
+    jmap("Email/set", {"destroy": alias_ids})
+
+    denied_handle, _ = send_draft("Native sender denied", sender="alice@example.test")
+    assert struct.unpack_from("<I", native_submit(denied_handle)[1], 2)[0] == 0x80070005
+    denied_ids = jmap("Email/query", {"filter": {"subject": "Native sender denied"}})["ids"]
+    assert len(denied_ids) == 1
+    assert native_submit(denied_handle, transport=True)[1] == b"\x4a\0" + struct.pack("<I", 0x80040102), "unhandled transport submission did not return the documented fallback"
+    set_properties(denied_handle, [unicode_property(0x5d02, fixture["email"])])
+    assert native_submit(denied_handle)[1] == b"\x32\0" + b"\0" * 4
+    denied_ids = jmap("Email/query", {"filter": {"subject": "Native sender denied"}})["ids"]
+    assert len(denied_ids) == 2
+    mail.rops(b"\1\0\0", [denied_handle])
+    jmap("Email/set", {"destroy": denied_ids})
+
+    unknown_handle, _ = send_draft("Native unknown hosted recipient")
+    modify_recipients(unknown_handle, [(1, 1, smtp_recipient("missing@example.test", "Missing")),
+                                      (2, 3, smtp_recipient("unknown-rollback@external.test", "Remote"))])
+    assert struct.unpack_from("<I", native_submit(unknown_handle)[1], 2)[0] == 0x8004010f
+    unknown_ids = jmap("Email/query", {"filter": {"subject": "Native unknown hosted recipient"}})["ids"]
+    assert len(unknown_ids) == 1, "recipient rejection partially delivered to a local recipient"
+    assert all(item["recipient"] != "unknown-rollback@external.test" for item in management("GET", "/api/admin/queue")), "recipient rejection queued a partial remote delivery"
+    mail.rops(b"\1\0\0", [unknown_handle])
+    jmap("Email/set", {"destroy": unknown_ids})
+
+    # A full recipient mailbox rejects the entire operation, including already
+    # visited local recipients, a remote job, Sent archival and source deletion.
+    alice = next(user for user in management("GET", "/api/admin/users") if user["email"] == "alice@example.test")
+    alice_update = {key: alice[key] for key in ("display_name", "role", "active", "quota_bytes")}
+    management("PUT", "/api/admin/users/" + alice["id"], dict(alice_update, quota_bytes=1))
+    rollback_handle, _ = send_draft("Native quota rollback")
+    modify_recipients(rollback_handle, [(1, 1, smtp_recipient("alice@example.test", "Full mailbox")),
+                                       (2, 3, smtp_recipient("quota-rollback@external.test", "Remote"))])
+    set_properties(rollback_handle, [(0x0e01000b, b"\1"), (0x0e0a0102, struct.pack("<H", len(sent_entry)) + sent_entry)])
+    assert struct.unpack_from("<I", native_submit(rollback_handle)[1], 2)[0] == 0x4d9
+    rollback_ids = jmap("Email/query", {"filter": {"subject": "Native quota rollback"}})["ids"]
+    assert len(rollback_ids) == 1, "quota rejection partially delivered, archived Sent or deleted its source"
+    assert jmap("Email/get", {"ids": rollback_ids, "properties": ["keywords"]})["list"][0]["keywords"].get("$draft")
+    assert all(item["recipient"] != "quota-rollback@external.test" for item in management("GET", "/api/admin/queue")), "quota rejection left an outbound queue job"
+    management("PUT", "/api/admin/users/" + alice["id"], alice_update)
+    mail.rops(b"\1\0\0", [rollback_handle])
+    jmap("Email/set", {"destroy": rollback_ids})
+
+    remote_handle, _ = send_draft("Native remote pending")
+    modify_recipients(remote_handle, [(0, 1, smtp_recipient("native-pending@external.test", "Remote"))])
+    before_queue = {item["id"] for item in management("GET", "/api/admin/queue")}
+    assert native_submit(remote_handle)[1] == b"\x32\0" + b"\0" * 4
+    new_jobs = [item for item in management("GET", "/api/admin/queue") if item["id"] not in before_queue]
+    assert len(new_jobs) == 1 and new_jobs[0]["recipient"] == "native-pending@external.test" and new_jobs[0]["status"] == "pending"
+    assert get_properties(remote_handle, [0x0e070003])[0] == [4], "native source did not expose actual pending submission state"
+    mail.rops(b"\1\0\0", [remote_handle])
+    remote_ids = jmap("Email/query", {"filter": {"subject": "Native remote pending"}})["ids"]
+    jmap("Email/set", {"destroy": remote_ids})
+
+    limit_handle, _ = send_draft("Native recipient limit")
+    modify_recipients(limit_handle, [(i, 1, smtp_recipient(f"recipient{i}@external.test", "Native recipient")) for i in range(101)])
+    assert struct.unpack_from("<I", native_submit(limit_handle)[1], 2)[0] == 0x505
+    limit_ids = jmap("Email/query", {"filter": {"subject": "Native recipient limit"}})["ids"]
+    assert len(limit_ids) == 1
+    mail.rops(b"\1\0\0", [limit_handle])
+    jmap("Email/set", {"destroy": limit_ids})
 
     # Editing admission is per account across contexts, not reset by reconnect.
     held_editors = []

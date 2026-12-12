@@ -105,6 +105,20 @@ through native MAPI and EWS edits. A header-only EWS change can be merged with
 pending attachment changes by explicitly force saving the message. Attachment
 tables track staged additions and deletions and parse each requested window once.
 Saving either parent or child as read-only revokes its existing write aliases.
+Native `SubmitMessage` and `TransportSend` save pending message and attachment
+changes, then use the shared sender authorization, DKIM and delivery engine.
+Local delivery, outbound queue entries, an optional Sent copy and source
+disposition commit together. Rejected delivery can leave the implicitly saved
+draft, but cannot leave a partial recipient copy or queue job. Authorized aliases
+remain the represented From address while the submitting account is the actual
+Sender. Recipient MIME is signed after removing Bcc; the sender's source and
+archive retain it. Sent destinations accept owned folder EntryIDs and server IDs;
+delete-after-submit is explicit. Without it, the source stays and its Draft flag
+is cleared. Submitted messages retain a durable duplicate-delivery guard through
+content edits and reopening; distinct message copies receive independent state.
+Pending flags reflect retained outbound jobs. Sending admits 100 distinct
+destination addresses. `TransportSend` returns `ecNotSupported` when it cannot
+accept a message; it does not report a successful delivery without acceptance.
 Draft attachment and recipient data can be read before
 the first save. Native recipient operations add, replace, delete and remove all
 recipients, with handle-private changes and stable row IDs through saves and
@@ -153,7 +167,8 @@ large search index; legacy metadata is rebuilt without changing message IDs,
 UIDs or synchronization state.
 
 Embedded-message writes, stream region locking,
-distribution-list recipient forms, additional property types, native delivery, address-book queries,
+distribution-list recipient forms, additional property types, client spooler modes,
+deferred/expiry/resend processing, transport non-delivery reports, address-book queries,
 notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.

@@ -22,6 +22,7 @@ pub(super) struct Message {
     from_address: Option<String>,
     headers: Option<Json>,
     recipient_state: Option<Json>,
+    native_state: Option<Json>,
     preview: Option<String>,
     size: i64,
     pub received_at: DateTime<Utc>,
@@ -37,7 +38,7 @@ pub(super) struct Message {
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,(SELECT jsonb_build_object('options',x.properties->'mapiTransport','submission',(x.properties->'mapiSubmission')||jsonb_build_object('pending',EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(x.properties#>'{mapiSubmission,jobs}')='array' THEN x.properties#>'{mapiSubmission,jobs}' ELSE '[]'::jsonb END) j(id) JOIN queue q ON q.id=CASE WHEN j.id ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' THEN j.id::uuid ELSE NULL END WHERE q.owner_id=m.owner_id AND q.status='pending'))) FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) native_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -190,11 +191,13 @@ impl Message {
             ),
             headers: Some(serde_json::json!({
                 "from":crate::mail::addresses(message.from()),
+                "sender":crate::mail::addresses(message.sender()),
                 "to":crate::mail::addresses(message.to()),
                 "cc":crate::mail::addresses(message.cc()),
                 "bcc":crate::mail::addresses(message.bcc()),
             })),
             recipient_state: None,
+            native_state: None,
             preview: Some(
                 message
                     .body_preview(256)
@@ -341,6 +344,7 @@ impl Message {
         text(&mut props, 0x0065, &self.from_address);
         props.put(0x0c1e, Value::Text("SMTP".into()));
         props.put(0x0064, Value::Text("SMTP".into()));
+        super::submission::project(owner, &mut props, self.native_state.as_ref());
         text(&mut props, 0x3fd9, &self.preview);
         if let Some((prefix, normalized)) = self.subjects() {
             props.put(0x0e1d, Value::Text(normalized.into()));
@@ -365,6 +369,10 @@ impl Message {
         }
         if let Some(headers) = &self.headers {
             let from = headers["from"].as_array().and_then(|values| values.first());
+            let actual = headers["sender"]
+                .as_array()
+                .and_then(|values| values.first())
+                .or(from);
             let name = from
                 .and_then(|value| {
                     value["name"]
@@ -375,6 +383,19 @@ impl Message {
                 .unwrap_or_default();
             props.put(0x0c1a, Value::Text(name.into()));
             props.put(0x0042, Value::Text(name.into()));
+            if let Some(actual) = actual {
+                if let Some(email) = actual["email"].as_str() {
+                    props.put(0x5d01, Value::Text(email.into()));
+                    props.put(0x0c1f, Value::Text(email.into()));
+                }
+                if let Some(name) = actual["name"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .or(actual["email"].as_str())
+                {
+                    props.put(0x0c1a, Value::Text(name.into()));
+                }
+            }
             for (id, key) in [(0x0e04, "to"), (0x0e03, "cc"), (0x0e02, "bcc")] {
                 let display = headers[key]
                     .as_array()

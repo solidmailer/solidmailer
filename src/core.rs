@@ -883,11 +883,13 @@ impl App {
         selector: String,
         key: String,
         raw: Vec<u8>,
+        hold: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Vec<u8>> {
         let key = STANDARD.decode(key)?;
         let permit = self.cpu_permit()?;
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let _permit = permit;
+            let _hold = hold;
             // Existing installations store PKCS#1; current native key
             // generation emits PKCS#8. Keep both formats readable.
             let key = RsaKey::<Sha256>::from_key_der(
@@ -1282,7 +1284,7 @@ pub(crate) async fn copy_exchange_metadata(
     source: Uuid,
     target: Uuid,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT n.owner_id,'message',n.id,n.id,n.change_seq,x.properties FROM messages n JOIN exchange_objects x ON x.owner_id=n.owner_id AND x.kind='message' AND x.source_id=$2 AND NOT x.deleted WHERE n.owner_id=$1 AND n.id=$3 AND x.properties<>'{}'::jsonb ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=EXCLUDED.properties")
+    sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties) SELECT n.owner_id,'message',n.id,n.id,n.change_seq,x.properties-'mapiSubmission' FROM messages n JOIN exchange_objects x ON x.owner_id=n.owner_id AND x.kind='message' AND x.source_id=$2 AND NOT x.deleted WHERE n.owner_id=$1 AND n.id=$3 AND x.properties<>'{}'::jsonb ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=EXCLUDED.properties")
         .bind(owner).bind(source).bind(target).execute(&mut **tx).await?;
     // Copies are distinct attachment objects. Keep their rendering metadata
     // while assigning fresh protected record keys within this transaction.

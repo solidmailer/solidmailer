@@ -62,8 +62,9 @@ cross-account authorization, hostile HTML isolation and mobile navigation.
 See [browser development](docs/BROWSER.md) for its testing and rendering policy.
 The independent Exchange clients check NTLMv2, native EWS mailbox operations and
 ActiveSync mail, folders, attachments, retries, follow-up metadata and push;
-they also exercise MAPI mailbox logon, store/folder properties and hierarchy
-paging. See [Exchange development status](docs/EXCHANGE.md) for the remaining
+they also exercise MAPI mailbox logon, store/folder properties, paging, message
+and attachment edits, binary streams, native submission, rollback and cancellation.
+See [Exchange development status](docs/EXCHANGE.md) for the remaining
 client gates.
 
 Release packaging uses `scripts/package-release.py`. Official Linux binaries must

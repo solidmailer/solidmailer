@@ -47,6 +47,16 @@ pub(super) fn folder_entry(owner: Uuid, folder: u64) -> Result<Vec<u8>> {
     out.raw(&long_term(owner, folder)?)?;
     Ok(out.finish())
 }
+pub(super) fn folder_from_entry(owner: Uuid, bytes: &[u8]) -> Result<u64> {
+    let mut input = Reader::new(bytes);
+    ensure!(
+        input.u32()? == 0 && input.guid()? == owner && input.u16()? == 1,
+        malformed()
+    );
+    let folder = from_long_term(owner, input.take(24)?)?;
+    input.finish()?;
+    Ok(folder)
+}
 pub(super) fn message_entry(owner: Uuid, folder: u64, message: u64) -> Result<Vec<u8>> {
     let mut out = Writer::new(70);
     out.u32(0)?;

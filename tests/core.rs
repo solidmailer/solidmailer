@@ -494,7 +494,7 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
     let inbox = fixture.app.mailbox_named(admin.id, "INBOX").await.unwrap();
-    let raw=b"From: sender@example.test\r\nTo: admin@example.test\r\nSubject: Legacy HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>Legacy &amp; HTML.</body></html>\r\n".to_vec();
+    let raw=b"From: Represented <sender@example.test>\r\nSender: Actual <actual@example.test>\r\nTo: admin@example.test\r\nSubject: Legacy HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>Legacy &amp; HTML.</body></html>\r\n".to_vec();
     let (id, _) = fixture
         .app
         .append(admin.id, inbox.id, raw.clone(), vec![], None)
@@ -502,6 +502,22 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
         .unwrap();
     let before:(Uuid,i64,i64,i64,i64)=sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1 AND mm.mailbox_id=$2")
         .bind(id).bind(inbox.id).fetch_one(&fixture.app.pool).await.unwrap();
+    let native_before: (
+        i64,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT mapi_change_number,mapi_modified_at,mapi_committed_at FROM messages WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&fixture.app.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE messages SET headers=headers-'sender' WHERE id=$1")
+        .bind(id)
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=$1")
         .bind(before.0)
         .execute(&fixture.app.pool)
@@ -517,7 +533,7 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
     .unwrap();
     assert_eq!(
         indexed,
-        (4, true),
+        (5, true),
         "legacy messages did not acquire their real best-body format"
     );
     let after:(Uuid,i64,i64,i64,i64)=sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1 AND mm.mailbox_id=$2")
@@ -525,6 +541,31 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
     assert_eq!(
         after, before,
         "derived metadata changed native mail identities or synchronization state"
+    );
+    let sender: serde_json::Value =
+        sqlx::query_scalar("SELECT headers->'sender' FROM messages WHERE id=$1")
+            .bind(id)
+            .fetch_one(&reopened.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sender,
+        serde_json::json!([{"name":"Actual","email":"actual@example.test"}])
+    );
+    let native_after: (
+        i64,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT mapi_change_number,mapi_modified_at,mapi_committed_at FROM messages WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&reopened.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        native_after, native_before,
+        "sender cache backfill changed native content versions or commit time"
     );
     let retained: Vec<u8> = sqlx::query_scalar("SELECT raw FROM blobs WHERE id=$1")
         .bind(before.0)
@@ -1257,6 +1298,160 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         "canceled save kept its context live"
     );
     lock.rollback().await.unwrap();
+    // Exercise submission's separate delivery transaction, past the implicit
+    // save: only an outbound queue fence is blocked, not the owner's row.
+    let mailbox: Uuid =
+        sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='inbox'")
+            .bind(admin.id)
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    let raw = format!("From: {}\r\nTo: native-cancel@external.test\r\nSubject: Canceled native submission\r\n\r\nRetain this draft.\r\n", admin.email).into_bytes();
+    let (native_id, _) = fixture
+        .app
+        .append(admin.id, mailbox, raw, vec!["\\Draft".into()], None)
+        .await
+        .unwrap();
+    let counter: i64 = sqlx::query_scalar("SELECT mapi_id FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 AND message_id=$3")
+        .bind(admin.id).bind(mailbox).bind(native_id).fetch_one(&fixture.app.pool).await.unwrap();
+    let mut native_mid = [0u8; 8];
+    native_mid[..2].copy_from_slice(&1u16.to_le_bytes());
+    native_mid[2..].copy_from_slice(&counter.to_be_bytes()[2..]);
+    let native_client = Uuid::new_v4();
+    let (headers, _) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        native_client,
+        "Connect",
+        None,
+        connect.clone(),
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    let native_cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        native_client,
+        "Execute",
+        Some(&native_cookie),
+        execute(&logon, &[u32::MAX]),
+    )
+    .await;
+    let native_store = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let mut open = vec![3, 0, 0, 1];
+    open.extend_from_slice(&0x0fffu16.to_le_bytes());
+    open.extend_from_slice(&inbox.to_le_bytes());
+    open.push(1);
+    open.extend_from_slice(&native_mid);
+    let (_, opened) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        native_client,
+        "Execute",
+        Some(&native_cookie),
+        execute(&open, &[native_store, u32::MAX]),
+    )
+    .await;
+    assert_eq!(&opened[26..33], &[3, 1, 0, 0, 0, 0, 0]);
+    let native_message = u32::from_le_bytes(
+        opened[opened.len() - 8..opened.len() - 4]
+            .try_into()
+            .unwrap(),
+    );
+    let available = solo.transfer_slots.available_permits();
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut response = open_request(
+        &http,
+        &solo_url,
+        &authorization,
+        native_client,
+        "Execute",
+        Some(&native_cookie),
+        execute(&[0x32, 0, 0, 0], &[native_message]),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.chunk().await.unwrap().unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    let abandoned_backend = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query='SELECT pg_advisory_xact_lock(833742915)' AND cardinality(pg_blocking_pids(pid))>0 LIMIT 1").fetch_optional(&fixture.app.pool).await.unwrap();
+            if let Some(pid) = waiting { break pid; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("native submission never reached the separate delivery queue fence");
+    assert_eq!(solo.transfer_slots.available_permits(), available - 1);
+    drop(response);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query("SELECT 1").execute(&solo.pool),
+    )
+    .await
+    .expect("canceled submission retained the only runtime SQL connection")
+    .unwrap();
+    assert_eq!(
+        solo.transfer_slots.available_permits(),
+        available,
+        "canceled submission retained MIME/signing admission"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(abandoned_backend)
+                    .fetch_one(&fixture.app.pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled submission left a PostgreSQL backend blocked on delivery");
+    let retained: (bool,i64) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2 AND '\\Draft'=ANY(flags)),(SELECT count(*) FROM queue WHERE owner_id=$1 AND recipient='native-cancel@external.test')")
+        .bind(admin.id).bind(native_id).fetch_one(&fixture.app.pool).await.unwrap();
+    assert_eq!(
+        retained,
+        (true, 0),
+        "abandoned native submission changed the draft or queued delivery"
+    );
+    let (headers, _) = call(
+        &http,
+        &solo_url,
+        &authorization,
+        native_client,
+        "PING",
+        Some(&native_cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        headers["X-ResponseCode"], "0",
+        "canceled submission kept its context live"
+    );
+    lock.rollback().await.unwrap();
     solo_server.abort();
     let _ = solo_server.await;
     tokio::time::timeout(Duration::from_secs(3), solo.pool.close())
@@ -1295,6 +1490,11 @@ async fn exchange_clients(connections: u32) {
     use tokio::io::AsyncWriteExt;
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
+    fixture
+        .app
+        .add_alias(&admin, "native-alias@example.test", admin.id)
+        .await
+        .unwrap();
     fixture
         .app
         .create_user(
@@ -1345,7 +1545,7 @@ async fn exchange_clients(connections: u32) {
     .kill_on_drop(true)
     .spawn()
     .unwrap();
-    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password});
+    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password,"management_token":fixture.app.create_session(admin.id).await.unwrap()});
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
@@ -1413,7 +1613,12 @@ async fn copied_messages_keep_exchange_metadata_and_permanent_deletion_reclaims_
         .append(admin.id, inbox.id, message(&admin.email), vec![], None)
         .await
         .unwrap();
-    let metadata = serde_json::json!({"marker":"x".repeat(70000)});
+    let metadata = serde_json::json!({"marker":"x".repeat(70000),"mapiSubmission":{"submitted":true,"at":"2026-01-02T03:04:05Z","jobs":[Uuid::new_v4()]}});
+    let mut copied_metadata = metadata.clone();
+    copied_metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("mapiSubmission");
     sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,properties) VALUES($1,'message',$2,$2,$3)")
         .bind(admin.id).bind(source).bind(&metadata).execute(&fixture.app.pool).await.unwrap();
     let denied=sqlx::query("UPDATE exchange_objects SET properties=$3 WHERE owner_id=$1 AND source_id=$2 AND kind='message'")
@@ -1442,7 +1647,7 @@ async fn copied_messages_keep_exchange_metadata_and_permanent_deletion_reclaims_
     assert_ne!(copy, source);
     let copied:(Uuid,serde_json::Value)=sqlx::query_as("SELECT public_id,properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2 AND NOT deleted")
         .bind(admin.id).bind(copy).fetch_one(&fixture.app.pool).await.unwrap();
-    assert_eq!(copied, (copy, metadata.clone()));
+    assert_eq!(copied, (copy, copied_metadata.clone()));
     fixture.app.destroy_message(admin.id, source).await.unwrap();
     let retired:(bool,serde_json::Value)=sqlx::query_as("SELECT deleted,properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2")
         .bind(admin.id).bind(source).fetch_one(&fixture.app.pool).await.unwrap();
@@ -1450,7 +1655,7 @@ async fn copied_messages_keep_exchange_metadata_and_permanent_deletion_reclaims_
     let live:serde_json::Value=sqlx::query_scalar("SELECT properties FROM exchange_objects WHERE owner_id=$1 AND kind='message' AND source_id=$2")
         .bind(admin.id).bind(copy).fetch_one(&fixture.app.pool).await.unwrap();
     assert_eq!(
-        live, metadata,
+        live, copied_metadata,
         "deleting a source altered its independent copy"
     );
     fixture.app.destroy_message(admin.id, copy).await.unwrap();

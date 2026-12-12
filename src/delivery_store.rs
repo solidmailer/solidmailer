@@ -174,6 +174,15 @@ impl App {
         address: &str,
         raw: Vec<u8>,
     ) -> Result<Vec<u8>> {
+        self.sign_message_tx_held(tx, address, raw, None).await
+    }
+    pub(crate) async fn sign_message_tx_held(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        address: &str,
+        raw: Vec<u8>,
+        hold: Option<std::sync::Arc<dyn Send + Sync>>,
+    ) -> Result<Vec<u8>> {
         use sqlx::Row;
         let address = config::email(address).map_err(core::invalid)?;
         let domain = address
@@ -192,6 +201,7 @@ impl App {
             row.get("dkim_selector"),
             row.get("dkim_private_key"),
             raw,
+            hold,
         )
         .await
     }
