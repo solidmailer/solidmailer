@@ -6,6 +6,7 @@ use crate::{
     model::User,
 };
 use anyhow::Result;
+use sqlx::{Postgres, Transaction};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -56,12 +57,7 @@ pub(super) async fn set(
         return Ok(partial);
     }
     let read = read.expect("a changed read state has a value");
-    sqlx::query("INSERT INTO changes(owner_id,entity,object_id,operation,read_state_only) SELECT $1,'Email',id::text,'updated',true FROM unnest($2::uuid[]) AS items(id)")
-        .bind(user.id).bind(&changed).execute(&mut *tx).await?;
-    // One bounded bulk mutation preserves every unrelated keyword and the
-    // per-view Deleted flag, and emits the same EWS/EAS journal as IMAP/JMAP.
-    sqlx::query("WITH updated AS (UPDATE mailbox_messages mm SET flags=CASE WHEN $3 THEN array_append(array_remove(mm.flags,'\\Seen'),'\\Seen') ELSE array_remove(mm.flags,'\\Seen') END,modseq=m.change_seq FROM messages m WHERE mm.owner_id=$1 AND m.owner_id=$1 AND m.id=mm.message_id AND mm.message_id=ANY($2) AND ('\\Seen'=ANY(mm.flags))<>$3 RETURNING mm.mailbox_id) INSERT INTO changes(owner_id,entity,object_id,operation) SELECT DISTINCT $1,'Mailbox',mailbox_id::text,'updated' FROM updated")
-        .bind(user.id).bind(&changed).bind(read).execute(&mut *tx).await?;
+    apply(&mut tx, user.id, &changed, read).await?;
     let seq: i64 = sqlx::query_scalar(
         "SELECT COALESCE(max(current_seq),0) FROM entity_states WHERE owner_id=$1",
     )
@@ -76,4 +72,23 @@ pub(super) async fn set(
     tx.commit().await?;
     app.notify(user.id, seq, "Email");
     Ok(partial)
+}
+
+/// Apply already-filtered changes while the caller owns the account fence.
+pub(super) async fn apply(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    changed: &[Uuid],
+    read: bool,
+) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO changes(owner_id,entity,object_id,operation,read_state_only) SELECT $1,'Email',id::text,'updated',true FROM unnest($2::uuid[]) AS items(id)")
+        .bind(owner).bind(changed).execute(&mut **tx).await?;
+    // One bounded bulk mutation preserves every unrelated keyword and the
+    // per-view Deleted flag, and emits the same EWS/EAS journal as IMAP/JMAP.
+    sqlx::query("WITH updated AS (UPDATE mailbox_messages mm SET flags=CASE WHEN $3 THEN array_append(array_remove(mm.flags,'\\Seen'),'\\Seen') ELSE array_remove(mm.flags,'\\Seen') END,modseq=m.change_seq FROM messages m WHERE mm.owner_id=$1 AND m.owner_id=$1 AND m.id=mm.message_id AND mm.message_id=ANY($2) AND ('\\Seen'=ANY(mm.flags))<>$3 RETURNING mm.mailbox_id) INSERT INTO changes(owner_id,entity,object_id,operation) SELECT DISTINCT $1,'Mailbox',mailbox_id::text,'updated' FROM updated")
+        .bind(owner).bind(changed).bind(read).execute(&mut **tx).await?;
+    Ok(())
 }

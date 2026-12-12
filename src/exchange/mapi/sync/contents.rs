@@ -15,12 +15,19 @@ struct Record {
     flags: i64,
     received: DateTime<Utc>,
     modified: DateTime<Utc>,
+    modified_ticks: Option<i64>,
 }
 impl Record {
     fn properties(&self) -> Properties {
         let mut props = Properties::default();
         props.put(0x0e06, Value::Time(messages::filetime(self.received)));
-        props.put(0x3008, Value::Time(messages::filetime(self.modified)));
+        props.put(
+            0x3008,
+            Value::Time(
+                self.modified_ticks
+                    .map_or_else(|| messages::filetime(self.modified), |ticks| ticks as u64),
+            ),
+        );
         props.put(
             0x0e08,
             Value::Int(self.size.clamp(0, u32::MAX as i64) as u32),
@@ -113,8 +120,8 @@ impl Plan {
             .map(|index| initial[*index].value.storage_bytes())
             .sum::<usize>();
         let work =
-            account.reserve(8 * 1024 * 1024 + count as usize * 320 + states.saturating_mul(4))?;
-        let records:Vec<Record>=sqlx::query_as("SELECT mm.mapi_id id,m.mapi_change_number cn,mm.mapi_read_number rcn,m.size,'\\Seen'=ANY(mm.flags) seen,(CASE WHEN '\\Seen'=ANY(mm.flags) THEN 1 ELSE 0 END+CASE WHEN '\\Draft'=ANY(mm.flags) THEN 8 ELSE 0 END+CASE WHEN b.has_attachment THEN 16 ELSE 0 END)::bigint flags,m.received_at received,m.mapi_modified_at modified FROM mailbox_messages mm JOIN messages m ON m.owner_id=mm.owner_id AND m.id=mm.message_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2 ORDER BY mm.mapi_id LIMIT 100001").bind(user.id).bind(mailbox).fetch_all(&mut *tx).await?;
+            account.reserve(8 * 1024 * 1024 + count as usize * 352 + states.saturating_mul(4))?;
+        let records:Vec<Record>=sqlx::query_as("SELECT mm.mapi_id id,m.mapi_change_number cn,mm.mapi_read_number rcn,m.size,'\\Seen'=ANY(mm.flags) seen,(CASE WHEN '\\Seen'=ANY(mm.flags) THEN 1 ELSE 0 END+CASE WHEN '\\Draft'=ANY(mm.flags) THEN 8 ELSE 0 END+CASE WHEN b.has_attachment THEN 16 ELSE 0 END)::bigint flags,m.received_at received,m.mapi_modified_at modified,m.mapi_modified_ticks modified_ticks FROM mailbox_messages mm JOIN messages m ON m.owner_id=mm.owner_id AND m.id=mm.message_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2 ORDER BY mm.mapi_id LIMIT 100001").bind(user.id).bind(mailbox).fetch_all(&mut *tx).await?;
         ensure!(records.len() <= 100000, CoreError::Quota);
         tx.commit().await?;
         connection.complete = true;

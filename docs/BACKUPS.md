@@ -74,3 +74,11 @@ TLS in the admin panel afterward if required. Validate with `solidmailer check`
 and `solidmailer doctor` using the destination configuration before accepting mail.
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
+
+The first release uses database compatibility generation 3. Older private binaries
+cannot safely interpret imported change history and are refused as update or
+rollback targets. The generation boundary requires other database readers to
+stop, and changes the internal connection-admission identity so a surviving old
+process cannot reconnect after losing its backends. Mailbox synchronization
+namespaces, IMAP UIDVALIDITY and the address-book namespace remain unchanged by
+this binary compatibility migration.

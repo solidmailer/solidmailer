@@ -3,7 +3,7 @@
 use super::{
     attachment_state, attachments, editors, embedded, fast_transfer, messages, notifications,
     properties::{self, Properties},
-    read_flags, recipients, rpc,
+    read_flags, recipients, replicas, rpc,
     session::{Context, Fault, Object},
     store, streams, sync, tables, transport,
     wire::{Reader, Writer},
@@ -38,6 +38,21 @@ fn failure_code(error: &anyhow::Error) -> u32 {
     }
 }
 enum Operation {
+    ImportMessage {
+        output: u8,
+        flags: u8,
+        values: Vec<(u32, properties::Input)>,
+    },
+    Collector {
+        output: u8,
+        contents: bool,
+    },
+    ImportRead {
+        changes: Vec<(Vec<u8>, bool)>,
+    },
+    ReserveIds {
+        count: u32,
+    },
     Synchronization {
         output: u8,
         configuration: sync::Configuration,
@@ -244,6 +259,8 @@ impl Request {
         | Operation::CopyMessages { output, .. }
         | Operation::FastTransfer { output, .. }
         | Operation::Synchronization { output, .. }
+        | Operation::Collector { output, .. }
+        | Operation::ImportMessage { output, .. }
         | Operation::TransferState { output }
         | Operation::RegisterNotification { output, .. }
         | Operation::Hierarchy { output, .. }
@@ -264,7 +281,11 @@ impl Request {
     }
     fn reserved_response(&self) -> usize {
         match &self.op {
+            Operation::ImportMessage { .. } => 14,
+            Operation::ReserveIds { .. } => 28,
             Operation::FastTransfer { .. }
+            | Operation::Collector { .. }
+            | Operation::ImportRead { .. }
             | Operation::CopyMessages { .. }
             | Operation::Synchronization { .. }
             | Operation::StateBegin { .. }
@@ -448,6 +469,36 @@ fn parse(bytes: &[u8]) -> Result<(Vec<Request>, Vec<u32>)> {
                 }
             }
             0x7b => Operation::State,
+            0x7f => Operation::ReserveIds { count: rops.u32()? },
+            0x72 => {
+                let output = rops.byte()?;
+                let flags = rops.byte()?;
+                let count = rops.u16()? as usize;
+                ensure!(count <= 256, Fault(9));
+                let mut values = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let tag = rops.u32()?;
+                    values.push((tag, properties::input(&mut rops, tag as u16)?));
+                }
+                Operation::ImportMessage {
+                    output,
+                    flags,
+                    values,
+                }
+            }
+            0x7e => Operation::Collector {
+                output: rops.byte()?,
+                contents: rops.boolean()?,
+            },
+            0x80 => {
+                let bytes = rops.binary16(65535)?;
+                let mut input = Reader::new(bytes);
+                let mut changes = Vec::new();
+                while input.remaining() != 0 {
+                    changes.push((input.binary16(24)?.to_vec(), input.boolean()?));
+                }
+                Operation::ImportRead { changes }
+            }
             0x32 => Operation::Submit {
                 flags: rops.byte()?,
                 transport: false,
@@ -1159,6 +1210,57 @@ async fn single(
         }
     }
     match &request.op {
+        Operation::ImportMessage {
+            output,
+            flags,
+            values,
+        } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            let upload = sync.lock().await.upload()?;
+            context.can_allocate()?;
+            let editor = upload
+                .message(app, user, *flags, values, context.codepage)
+                .await?;
+            handles[*output as usize] = context.allocate(Object::Draft {
+                logon: request.logon,
+                editor,
+                recipient_columns: std::sync::Arc::new(Vec::new()),
+            })?;
+            out.u64(0)?;
+        }
+        Operation::Collector { output, contents } => {
+            let Object::Folder { id, .. } = object(context, handles, request)? else {
+                return Err(Failure(0x80040108).into());
+            };
+            let folder = *id;
+            context.can_allocate()?;
+            let upload =
+                sync::Context::collecting(app, user, folder, *contents, context.codepage).await?;
+            handles[*output as usize] = context.allocate(Object::Synchronization {
+                logon: request.logon,
+                context: std::sync::Arc::new(tokio::sync::Mutex::new(upload)),
+            })?;
+        }
+        Operation::ImportRead { changes } => {
+            let Object::Synchronization { context: sync, .. } = object(context, handles, request)?
+            else {
+                return Err(Failure(0x80040108).into());
+            };
+            let upload = sync.lock().await.upload()?;
+            upload.read(app, user, changes).await?;
+        }
+        Operation::ReserveIds { count } => {
+            ensure!(
+                matches!(object(context, handles, request)?, Object::Store { .. }),
+                Failure(0x80040108)
+            );
+            let first = replicas::reserve(app, user, *count).await?;
+            out.guid(user.sync_id)?;
+            out.raw(&first.to_be_bytes()[2..])?;
+        }
         Operation::Synchronization {
             output,
             configuration,

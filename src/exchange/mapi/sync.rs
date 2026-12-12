@@ -7,6 +7,7 @@ use super::{
     fx_wire::Encoder,
     identifiers,
     properties::{Properties, Value},
+    read_flags, replicas,
     rop::Failure,
     store, sync_memory,
     sync_state::{GuidSet, Ranges},
@@ -24,6 +25,7 @@ use std::{
     sync::Arc,
 };
 
+pub(super) mod collector;
 mod contents;
 mod filter;
 pub(super) fn matches(restriction: &[u8], props: &Properties) -> Result<bool> {
@@ -100,6 +102,7 @@ pub(super) struct Context {
     state: State,
     pending: Option<Upload>,
     plan: Option<Plan>,
+    collector: Option<Arc<collector::Collector>>,
     pub error: Option<u32>,
     pub version: Option<[u16; 3]>,
 }
@@ -147,17 +150,52 @@ impl Context {
             state: vec![empty; state_count],
             pending: None,
             plan: None,
+            collector: None,
             error: None,
             version: None,
         })
     }
+    pub async fn collecting(
+        app: &App,
+        user: &User,
+        folder: u64,
+        contents: bool,
+        codepage: u32,
+    ) -> Result<Self> {
+        let configuration = Configuration {
+            kind: if contents { 1 } else { 2 },
+            options: 9,
+            flags: 1,
+            restriction: Vec::new(),
+            extra: 0,
+            tags: Vec::new(),
+        };
+        let mut context = Self::new(app, user, folder, &configuration, codepage).await?;
+        context.collector = Some(Arc::new(collector::Collector::new(
+            folder,
+            contents,
+            context.memory.clone(),
+            context.state.clone(),
+        )));
+        Ok(context)
+    }
+    pub fn upload(&self) -> Result<Arc<collector::Collector>> {
+        self.collector
+            .clone()
+            .ok_or_else(|| Failure(0x80040108).into())
+    }
     pub fn begin(&mut self, tag: u32, length: usize) -> Result<()> {
         ensure!(
-            self.plan.is_none() && self.pending.is_none(),
+            self.plan.is_none()
+                && self.pending.is_none()
+                && self
+                    .collector
+                    .as_ref()
+                    .is_none_or(|upload| !upload.started()),
             Failure(0x80040102)
         );
         let index = match tag {
-            GIVEN | 0x40170102 => 0,
+            GIVEN | 0x40170102 if self.collector.is_none() => 0,
             SEEN => 1,
             0x67da0102 if self.configuration.kind == 1 => 2,
             0x67d20102 if self.configuration.kind == 1 => 3,
@@ -196,17 +234,26 @@ impl Context {
         let pending = self.pending.take().expect("validated pending upload");
         let replica = user.sync_id.to_bytes_le();
         let (index, property) = decode_upload(pending, charge, cpu, replica).await??;
+        if let Some(upload) = &self.collector {
+            upload.input(index, property.clone())?;
+        }
         self.state[index] = property;
         Ok(())
     }
     pub async fn checkpoint(&self, app: &App, user: &User) -> Result<Arc<Download>> {
-        let state = match &self.plan {
-            Some(Plan::Hierarchy(plan)) if plan.done => &plan.final_state,
-            Some(Plan::Contents(plan)) if plan.done() => plan.final_state(),
-            _ => &self.state,
+        let state = if let Some(upload) = &self.collector {
+            upload.snapshot()
+        } else {
+            match &self.plan {
+                Some(Plan::Hierarchy(plan)) if plan.done => plan.final_state.clone(),
+                Some(Plan::Contents(plan)) if plan.done() => plan.final_state().clone(),
+                _ => self.state.clone(),
+            }
         };
-        let state = state.clone();
-        let memory = self.memory.reserve(2 * state.len() * MAX_WIRE + 65536)?;
+        let skip = usize::from(self.collector.is_some());
+        let memory = self
+            .memory
+            .reserve(2 * (state.len() - skip) * MAX_WIRE + 65536)?;
         let cpu = app.cpu_permit()?;
         let data = app.mapi_sessions.streams.admit(user.id)?;
         let index = app.mapi_sessions.streams.admit(user.id)?;
@@ -222,12 +269,19 @@ impl Context {
                 options,
                 codepage,
             )?;
-            state_element(&mut out, &state)?;
+            state_properties(
+                &mut out,
+                [GIVEN, SEEN, 0x67da0102, 0x67d20102]
+                    .into_iter()
+                    .zip(state.iter().map(|property| &property.value))
+                    .skip(skip),
+            )?;
             fast_transfer::finish(out, None, None)
         })
         .await?
     }
     pub async fn prepare(&mut self, app: &App, user: &User, count: usize) -> Result<Portion> {
+        ensure!(self.collector.is_none(), Failure(0x80040108));
         ensure!(self.pending.is_none(), Failure(0x80040102));
         if self.plan.is_none() {
             if count == 0 {
@@ -454,12 +508,20 @@ fn state_values<'a, W: std::io::Write, I: std::io::Write>(
     out: &mut Encoder<W, I>,
     values: impl IntoIterator<Item = &'a GuidSet>,
 ) -> Result<()> {
+    state_properties(
+        out,
+        [GIVEN, SEEN, 0x67da0102, 0x67d20102]
+            .into_iter()
+            .zip(values),
+    )
+}
+fn state_properties<'a, W: std::io::Write, I: std::io::Write>(
+    out: &mut Encoder<W, I>,
+    values: impl IntoIterator<Item = (u32, &'a GuidSet)>,
+) -> Result<()> {
     out.marker(0x403a0003)?;
     // Given keeps its Integer32 tag but serializes a Binary value.
-    for (tag, value) in [GIVEN, SEEN, 0x67da0102, 0x67d20102]
-        .into_iter()
-        .zip(values)
-    {
+    for (tag, value) in values {
         out.binary(tag, &value.encode()?)?;
     }
     out.marker(0x403b0003)

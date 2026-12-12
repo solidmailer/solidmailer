@@ -2374,6 +2374,110 @@ async fn native_contents_synchronization_preserves_delivered_versions_and_read_s
     exchange_clients_mode(1, "contents-sync").await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies contiguous native client ID reservations against concurrent server writes"]
+async fn native_client_id_reservations_cannot_overlap_server_changes_or_failed_work() {
+    exchange_clients_mode(4, "replica-ids").await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies the imported-history reader boundary against live leases and lost backends"]
+async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old_pools() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let validity = fixture
+        .app
+        .mailbox_named(admin.id, "INBOX")
+        .await
+        .unwrap()
+        .uid_validity;
+    let identity: Uuid = sqlx::query_scalar("SELECT id FROM database_identity WHERE singleton")
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    let directory: Uuid = sqlx::query_scalar("SELECT nspi_guid FROM settings WHERE singleton")
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    // Model the last additive generation-2 schema with an already-live reader.
+    // Its database lease and reconnect guard are the same cooperative protocol.
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=34")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE settings SET database_schema=2 WHERE singleton")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    let attempted = App::open(fixture.app.config.clone()).await;
+    assert!(
+        attempted.is_err(),
+        "compatibility migration ran alongside a live old reader"
+    );
+    let error = attempted.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("Stop other solidMailer processes"),
+        "unexpected compatibility boundary failure"
+    );
+    let generation: i32 =
+        sqlx::query_scalar("SELECT database_schema FROM settings WHERE singleton")
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        generation, 2,
+        "failed reader exclusion changed the compatibility generation"
+    );
+    // Kill only backends in this fixture's unique, disposable database. Keep
+    // the old App alive, so connection loss cannot masquerade as process exit.
+    assert!(fixture.database.starts_with("sm_test_") && fixture.database.len() == 40);
+    let closed:Vec<bool>=sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()")
+        .bind(&fixture.database).fetch_all(&fixture.maintenance).await.unwrap();
+    assert!(!closed.is_empty() && closed.iter().all(|closed| *closed));
+    let fresh = App::open(fixture.app.config.clone()).await.unwrap();
+    let current:(i32,Uuid,Uuid)=sqlx::query_as("SELECT database_schema,(SELECT id FROM database_identity WHERE singleton),nspi_guid FROM settings WHERE singleton").fetch_one(&fresh.pool).await.unwrap();
+    assert_eq!(current.0, solidmailer::db::DATABASE_SCHEMA as i32);
+    assert_ne!(
+        current.1, identity,
+        "lost old readers can reconnect without a changed admission identity"
+    );
+    assert_eq!(
+        current.2, directory,
+        "binary reader migration changed the address-book namespace"
+    );
+    assert_eq!(
+        solidmailer::db::user(&fresh.pool, admin.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .sync_id,
+        admin.sync_id
+    );
+    assert_eq!(
+        fresh
+            .mailbox_named(admin.id, "INBOX")
+            .await
+            .unwrap()
+            .uid_validity,
+        validity
+    );
+    let old = tokio::time::timeout(std::time::Duration::from_secs(15), fixture.app.settings())
+        .await
+        .expect("old reader did not finish its bounded reconnect attempt");
+    assert!(
+        old.is_err(),
+        "old reader served a database from another compatibility generation"
+    );
+    fresh.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies upload collector read changes and frozen checkpoints over actual TLS"]
+async fn native_upload_collectors_preserve_read_state_and_private_message_imports() {
+    exchange_clients_mode(1, "collector-read").await;
+}
+
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
@@ -2411,7 +2515,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         .unwrap();
     let mut config = fixture.app.config.clone();
     config.database_connections = connections;
-    if mode == "contents-sync" {
+    if matches!(mode, "contents-sync" | "replica-ids") {
         config.database_statement_timeout_secs = 2;
         config.database_lock_timeout_secs = 1;
     }
@@ -2456,7 +2560,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         app: app.clone(),
         tls: tls.clone(),
     });
-    if mode == "contents-sync" {
+    if matches!(mode, "contents-sync" | "replica-ids") {
         // The independent client can interrupt an already captured contents
         // scan with a real PostgreSQL lock timeout, then retry the same handle.
         let blocked = Arc::new(tokio::sync::Mutex::new(
@@ -2464,9 +2568,20 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
         ));
         let lock = blocked.clone();
         let pool = fixture.app.pool.clone();
+        let (prefix, statement) = if mode == "contents-sync" {
+            (
+                "/__test/contents",
+                "LOCK TABLE mailbox_messages IN ACCESS EXCLUSIVE MODE",
+            )
+        } else {
+            (
+                "/__test/replica",
+                "ALTER SEQUENCE exchange_objects_id_seq NO CYCLE",
+            )
+        };
         router = router
             .route(
-                "/__test/contents-lock",
+                &format!("{prefix}-lock"),
                 axum::routing::post(move || {
                     let lock = lock.clone();
                     let pool = pool.clone();
@@ -2474,7 +2589,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
                         let mut blocked = lock.lock().await;
                         assert!(blocked.is_none());
                         let mut transaction = pool.begin().await.unwrap();
-                        sqlx::query("LOCK TABLE mailbox_messages IN ACCESS EXCLUSIVE MODE")
+                        sqlx::query(statement)
                             .execute(&mut *transaction)
                             .await
                             .unwrap();
@@ -2484,7 +2599,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
                 }),
             )
             .route(
-                "/__test/contents-unlock",
+                &format!("{prefix}-unlock"),
                 axum::routing::post(move || {
                     let blocked = blocked.clone();
                     async move {
@@ -2528,6 +2643,54 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     .spawn()
     .unwrap();
     let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password,"management_token":fixture.app.create_session(admin.id).await.unwrap(),"sync_mid_counter":sync_seed.as_ref().map(|seed| seed.3)});
+    let other_writes = if mode == "replica-ids" {
+        // A second owner does not share the allocator's account fence. These
+        // ordinary writes must still stay outside every reserved global range.
+        let writer = fixture.app.clone();
+        let owner = admin.id;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = stop.clone();
+        let task = tokio::spawn(async move {
+            let other: Uuid =
+                sqlx::query_scalar("SELECT id FROM users WHERE email='alice@example.test'")
+                    .fetch_one(&writer.pool)
+                    .await
+                    .unwrap();
+            let inbox = writer.mailbox_named(other, "INBOX").await.unwrap();
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                let ready: bool = sqlx::query_scalar(
+                    "SELECT COALESCE(sum(upper(r)-lower(r)),0)>=66065 FROM mapi_client_ids c CROSS JOIN LATERAL unnest(c.free_ids) r WHERE owner_id=$1",
+                )
+                .bind(owner)
+                .fetch_one(&writer.pool)
+                .await
+                .unwrap();
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut count = 0;
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                writer
+                    .append(
+                        other,
+                        inbox.id,
+                        message("alice@example.test"),
+                        Vec::new(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                count += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            count
+        });
+        Some((stop, task))
+    } else {
+        None
+    };
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
@@ -2540,12 +2703,37 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     .unwrap();
     server.abort();
     let _ = server.await;
+    let other_count = if let Some((stop, task)) = other_writes {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(task.await.unwrap())
+    } else {
+        None
+    };
     assert!(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    if let Some(count) = other_count {
+        assert!(
+            count >= 8,
+            "second-owner native writes did not exercise the global allocator"
+        );
+    }
+    if mode == "replica-ids" {
+        // Check real saved IDs and every native version allocator, not just
+        // distinct IDs among the client's own reservation replies.
+        let overlaps: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT id value FROM exchange_objects UNION ALL SELECT mapi_change_number FROM exchange_objects UNION ALL SELECT mapi_id FROM mailbox_messages UNION ALL SELECT mapi_read_number FROM mailbox_messages UNION ALL SELECT mapi_change_number FROM messages) ids JOIN mapi_client_ids c ON c.owner_id=$1 WHERE c.free_ids @> ids.value")
+            .bind(admin.id).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(
+            overlaps, 0,
+            "server IDs or versions fell inside acknowledged offline reservations"
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT COALESCE(sum(upper(r)-lower(r)),0)::bigint FROM mapi_client_ids c CROSS JOIN LATERAL unnest(c.free_ids) r WHERE owner_id=$1")
+            .bind(admin.id).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(remaining, 65536 + 512 + 17 + 8 * 512);
+    }
     if mode == "table-budget" {
         assert_eq!(
             app.snapshot_budget.available_permits(),

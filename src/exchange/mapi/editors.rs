@@ -152,6 +152,7 @@ pub(super) struct Saved {
 }
 struct State {
     saved: Option<Saved>,
+    import: Option<Arc<super::origin::Import>>,
     values: BTreeMap<u16, Value>,
     clear_recipients: bool,
     recipients: BTreeMap<u32, Option<recipients::Row>>,
@@ -212,6 +213,7 @@ impl Editor {
             created: Utc::now(),
             state: Mutex::new(State {
                 saved,
+                import: None,
                 values: BTreeMap::new(),
                 clear_recipients: false,
                 recipients: BTreeMap::new(),
@@ -222,6 +224,25 @@ impl Editor {
             _admission: admission,
             attachments: super::attachment_state::Set::default(),
         }))
+    }
+    pub fn importing(
+        app: &App,
+        user: &User,
+        folder: u64,
+        codepage: u32,
+        mid: u64,
+        import: Arc<super::origin::Import>,
+    ) -> Result<Arc<Self>> {
+        let editor = Self::new(app, user, folder, codepage, mid, None)?;
+        {
+            let mut state = editor.state.lock().map_err(|_| CoreError::RateLimited)?;
+            state.import = Some(import);
+            state.clear_recipients = true;
+            state.values.insert(0x0e07, Value::Int(0));
+            let bytes = value_bytes(&state.values);
+            state.memory.resize(bytes)?;
+        }
+        Ok(editor)
     }
     pub fn saved(&self) -> Result<Option<Saved>> {
         Ok(self.state.lock().map_err(|_| CoreError::RateLimited)?.saved)
@@ -465,10 +486,11 @@ impl Editor {
     }
     pub async fn properties(self: &Arc<Self>, app: &App, user: &User) -> Result<Properties> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
-        let (saved, mut values, recipient_changed, files, writable) = {
+        let (saved, import, mut values, recipient_changed, files, writable) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
             (
                 state.saved,
+                state.import.clone(),
                 state.values.clone(),
                 state.clear_recipients || !state.recipients.is_empty(),
                 state.streams.clone(),
@@ -570,6 +592,18 @@ impl Editor {
         if saved.is_none() || recipient_changed {
             self.recipients(app, user).await?.display(&mut props);
         }
+        if let Some(import) = import {
+            props.put(
+                0x65e0,
+                Value::Binary(identifiers::long_term(user.sync_id, self.mid)?[..22].to_vec()),
+            );
+            props.put(0x65e2, Value::Binary(import.header.key.clone()));
+            props.put(0x65e3, Value::Binary(import.header.predecessors.encode()?));
+            props.put(
+                0x3008,
+                Value::Time(messages::filetime(import.header.modified)),
+            );
+        }
         if let Some(has) = self.attachments.has_attachments()? {
             props.put(0x0e1b, Value::Bool(has));
             let flags = match props.value(0x0e070003, true) {
@@ -588,11 +622,12 @@ impl Editor {
     pub async fn save(self: &Arc<Self>, app: &App, user: &User, force: bool) -> Result<Saved> {
         ensure!(self.owner == user.id, CoreError::Forbidden);
         let mut attachment_plan = self.attachments.plan()?;
-        let (saved, mut values, clear, changes, files) = {
+        let (saved, import, mut values, clear, changes, files) = {
             let state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
             ensure!(state.writable, CoreError::Forbidden);
             (
                 state.saved,
+                state.import.clone(),
                 state.values.clone(),
                 state.clear_recipients,
                 state.recipients.clone(),
@@ -632,30 +667,83 @@ impl Editor {
             .expect("live saving connection")
             .begin()
             .await?;
-        core::lock_owner(&mut tx, user.id).await?;
+        if import.is_some() {
+            super::replicas::lock(&mut tx, user).await?;
+        } else {
+            core::lock_owner(&mut tx, user.id).await?;
+        }
         let mailbox = messages::mailbox(&mut tx, user.id, self.folder)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut recipient_rows = recipients::Set::default();
         let recipient_changed = clear || !changes.is_empty();
-        let source = if let Some(saved) = saved {
-            let current = messages::open(&mut tx, user.id, self.folder, saved.mid).await?;
+        let current = if import.is_some() {
+            messages::batch(
+                &mut tx,
+                user.id,
+                self.folder,
+                mailbox,
+                &[identifiers::counter(self.mid)?],
+                false,
+            )
+            .await?
+            .pop()
+        } else if let Some(saved) = saved {
+            Some(messages::open(&mut tx, user.id, self.folder, saved.mid).await?)
+        } else {
+            None
+        };
+        if let Some(import) = &import {
+            if let Some(current) = &current {
+                let props = current.properties(user.into())?;
+                let (_, Value::Binary(bytes)) =
+                    props.value(0x65e30102, true).ok_or(Failure(0x8004011b))?
+                else {
+                    return Err(Failure(0x8004011b).into());
+                };
+                match import
+                    .header
+                    .compare(&super::sync_state::Predecessors::decode(bytes)?)?
+                {
+                    super::origin::Relation::Ignore => return Err(Failure(0x80040801).into()),
+                    super::origin::Relation::Conflict => {
+                        return Err(Failure(if import.flags & 0x40 != 0 {
+                            0x80040802
+                        } else {
+                            0x80040102
+                        })
+                        .into());
+                    }
+                    super::origin::Relation::Supersedes => {}
+                }
+            } else {
+                ensure!(import.base.is_none(), Failure(0x80040800));
+                super::replicas::claim(&mut tx, user, identifiers::counter(self.mid)?).await?;
+            }
+        }
+        let mut import_received = None;
+        let source = if let Some(current) = current {
             ensure!(
-                force || current.change_number == saved.version,
+                import.is_some()
+                    || force
+                    || saved.is_some_and(|saved| current.change_number == saved.version),
                 Failure(0x80040109)
             );
-            if let Some(plan) = &mut attachment_plan {
-                plan.rebase(
-                    app,
-                    &mut tx,
-                    user.id,
-                    current.id,
-                    current.blob_id,
-                    hold.clone(),
-                )
-                .await?;
+            if import.is_none() {
+                if let Some(plan) = &mut attachment_plan {
+                    plan.rebase(
+                        app,
+                        &mut tx,
+                        user.id,
+                        current.id,
+                        current.blob_id,
+                        hold.clone(),
+                    )
+                    .await?;
+                }
             }
-            if values.is_empty()
+            if import.is_none()
+                && values.is_empty()
                 && !recipient_changed
                 && !attachment_plan.as_ref().is_some_and(|plan| plan.changed())
             {
@@ -677,9 +765,10 @@ impl Editor {
                 self.state.lock().map_err(|_| CoreError::RateLimited)?.saved = Some(saved);
                 return Ok(saved);
             }
-            if recipient_changed {
+            if recipient_changed && import.is_none() {
                 recipient_rows = current.recipient_set()?;
             }
+            import_received = Some(current.received_at);
             Some(current.id)
         } else {
             None
@@ -687,7 +776,7 @@ impl Editor {
         if recipient_changed {
             recipient_rows.apply(clear, &changes)?;
         }
-        let mut value = if let Some(source) = source {
+        let mut value = if let Some(source) = source.filter(|_| import.is_none()) {
             interop::project_held(app, &mut tx, user.id, source, &json!({"properties":["mailboxIds","keywords","receivedAt","from","sender","replyTo","to","cc","bcc","messageId","inReplyTo","references","subject","sentAt","bodyStructure","attachments"]}),hold.clone()).await?.ok_or(CoreError::NotFound)?
         } else {
             let domain = user
@@ -697,6 +786,26 @@ impl Editor {
                 .ok_or(CoreError::NotFound)?;
             json!({"mailboxIds":{mailbox.to_string():true},"keywords":{"$draft":true},"from":[{"name":user.display_name,"email":user.email}],"subject":"","messageId":[format!("{}@{}",self.id.simple(),domain)],"sentAt":self.created.to_rfc3339()})
         };
+        if import.is_some() {
+            if let Some(source) = source {
+                let boxes: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT mailbox_id FROM mailbox_messages WHERE owner_id=$1 AND message_id=$2",
+                )
+                .bind(user.id)
+                .bind(source)
+                .fetch_all(&mut *tx)
+                .await?;
+                value["mailboxIds"] = serde_json::Value::Object(
+                    boxes
+                        .into_iter()
+                        .map(|id| (id.to_string(), true.into()))
+                        .collect(),
+                );
+                if let Some(received) = import_received {
+                    value["receivedAt"] = received.to_rfc3339().into();
+                }
+            }
+        }
         if recipient_changed {
             recipient_rows.composition(&mut value);
         }
@@ -709,7 +818,7 @@ impl Editor {
             &mut value,
             &values,
             self.codepage,
-            source.is_none(),
+            source.is_none() || import.is_some(),
         )
         .await?;
         if values.contains_key(&0x1000) || values.contains_key(&0x1013) {
@@ -828,6 +937,17 @@ impl Editor {
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+        if let Some(import) = &import {
+            let origin = import.header.stored(user.sync_id, version)?;
+            sqlx::query("INSERT INTO exchange_objects(owner_id,kind,source_id,public_id,change_seq,properties,modified_at) SELECT owner_id,'message',id,id,change_seq,jsonb_build_object('mapiSync',$3::jsonb),$4 FROM messages WHERE owner_id=$1 AND id=$2 ON CONFLICT(owner_id,kind,source_id) DO UPDATE SET properties=(exchange_objects.properties-ARRAY['mapiRecipients','mapiAttachments','mapiSenders','mapiTransport','mapiProperties'])||EXCLUDED.properties,modified_at=EXCLUDED.modified_at,change_seq=EXCLUDED.change_seq,deleted=false").bind(user.id).bind(id).bind(origin).bind(import.header.modified).execute(&mut *tx).await?;
+            sqlx::query("UPDATE messages SET mapi_modified_at=$3,mapi_modified_ticks=$4 WHERE owner_id=$1 AND id=$2")
+                .bind(user.id)
+                .bind(id)
+                .bind(import.header.modified)
+                .bind(messages::filetime(import.header.modified) as i64)
+                .execute(&mut *tx)
+                .await?;
+        }
         if recipient_changed {
             recipient_rows.save(&mut tx, user.id, id).await?;
         }
@@ -851,8 +971,22 @@ impl Editor {
         .bind(user.id)
         .fetch_one(&mut *tx)
         .await?;
+        let uploaded = if let Some(import) = &import {
+            let read:i64=sqlx::query_scalar("SELECT mapi_read_number FROM mailbox_messages WHERE owner_id=$1 AND mailbox_id=$2 AND message_id=$3").bind(user.id).bind(mailbox).bind(id).fetch_one(&mut *tx).await?;
+            Some(
+                import
+                    .collector
+                    .acknowledge(app, user, version, read)
+                    .await?,
+            )
+        } else {
+            None
+        };
         tx.commit().await?;
         connection.complete = true;
+        if let (Some(import), Some(uploaded)) = (&import, uploaded) {
+            import.collector.commit(uploaded);
+        }
         if let Some(ready) = ready {
             self.attachments.commit(ready, blob)?;
         }
@@ -864,6 +998,7 @@ impl Editor {
         {
             let mut state = self.state.lock().map_err(|_| CoreError::RateLimited)?;
             state.saved = Some(saved);
+            state.import = None;
             state.values.clear();
             state.recipients.clear();
             state.clear_recipients = false;

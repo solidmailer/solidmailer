@@ -28,6 +28,7 @@ pub(super) struct Message {
     pub received_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
     pub modified_at: DateTime<Utc>,
+    modified_ticks: Option<i64>,
     committed_at: DateTime<Utc>,
     message_id: Option<String>,
     has_attachment: bool,
@@ -39,7 +40,7 @@ pub(super) struct Message {
 // Even a table with a huge requested row count cannot materialize an entire
 // mailbox's MIME or multi-megabyte metadata. Large cells retain their type and
 // return the protocol's stream-fallback error instead of truncated text.
-const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,(SELECT jsonb_build_object('options',x.properties->'mapiTransport','senders',x.properties->'mapiSenders','submission',(x.properties->'mapiSubmission')||jsonb_build_object('pending',EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(x.properties#>'{mapiSubmission,jobs}')='array' THEN x.properties#>'{mapiSubmission,jobs}' ELSE '[]'::jsonb END) j(id) JOIN queue q ON q.id=CASE WHEN j.id ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' THEN j.id::uuid ELSE NULL END WHERE q.owner_id=m.owner_id AND q.status='pending'))) FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) native_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number,mm.mapi_read_number read_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
+const SELECT: &str = "SELECT m.id,m.blob_id,mm.mapi_id counter,$4::bigint folder,CASE WHEN octet_length(m.subject)<=$5 THEN m.subject END subject,CASE WHEN octet_length(m.from_address)<=2048 THEN m.from_address END from_address,CASE WHEN octet_length(m.headers::text)<=$6 THEN m.headers END headers,CASE WHEN $6>=1048576 THEN (SELECT x.properties->'mapiRecipients' FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) END recipient_state,(SELECT jsonb_build_object('options',x.properties->'mapiTransport','senders',x.properties->'mapiSenders','sync',x.properties->'mapiSync','submission',(x.properties->'mapiSubmission')||jsonb_build_object('pending',EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(x.properties#>'{mapiSubmission,jobs}')='array' THEN x.properties#>'{mapiSubmission,jobs}' ELSE '[]'::jsonb END) j(id) JOIN queue q ON q.id=CASE WHEN j.id ~ '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' THEN j.id::uuid ELSE NULL END WHERE q.owner_id=m.owner_id AND q.status='pending'))) FROM exchange_objects x WHERE x.owner_id=m.owner_id AND x.kind='message' AND x.source_id=m.id AND NOT x.deleted) native_state,CASE WHEN octet_length(m.preview)<=2048 THEN m.preview END preview,m.size,m.received_at,b.sent_at,m.mapi_modified_at modified_at,m.mapi_modified_ticks modified_ticks,m.mapi_committed_at committed_at,CASE WHEN octet_length(m.message_id)<=4096 THEN m.message_id END message_id,b.has_attachment,COALESCE(b.has_html,false) has_html,mm.flags,m.mapi_change_number change_number,mm.mapi_read_number read_number FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id AND m.owner_id=mm.owner_id JOIN blob_mail_index b ON b.blob_id=m.blob_id WHERE mm.owner_id=$1 AND mm.mailbox_id=$2";
 
 pub(super) async fn mailbox(
     tx: &mut Transaction<'_, Postgres>,
@@ -223,6 +224,7 @@ impl Message {
                 .date()
                 .and_then(|date| DateTime::from_timestamp(date.to_timestamp(), 0)),
             modified_at: self.received_at,
+            modified_ticks: None,
             committed_at: self.received_at,
             message_id: Some(message.message_id().unwrap_or_default().replace('\0', "")),
             has_attachment: message.attachments().next().is_some(),
@@ -356,23 +358,25 @@ impl Message {
             Value::Time(filetime(self.sent_at.unwrap_or(self.received_at))),
         );
         props.put(0x3007, Value::Time(filetime(self.received_at)));
-        props.put(0x3008, Value::Time(filetime(self.modified_at)));
+        props.put(
+            0x3008,
+            Value::Time(
+                self.modified_ticks
+                    .map_or_else(|| filetime(self.modified_at), |ticks| ticks as u64),
+            ),
+        );
         props.put(0x6709, Value::Time(filetime(self.committed_at)));
         let change = identifiers::short(self.change_number)?;
         props.put(0x67a4, Value::Long(change));
-        props.put(
-            0x65e2,
-            Value::Binary(identifiers::long_term(identity.replica, change)?[..22].to_vec()),
-        );
-        // All changes currently originate on this replica. Its maximum XID
-        // includes every prior native version, without retaining a journal.
-        props.put(
-            0x65e3,
-            Value::Binary(
-                super::sync_state::Predecessors::native(identity.replica, self.change_number)?
-                    .encode()?,
-            ),
-        );
+        let (key, predecessors) = super::origin::current(
+            identity.replica,
+            self.change_number,
+            self.native_state
+                .as_ref()
+                .and_then(|value| value.get("sync")),
+        )?;
+        props.put(0x65e2, Value::Binary(key));
+        props.put(0x65e3, Value::Binary(predecessors.encode()?));
         text(&mut props, 0x0037, &self.subject);
         text(&mut props, 0x5d01, &self.from_address);
         text(&mut props, 0x5d02, &self.from_address);

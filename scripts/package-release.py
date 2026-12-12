@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
+DATABASE_SCHEMA = int(re.search(r"^pub const DATABASE_SCHEMA: u32 = ([0-9]+);$", (REPO / "src/db.rs").read_text(), re.MULTILINE)[1])
 TARGETS = {"x86_64-unknown-linux-musl": 62, "aarch64-unknown-linux-musl": 183}
 
 
@@ -84,7 +85,7 @@ def main():
         assets.append({"target": target, "name": filename, "size": archive.stat().st_size, "sha256": digest(archive), "binary_sha256": digest(binary)})
     manifest = args.output / "manifest.json"
     with manifest.open("xb") as output:
-        output.write((json.dumps({"format": 1, "repository": "solidmailer/solidmailer", "version": args.version, "database_schema": 2, "assets": sorted(assets, key=lambda a: a["target"])}, indent=2, sort_keys=True) + "\n").encode())
+        output.write((json.dumps({"format": 1, "repository": "solidmailer/solidmailer", "version": args.version, "database_schema": DATABASE_SCHEMA, "assets": sorted(assets, key=lambda a: a["target"])}, indent=2, sort_keys=True) + "\n").encode())
         output.flush()
         os.fsync(output.fileno())
     if args.signing_key:

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 use uuid::Uuid;
+pub const DATABASE_SCHEMA: u32 = 3;
 
 pub(crate) async fn maintenance(config: &Config) -> Result<PgConnection> {
     let mut connection = unfenced(config).await?;
@@ -37,32 +38,38 @@ pub(crate) async fn unfenced(config: &Config) -> Result<PgConnection> {
     .context("Cannot connect to PostgreSQL; check database settings and service availability")
 }
 pub async fn connect(config: &Config) -> Result<PgPool> {
-    // Schema changes have their own connection. Runtime request deadlines must
-    // not interrupt an otherwise valid migration on a large existing database.
     let mut migration = maintenance(config).await?;
+    let pool = connect_on(config, &mut migration).await?;
+    migration.close().await?;
+    Ok(pool)
+}
+pub(crate) async fn connect_on(config: &Config, migration: &mut PgConnection) -> Result<PgPool> {
+    // Use the application's lifetime lease for migration too. A separate
+    // shared lease from this same startup would prevent an exclusive reader
+    // boundary even when no other application exists. Runtime deadlines do not
+    // apply to this dedicated maintenance connection.
     // Future releases in this compatibility generation must use additive migrations.
     // This lets a reviewed previous binary run after a failed health check.
     let mut migrations = sqlx::migrate!("./migrations");
     migrations.set_ignore_missing(true);
     migrations
-        .run(&mut migration)
+        .run(&mut *migration)
         .await
         .context("Database migration failed")?;
     let generation: i32 =
         sqlx::query_scalar("SELECT database_schema FROM settings WHERE singleton")
-            .fetch_one(&mut migration)
+            .fetch_one(&mut *migration)
             .await?;
     ensure!(
-        generation == 2,
+        generation == DATABASE_SCHEMA as i32,
         "This binary cannot read the database compatibility generation {generation}"
     );
     // Backend loss can remove every advisory lease while an old App still
     // retains native handles and actors. Reconnection after offline recovery
     // must require a fresh process, before any old IDs reach the restored DB.
     let instance: Uuid = sqlx::query_scalar("SELECT id FROM database_identity WHERE singleton")
-        .fetch_one(&mut migration)
+        .fetch_one(&mut *migration)
         .await?;
-    migration.close().await?;
     let statement = format!("{}s", config.database_statement_timeout_secs);
     let lock = format!("{}s", config.database_lock_timeout_secs);
     Ok(PgPoolOptions::new()
@@ -79,7 +86,7 @@ pub async fn connect(config: &Config) -> Result<PgPool> {
                 let current: Uuid = sqlx::query_scalar("SELECT id FROM database_identity WHERE singleton")
                     .fetch_one(&mut *connection).await?;
                 if current != instance {
-                    return Err(sqlx::Error::Protocol("Database recovery changed the instance identity; restart solidMailer before reconnecting".into()));
+                    return Err(sqlx::Error::Protocol("Database instance identity changed; restart solidMailer before reconnecting".into()));
                 }
                 Ok(())
             })

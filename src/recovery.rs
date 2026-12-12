@@ -42,7 +42,7 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
             .fetch_one(&mut *tx)
             .await?;
     ensure!(
-        generation == 2,
+        generation == db::DATABASE_SCHEMA as i32,
         "Unsupported database compatibility generation {generation}"
     );
     let credential: Option<(uuid::Uuid, uuid::Uuid, Vec<u8>)> = sqlx::query_as(

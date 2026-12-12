@@ -1,4 +1,4 @@
-use crate::{backup, config::Config};
+use crate::{backup, config::Config, db::DATABASE_SCHEMA};
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::{Client, redirect::Policy};
@@ -19,7 +19,6 @@ const REPOSITORY: &str = "solidmailer/solidmailer";
 const INSTALL_ROOT: &str = "/opt/solidmailer";
 const PUBLIC_KEY: &[u8; 32] = include_bytes!("../assets/release-public-key.bin");
 const MAX_ARCHIVE: u64 = 160 * 1024 * 1024;
-const DATABASE_SCHEMA: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -759,7 +758,7 @@ mod tests {
             format: 1,
             repository: REPOSITORY.into(),
             version: "0.0.2".into(),
-            database_schema: 2,
+            database_schema: DATABASE_SCHEMA,
             assets: vec![Asset {
                 target: "x86_64-unknown-linux-musl".into(),
                 name: "solidmailer-v0.0.2-x86_64-unknown-linux-musl.tar.gz".into(),
@@ -782,6 +781,19 @@ mod tests {
         assert!(verified_manifest(&bytes, &[0; 64], &key.verifying_key().to_bytes()).is_err());
         assert!(check_upgrade(&Version::new(0, 0, 3), &manifest()).is_err());
         assert!(check_upgrade(&Version::new(0, 0, 1), &manifest()).is_ok());
+        let mut old_reader = manifest();
+        old_reader.database_schema = 2;
+        let bytes = serde_json::to_vec(&old_reader).unwrap();
+        let verified_old = verified_manifest(
+            &bytes,
+            &key.sign(&bytes).to_bytes(),
+            &key.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            check_upgrade(&Version::new(0, 0, 1), &verified_old).is_err(),
+            "a valid signature allowed an older reader generation"
+        );
         let mut wrong = manifest();
         wrong.assets[0].name = "../solidmailer".into();
         let bytes = serde_json::to_vec(&wrong).unwrap();

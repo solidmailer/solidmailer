@@ -133,9 +133,34 @@ captured message's read flag takes precedence over an older queued read change.
 Only delivered content versions advance Seen state; compaction stays below the
 captured ceiling so a later body cannot hide an earlier post-capture append.
 NoDeletions and IgnoreNoLonger retain the corresponding Given IDs. Associated
-message storage, typed calendar/contact contents, uploads and conflict handling
+message storage, typed calendar/contact contents and conflict-preserving resolution
 remain release work; a populated DAV folder is not reported as an empty mail
 folder. The existing empty associated-message set retains uploaded FAI state.
+
+Native upload collectors accept chunked Seen/FAI/Read state and retain independent
+checkpoint snapshots. Batched read imports validate every identifier before a
+single shared-store transaction and preserve content versions. Normal message
+imports stage a blank, private replacement: opening or abandoning a handle changes
+neither live MIME nor its reserved ID. Save rechecks predecessor history, preserves
+folder memberships, clears old client properties and subobjects, and commits the
+message, foreign change key and collector acknowledgement together. Duplicate
+changes are ignored; FailOnConflict rejects incompatible history without losing
+the private edit. The path that retains both conflicting versions remains unfinished
+and explicitly refuses Save. Hierarchy uploads, import moves/deletes, associated
+messages and destination FastTransfer uploads also remain release work.
+
+Offline ID reservations publish contiguous ranges from the shared allocator only
+after committing their sequence boundary and account/replica-bound free ledger.
+Imported IDs are claimed once at Save; deleting their objects or compacting history
+cannot make them available again. Imported FILETIME values retain 100 ns precision
+through reads and restriction checks. Read changes preserve that timestamp and the
+foreign change key; direct server edits create a native key and retain imported
+predecessors. Server namespace rotation also retains foreign predecessor history.
+NoForeignIdentifiers affects source identifiers, without replacing change history.
+
+Database compatibility generation 3 excludes older readers that do not understand
+this history. Its migration requires other processes to stop and changes the internal
+connection-admission identity, preserving mailbox and address-book namespaces.
 Native message creation, property edits and SaveChanges now share the same mail
 store. Unsaved changes remain private to their handle. Saving preserves each
 MAPI folder-view ID and any existing EWS public identity while replacing the

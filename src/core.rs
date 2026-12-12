@@ -91,7 +91,7 @@ impl App {
         sqlx::query("SET idle_session_timeout=0")
             .execute(&mut database_lease)
             .await?;
-        let pool = db::connect(&config).await?;
+        let pool = db::connect_on(&config, &mut database_lease).await?;
         crate::mail_index::initialize(&pool).await?;
         let verifier: Option<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
             "SELECT owner_id,id,ntlm_verifier FROM app_passwords WHERE ntlm_verifier IS NOT NULL ORDER BY id LIMIT 1",
