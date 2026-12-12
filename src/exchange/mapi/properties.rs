@@ -33,7 +33,7 @@ impl Value {
             Self::TooLarge(kind) | Self::Error(kind, _) => *kind,
         }
     }
-    fn write(&self, out: &mut Writer, kind: u16, codepage: u32) -> Result<()> {
+    pub(super) fn write(&self, out: &mut Writer, kind: u16, codepage: u32) -> Result<()> {
         match self {
             Self::TooLarge(_) | Self::Error(..) => Err(malformed()),
             Self::Int(value) => out.u32(*value),

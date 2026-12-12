@@ -87,6 +87,9 @@ pub(super) fn store_entry(owner: Uuid, hostname: &str) -> Result<Vec<u8>> {
     Ok(out.finish())
 }
 pub(super) fn address_entry(owner: Uuid) -> Result<Vec<u8>> {
+    directory_entry(&crate::exchange::discovery::legacy_dn(owner), 0)
+}
+pub(super) fn directory_entry(dn: &str, display: u32) -> Result<Vec<u8>> {
     let mut out = Writer::new(4096);
     out.u32(0)?;
     out.raw(&[
@@ -94,8 +97,8 @@ pub(super) fn address_entry(owner: Uuid) -> Result<Vec<u8>> {
         0x82,
     ])?;
     out.u32(1)?;
-    out.u32(0)?;
-    out.ascii(&crate::exchange::discovery::legacy_dn(owner))?;
+    out.u32(display)?;
+    out.ascii(dn)?;
     Ok(out.finish())
 }
 

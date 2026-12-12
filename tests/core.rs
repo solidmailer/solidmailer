@@ -1452,6 +1452,115 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         "canceled submission kept its context live"
     );
     lock.rollback().await.unwrap();
+    // Address-book reads share the same bounded response lifecycle, and their
+    // canceled SQL must not strand the sole connection behind a directory lock.
+    let book_url = format!("https://127.0.0.1:{solo_port}/mapi/nspi/");
+    let book_client = Uuid::new_v4();
+    let (headers, _) = call(
+        &http,
+        &book_url,
+        &authorization,
+        book_client,
+        "Bind",
+        None,
+        vec![0; 9],
+    )
+    .await;
+    assert_eq!(headers["X-ResponseCode"], "0");
+    let book_cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let directory_id: i64 = sqlx::query_scalar("SELECT nspi_id FROM users WHERE id=$1")
+        .bind(admin.id)
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    let mut request = 0u32.to_le_bytes().to_vec();
+    request.push(0xff);
+    for field in [0, 0, directory_id as u32, 0, 0, 0, 1252, 1033, 1033] {
+        request.extend_from_slice(&field.to_le_bytes());
+    }
+    request.push(0xff);
+    request.extend_from_slice(&1u32.to_le_bytes());
+    request.extend_from_slice(&0x39fe001fu32.to_le_bytes());
+    request.extend_from_slice(&0u32.to_le_bytes());
+    let available = solo.transfer_slots.available_permits();
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE domains IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut response = open_request(
+        &http,
+        &book_url,
+        &authorization,
+        book_client,
+        "GetProps",
+        Some(&book_cookie),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.chunk().await.unwrap().unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    let abandoned_backend=tokio::time::timeout(Duration::from_secs(3),async {
+        loop {
+            let waiting:Option<i32>=sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT u.id,u.nspi_id,%' AND cardinality(pg_blocking_pids(pid))>0 LIMIT 1").fetch_optional(&fixture.app.pool).await.unwrap();
+            if let Some(pid)=waiting {break pid;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("address-book read never reached its directory query");
+    assert_eq!(solo.transfer_slots.available_permits(), available - 1);
+    drop(response);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query("SELECT 1").execute(&solo.pool),
+    )
+    .await
+    .expect("canceled address-book read retained the only connection")
+    .unwrap();
+    assert_eq!(
+        solo.transfer_slots.available_permits(),
+        available,
+        "canceled address-book read retained transfer admission"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(abandoned_backend)
+                    .fetch_one(&fixture.app.pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled address-book read left a blocked backend behind");
+    let (headers, _) = call(
+        &http,
+        &book_url,
+        &authorization,
+        book_client,
+        "PING",
+        Some(&book_cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        headers["X-ResponseCode"], "0",
+        "abandoned address-book read retained its context"
+    );
+    lock.rollback().await.unwrap();
     solo_server.abort();
     let _ = solo_server.await;
     tokio::time::timeout(Duration::from_secs(3), solo.pool.close())
@@ -1469,6 +1578,81 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
 #[ignore = "requires isolated PostgreSQL and the independent Python NTLM client"]
 async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
     exchange_clients(4).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; verifies persistent NSPI directory identities"]
+async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_accounts() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let before:(Uuid,i64)=sqlx::query_as("SELECT s.nspi_guid,u.nspi_id FROM settings s CROSS JOIN users u WHERE s.singleton AND u.id=$1")
+        .bind(admin.id).fetch_one(&fixture.app.pool).await.unwrap();
+    fixture
+        .app
+        .update_user(
+            &admin,
+            admin.id,
+            solidmailer::management::UserUpdate {
+                display_name: "Updated directory name".into(),
+                role: "admin".into(),
+                active: true,
+                quota_bytes: admin.quota_bytes,
+            },
+        )
+        .await
+        .unwrap();
+    let removed = fixture
+        .app
+        .create_user(
+            &admin,
+            "removed@example.test",
+            "Temporary",
+            "correct temporary test password".into(),
+            "user",
+            1000000,
+        )
+        .await
+        .unwrap();
+    let removed_id: i64 = sqlx::query_scalar("SELECT nspi_id FROM users WHERE id=$1")
+        .bind(removed.id)
+        .fetch_one(&fixture.app.pool)
+        .await
+        .unwrap();
+    let reopened = App::open(fixture.app.config.clone()).await.unwrap();
+    let after:(Uuid,i64)=sqlx::query_as("SELECT s.nspi_guid,u.nspi_id FROM settings s CROSS JOIN users u WHERE s.singleton AND u.id=$1")
+        .bind(admin.id).fetch_one(&reopened.pool).await.unwrap();
+    assert_eq!(
+        after, before,
+        "directory identities changed after an account update or application restart"
+    );
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(removed.id)
+        .execute(&reopened.pool)
+        .await
+        .unwrap();
+    let replacement = reopened
+        .create_user(
+            &admin,
+            "removed@example.test",
+            "Replacement",
+            "correct replacement test password".into(),
+            "user",
+            1000000,
+        )
+        .await
+        .unwrap();
+    let replacement_id: i64 = sqlx::query_scalar("SELECT nspi_id FROM users WHERE id=$1")
+        .bind(replacement.id)
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+    assert_ne!(replacement.id, removed.id);
+    assert!(
+        replacement_id > removed_id,
+        "a removed account's cached directory ID was reassigned"
+    );
+    reopened.pool.close().await;
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -1500,7 +1684,7 @@ async fn exchange_clients(connections: u32) {
         .create_user(
             &admin,
             "alice@example.test",
-            "Alice",
+            "Áaron 📨",
             "correct alice password".into(),
             "user",
             1000000,

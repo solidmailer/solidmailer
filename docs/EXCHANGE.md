@@ -119,6 +119,19 @@ content edits and reopening; distinct message copies receive independent state.
 Pending flags reflect retained outbound jobs. Sending admits 100 distinct
 destination addresses. `TransportSend` returns `ecNotSupported` when it cannot
 accept a message; it does not report a successful delivery without acceptance.
+The address book supports live NSPI hierarchy discovery, directory paging,
+property reads and lists, column discovery, distinguished-name lookup, ambiguous
+name resolution and cursor updates. It lists active users in active hosted
+domains; requested proxy addresses include their active aliases. It exposes
+directory properties without mailbox contents, roles or credentials. Persistent
+directory IDs and a database-owned server GUID survive reconnects and restarts.
+Permanent and ephemeral EntryIDs use their distinct wire formats. Unicode values,
+legacy string conversion, missing properties, ambiguous names and unknown entries
+have explicit results. Sorting currently supports English (LCID 1033), using
+PostgreSQL ICU collation rather than byte order. Directory requests use the same
+execution deadline, streamed progress, retained reply admission and cancellation
+handling as mailbox requests. Their SQL transactions are read-only and use one
+consistent snapshot per request.
 Draft attachment and recipient data can be read before
 the first save. Native recipient operations add, replace, delete and remove all
 recipients, with handle-private changes and stable row IDs through saves and
@@ -168,7 +181,8 @@ UIDs or synchronization state.
 
 Embedded-message writes, stream region locking,
 distribution-list recipient forms, additional property types, client spooler modes,
-deferred/expiry/resend processing, transport non-delivery reports, address-book queries,
+deferred/expiry/resend processing, transport non-delivery reports, additional
+address-book searches, templates and referrals,
 notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.

@@ -1,0 +1,213 @@
+"""Independent MS-OXCMAPIHTTP address-book encoders and decoders over TLS."""
+import struct
+import uuid
+
+
+def run(client, fixture, server_guid):
+    class Reader:
+        def __init__(self, value):
+            self.value, self.offset = value, 0
+
+        def take(self, count):
+            assert 0 <= count <= len(self.value) - self.offset
+            data = self.value[self.offset:self.offset + count]
+            self.offset += count
+            return data
+
+        def number(self, size=4):
+            return int.from_bytes(self.take(size), "little")
+
+        def present(self):
+            return self.number(1) != 0
+
+        def tags(self):
+            return [self.number() for _ in range(self.number())]
+
+        def property(self, kind):
+            if kind in (0x1e, 0x1f, 0x102) or kind & 0x1000:
+                assert self.number(1) == 0xff, "address-book values require their own presence byte"
+            if kind in (3, 0xa):
+                return self.number()
+            if kind == 0xb:
+                return self.present()
+            if kind == 0x102:
+                return self.take(self.number())  # NSPI uses 32-bit binary lengths.
+            if kind in (0x1e, 0x1f):
+                size = 1 if kind == 0x1e else 2
+                data = bytearray()
+                while True:
+                    unit = self.take(size)
+                    if unit == b"\0" * size:
+                        break
+                    data.extend(unit)
+                return data.decode("cp1252" if kind == 0x1e else "utf-16le")
+            if kind in (0x101e, 0x101f):
+                return [self.property(kind & ~0x1000) for _ in range(self.number())]
+            raise AssertionError(f"unsupported independent decoder type: {kind:x}")
+
+        def tagged(self):
+            values = {}
+            for _ in range(self.number()):
+                tag = self.number()
+                values[tag] = self.property(tag & 0xffff)
+            return values
+
+        def row(self, tags):
+            flagged = self.number(1)
+            assert flagged in (0, 1)
+            values = []
+            for tag in tags:
+                kind = tag & 0xffff
+                if not kind:
+                    kind = self.number(2)
+                flag = self.number(1) if flagged else 0
+                values.append({"error": self.number()} if flag == 0xa else None if flag == 1 else self.property(kind))
+            return values
+
+        def finish(self):
+            assert self.number() == 0
+            assert self.offset == len(self.value), (self.offset, len(self.value))
+
+    def call(kind, body, error=0):
+        code, result = client.call(kind, body + b"\0" * 4)
+        assert code == 0, (kind, code)
+        reader = Reader(result)
+        assert reader.number() == 0
+        assert reader.number() == error, (kind, result[:16])
+        return reader
+
+    def state(values=None):
+        return bytes([0xff]) + struct.pack("<9I", *(values or [0, 0, 0, 0, 0, 0, 1252, 1033, 1033]))
+
+    def tags(values):
+        return b"\xff" + struct.pack("<I", len(values)) + b"".join(struct.pack("<I", tag) for tag in values)
+
+    def names(values, wide=True):
+        return b"\xff" + struct.pack("<I", len(values)) + b"".join((name + "\0").encode("utf-16le" if wide else "ascii") for name in values)
+
+    reader = call("GetSpecialTable", struct.pack("<I", 4) + state() + b"\xff" + b"\0" * 4)
+    assert reader.number() == 1252 and reader.present() and reader.number() == 1
+    assert reader.present() and reader.number() == 1
+    gal = reader.tagged()
+    reader.finish()
+    assert list(gal) == [0x0fff0102, 0x36000003, 0x30050003, 0xfffd0003, 0x3001001f, 0xfffb000b]
+    assert gal[0xfffd0003] == 0 and gal[0x3001001f] == "Global Address List" and gal[0xfffb000b] is False
+    assert gal[0x0fff0102][24:28] == struct.pack("<I", 0x100) and gal[0x0fff0102][28:] == b"/\0"
+    for flags, version in [(4, 1), (2, 0)]:
+        reader = call("GetSpecialTable", struct.pack("<I", flags) + state() + b"\xff" + struct.pack("<I", version))
+        assert reader.number() == 1252 and reader.present() and reader.number() == 1
+        assert reader.present() and reader.number() == 0
+        reader.finish()
+
+    columns = [0xfffd0003, 0x3001001f, 0x39fe001f, 0x0fff0102, 0x300b0102]
+    position = None
+    people = []
+    for _ in range(3):
+        reader = call("QueryRows", b"\0" * 4 + state(position) + struct.pack("<II", 0, 1) + tags(columns))
+        assert reader.present()
+        position = [reader.number() for _ in range(9)]
+        assert position[5] == 2 and position[3] == 0
+        assert reader.present() and reader.tags() == columns
+        count = reader.number()
+        people += [reader.row(columns) for _ in range(count)]
+        reader.finish()
+    assert len(people) == 2 and position[2] == 2 and position[4] == 2
+    alice, admin = people
+    assert admin[:3] == [admin[0], "Administrator", fixture["email"]]
+    assert alice[:3] == [alice[0], "Áaron 📨", "alice@example.test"], "NSPI did not use linguistic English sorting"
+    assert min(admin[0], alice[0]) >= 256 and admin[0] != alice[0]
+    for person in people:
+        entry = person[3]
+        assert entry[:4] == b"\0" * 4 and entry[4:20] == bytes.fromhex("dca740c8c042101ab4b908002b2fe182")
+        assert entry[20:28] == struct.pack("<II", 1, 0)
+        assert person[4] == b"EX:" + entry[28:-1].upper() + b"\0"
+
+    owner_dn = admin[3][28:-1].decode("ascii")
+    reader = call("DNToMId", b"\0" * 4 + names([owner_dn, alice[3][28:-1].decode("ascii"), "/o=missing"], wide=False))
+    assert reader.present() and reader.tags() == [admin[0], alice[0], 0]
+    reader.finish()
+
+    target_state = [0, 0, admin[0], 0, 0, 0, 1252, 1033, 1033]
+    requested = [0x39fe0000, 0x800f101f, 0x66660003]
+    reader = call("GetProps", b"\0" * 4 + state(target_state) + tags(requested), error=0x40380)
+    assert reader.number() == 1252 and reader.present()
+    values = reader.tagged()
+    reader.finish()
+    assert values[0x39fe001f] == fixture["email"] and values[0x6666000a] == 0x8004010f
+    assert values[0x800f101f][0] == "SMTP:" + fixture["email"]
+    assert "smtp:native-alias@example.test" in values[0x800f101f]
+    reader = call("GetProps", b"\0" * 4 + state(target_state) + b"\0")
+    assert reader.number() == 1252 and reader.present()
+    all_values = reader.tagged()
+    reader.finish()
+    assert all_values[0x39fe001e] == fixture["email"] and 0x800f101e in all_values
+
+    reader = call("GetProps", struct.pack("<I", 2) + state(target_state) + tags([0x0fff0102]))
+    assert reader.number() == 1252 and reader.present()
+    ephemeral = reader.tagged()[0x0fff0102]
+    reader.finish()
+
+    # A hostile declared array count cannot allocate memory or leave the
+    # context usable after malformed framing. A new bind recovers cleanly.
+    code, _ = client.call("QueryRows", b"\0" * 4 + state() + struct.pack("<I", 0xffffffff) + b"\0" * 4)
+    assert code == 12
+    assert client.call("PING")[0] != 0
+    code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
+    assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
+    assert ephemeral == b"\x87\0\0\0" + server_guid.bytes_le + struct.pack("<III", 1, 0, admin[0])
+
+    explicit = list(target_state)
+    explicit[2] = 0xffffffff  # Explicit tables ignore the implicit table position.
+    reader = call("QueryRows", b"\0" * 4 + state(explicit) + struct.pack("<III", 1, alice[0], 128) + tags(columns))
+    assert reader.present() and [reader.number() for _ in range(9)] == explicit
+    assert reader.present() and reader.tags() == columns and reader.number() == 1
+    assert reader.row(columns) == alice
+    reader.finish()
+
+    lookup_columns = [0xfffd0003, 0x39fe001f, 0x3001001f]
+    reader = call("ResolveNames", b"\0" * 4 + state() + tags(lookup_columns) + names(["Alice", "missing person", "=SMTP: native-alias@example.test", "A", "lookup%literal"]))
+    assert reader.number() == 1252 and reader.present()
+    assert reader.tags() == [2, 0, 2, 1, 0]
+    assert reader.present() and reader.tags() == lookup_columns and reader.number() == 2
+    assert reader.row(lookup_columns) == [alice[0], "alice@example.test", "Áaron 📨"]
+    assert reader.row(lookup_columns) == [admin[0], fixture["email"], "Administrator"]
+    reader.finish()
+    reader = call("ResolveNames", b"\0" * 4 + state() + tags(lookup_columns) + names(["native-alias", "abuse", "native-%"]))
+    assert reader.number() == 1252 and reader.present() and reader.tags() == [2, 2, 0]
+    assert reader.present() and reader.tags() == lookup_columns and reader.number() == 2
+    assert reader.row(lookup_columns) == [admin[0], fixture["email"], "Administrator"]
+    assert reader.row(lookup_columns) == [admin[0], fixture["email"], "Administrator"]
+    reader.finish()
+
+    reader = call("GetPropList", struct.pack("<III", 0, admin[0], 1200))
+    assert reader.present() and 0x39fe001f in reader.tags()
+    reader.finish()
+    reader = call("QueryColumns", struct.pack("<II", 0, 0x80000000))
+    assert reader.present() and 0x800f101f in reader.tags()
+    reader.finish()
+
+    moved = [0, 0, alice[0], 1, 0, 2, 1252, 1033, 1033]
+    reader = call("UpdateStat", b"\0" * 4 + state(moved) + b"\xff")
+    assert reader.present()
+    moved = [reader.number() for _ in range(9)]
+    assert moved[2:6] == [admin[0], 0, 1, 2]
+    assert reader.present() and reader.number() == 1
+    reader.finish()
+    absolute = [0, 0, admin[0], 0, 0, 2, 1252, 1033, 1033]
+    reader = call("UpdateStat", b"\0" * 4 + state(absolute) + b"\xff")
+    assert reader.present()
+    positioned = [reader.number() for _ in range(9)]
+    assert positioned[2:6] == [admin[0], 0, 1, 2]
+    assert reader.present() and reader.number() == 0, "stale NumPos overrode absolute positioning"
+    reader.finish()
+
+    reader = call("GetProps", b"\0" * 4 + state([0, 0, 0xffffffff, 0, 0, 0, 1252, 1033, 1033]) + tags([0x39fe001f]), error=0x8004010f)
+    assert reader.number() == 1252 and not reader.present()
+    reader.finish()
+
+    # Rebinding reuses persistent IDs and the same server namespace.
+    code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
+    assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
+    reader = call("DNToMId", b"\0" * 4 + names([owner_dn], wide=False))
+    assert reader.present() and reader.tags() == [admin[0]]
+    reader.finish()

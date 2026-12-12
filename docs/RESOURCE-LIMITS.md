@@ -24,7 +24,8 @@ body search index retains the first 8 MiB of normalized text.
 | ActiveSync wire data | 32 levels and 20,000 WBXML nodes; 32 MiB Sync response, device-bound 30-day synchronization keys |
 | MAPI development contexts | 16 per account and 1024 globally; 15-minute idle timeout and 12-hour maximum lifetime |
 | MAPI handles and tables | 256 handles and 32 tables per context; table rows share the 300,000-row global mail snapshot budget |
-| MAPI wire data | 256 KiB request, 512 ROPs per batch, 256 handle references, 256 properties per get and 128 table columns; bounded 32 KiB property output |
+| MAPI mailbox wire data | 256 KiB request, 512 ROPs per batch, 256 handle references, 256 properties per get and 128 table columns; bounded 32 KiB property output |
+| MAPI address book | 256 KiB request; 128 rows per page, 128 columns, 256 names and 4096 explicit IDs per request; 1 MiB reply |
 | MAPI editing | 16 message editors per account and 64 globally; 128 KiB scalar edits; retained editing metadata shares 2 MiB per account and 8 MiB globally |
 | MAPI writable attachments | 128 per message; 512 KiB of attachment layout metadata; child saves share message editing and stream budgets |
 | MAPI stream files | 32 files and 256 MiB per account; 256 files and 512 MiB globally; binary streams are bounded by the configured message size |
@@ -51,14 +52,17 @@ and return a retryable busy response. New pool connections receive the same limi
 migrations use a separate connection so runtime deadlines do not interrupt them.
 Runtime connections also enable PostgreSQL's one-second
 [`client_connection_check_interval`](https://www.postgresql.org/docs/19/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL).
-Native MAPI saves and submissions hard-close canceled SQL connections so
-abandoned work releases both the runtime pool slot and a backend blocked on an
-account lock. MIME
-and signing workers retain the operation's allocation reservation until their
+Native MAPI saves, submissions and address-book reads hard-close canceled SQL
+connections so abandoned work releases both the runtime pool slot and a blocked
+backend. MIME and signing workers retain the operation's allocation reservation until their
 work finishes. Native submissions use the same 100 distinct recipient limit,
 queue admission, account quotas and settings/queue/account lock order as shared
 delivery. Saving a draft and delivering it are separate transactions; recipient
 delivery, Sent archival and post-submit source disposition are atomic together.
+Address-book reads use repeatable-read snapshots. Directory IDs are persistent
+32-bit values and are never reused after account removal. English directory
+sorting requires PostgreSQL ICU support, included by standard distribution
+packages.
 
 Limits return explicit protocol errors; admission failures do not discard stored
 mail. Search limits affect the derived body index, while fetching a message or

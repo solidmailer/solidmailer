@@ -183,8 +183,10 @@ async fn handle(
 ) -> Response {
     let result = async {
         let (kind, client) = validate(&actor, &parameters, &headers, &body)?;
-        if endpoint == Endpoint::Mail && kind == "Execute" {
-            streamed(state, actor, &headers, body, client)
+        if (endpoint == Endpoint::Mail && kind == "Execute")
+            || (endpoint == Endpoint::AddressBook && super::nspi::supports(kind))
+        {
+            streamed(state, actor, &headers, body, client, endpoint, kind)
         } else {
             let (body, token) =
                 execute(&state, &actor, &headers, &body, endpoint, kind, client).await?;
@@ -251,13 +253,14 @@ fn streamed(
     headers: &HeaderMap,
     body: Bytes,
     client: Uuid,
+    endpoint: Endpoint,
+    kind: &str,
 ) -> Result<Response> {
     let token = cookie(headers)?.ok_or(Fault(13))?.to_owned();
-    let session =
-        state
-            .app
-            .mapi_sessions
-            .get(&token, actor.user.id, actor.credential, Endpoint::Mail)?;
+    let session = state
+        .app
+        .mapi_sessions
+        .get(&token, actor.user.id, actor.credential, endpoint)?;
     let mut context = session.enter()?;
     ensure!(context.client == client, Fault(4));
     let admission = state
@@ -268,12 +271,28 @@ fn streamed(
         .try_acquire_owned()
         .map_err(|_| CoreError::RateLimited)?;
     let operation = session.operation();
-    let prepared = super::rop::prepare(&body)?;
+    enum Prepared {
+        Mail(super::rop::Prepared),
+        Directory(super::nspi::Request),
+    }
+    let prepared = if endpoint == Endpoint::Mail {
+        Prepared::Mail(super::rop::prepare(&body)?)
+    } else {
+        Prepared::Directory(super::nspi::prepare(kind, &body)?)
+    };
     let execution = async move {
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            prepared.execute(&state.app, &actor.user, &mut context),
-        )
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            match prepared {
+                Prepared::Mail(prepared) => {
+                    prepared
+                        .execute(&state.app, &actor.user, &mut context)
+                        .await
+                }
+                Prepared::Directory(prepared) => {
+                    prepared.execute(&state.app, context.codepage).await
+                }
+            }
+        })
         .await;
         match result {
             Ok(Ok(bytes)) => Ok(bytes),
@@ -286,14 +305,14 @@ fn streamed(
                     &token,
                     actor.user.id,
                     actor.credential,
-                    Endpoint::Mail,
+                    endpoint,
                 )?;
                 Err(Fault(1).into())
             }
         }
     };
     let mut response = super::progress::response(execution, operation, admission);
-    response_headers(&mut response, headers, 0, None, Endpoint::Mail);
+    response_headers(&mut response, headers, 0, None, endpoint);
     Ok(response)
 }
 async fn execute(
@@ -333,7 +352,7 @@ async fn execute(
         } else {
             let flags = input.u32().map_err(|_| Fault(12))?;
             ensure!(flags & 0x20 == 0, Fault(8));
-            let has_state = input.boolean().map_err(|_| Fault(12))?;
+            let has_state = input.byte().map_err(|_| Fault(12))? != 0;
             let codepage = if has_state {
                 let bytes = input.take(36).map_err(|_| Fault(12))?;
                 u32::from_le_bytes(bytes[24..28].try_into()?)
@@ -342,7 +361,10 @@ async fn execute(
             };
             out.u32(0)?;
             out.u32(0)?;
-            out.guid(actor.user.id)?;
+            let guid: Uuid = sqlx::query_scalar("SELECT nspi_guid FROM settings WHERE singleton")
+                .fetch_one(&state.app.pool)
+                .await?;
+            out.guid(guid)?;
             out.u32(0)?;
             codepage
         };

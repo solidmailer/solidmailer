@@ -32,7 +32,8 @@ stays queued while IPv6 delivery is disabled. A configured relay manages its own
 delivery identity; this setting applies to direct delivery.
 
 For development, install Rust 1.100.1, Node.js 26, pnpm 12.29.0, the native build
-prerequisites and PostgreSQL 19. Build the browser application before compiling
+prerequisites and PostgreSQL 19 with ICU support. Standard PostgreSQL distribution
+packages include ICU. Build the browser application before compiling
 Rust; its assets are embedded in the resulting binary. Node.js is a build tool
 and is not required on an installed server.
 
@@ -64,6 +65,8 @@ The independent Exchange clients check NTLMv2, native EWS mailbox operations and
 ActiveSync mail, folders, attachments, retries, follow-up metadata and push;
 they also exercise MAPI mailbox logon, store/folder properties, paging, message
 and attachment edits, binary streams, native submission, rollback and cancellation.
+Address-book checks cover NSPI discovery, paging, Unicode properties, name
+resolution and reconnects.
 See [Exchange development status](docs/EXCHANGE.md) for the remaining
 client gates.
 

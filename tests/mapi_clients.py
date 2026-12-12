@@ -117,8 +117,11 @@ def run(port, fixture, tls):
     assert mail.call("PING", password=fixture["primary_password"])[0] == 11, "contexts must remain bound to their creating credential"
     code, bound = address_book.call("Bind", struct.pack("<IBI", 0, 0, 0))
     assert code == 0 and len(bound) == 28 and struct.unpack_from("<II", bound) == (0, 0)
-    assert uuid.UUID(bytes_le=bound[8:24]) == uuid.UUID(fixture["owner"])
+    book_guid = uuid.UUID(bytes_le=bound[8:24])
+    assert book_guid.int != 0
     assert address_book.call("PING", cookie=mail.cookie)[0] == 11
+    import nspi_clients
+    nspi_clients.run(address_book, fixture, book_guid)
     assert address_book.call("Unbind", b"\0" * 8)[0] == 0
     assert address_book.call("PING")[0] == 10
     logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(dn) + 1) + dn.encode("ascii") + b"\0"
