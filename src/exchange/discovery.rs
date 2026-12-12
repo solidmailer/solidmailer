@@ -17,8 +17,41 @@ const MOBILE: &str =
     "http://schemas.microsoft.com/exchange/autodiscover/mobilesync/requestschema/2006";
 const RESULT: &str =
     "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a";
+pub(super) const SERVER_DN_PREFIX: &str =
+    "/o=solidMailer/ou=Servers/cn=Configuration/cn=Servers/cn=";
 pub(super) fn legacy_dn(id: uuid::Uuid) -> String {
     format!("/o=solidMailer/ou=Servers/cn=Recipients/cn={}", id.simple())
+}
+pub(super) fn mailbox_id(id: uuid::Uuid, email: &str) -> anyhow::Result<String> {
+    let (_, domain) = email.rsplit_once('@').ok_or(CoreError::Unauthorized)?;
+    Ok(format!("{id}@{domain}"))
+}
+pub(super) fn server_dn(id: uuid::Uuid, email: &str) -> anyhow::Result<String> {
+    Ok(format!("{SERVER_DN_PREFIX}{}", mailbox_id(id, email)?))
+}
+pub(super) fn origin(config: &crate::config::Config, hostname: &str) -> String {
+    format!(
+        "https://{hostname}{}",
+        config
+            .https_bind
+            .filter(|a| a.port() != 443)
+            .map(|a| format!(":{}", a.port()))
+            .unwrap_or_default()
+    )
+}
+pub(super) fn mapi_url(
+    config: &crate::config::Config,
+    hostname: &str,
+    id: uuid::Uuid,
+    email: &str,
+    book: bool,
+) -> anyhow::Result<String> {
+    Ok(format!(
+        "{}/mapi/{}/?MailboxId={}",
+        origin(config, hostname),
+        if book { "nspi" } else { "emsmdb" },
+        mailbox_id(id, email)?
+    ))
 }
 pub(super) async fn discover(
     State(state): State<HttpState>,
@@ -49,17 +82,7 @@ pub(super) async fn discover(
         }
     }
     let settings = state.app.settings().await?;
-    let base = format!(
-        "https://{}{}",
-        settings.hostname,
-        state
-            .app
-            .config
-            .https_bind
-            .filter(|address| address.port() != 443)
-            .map(|address| format!(":{}", address.port()))
-            .unwrap_or_default()
-    );
+    let base = origin(&state.app.config, &settings.hostname);
     let base = xml::escape(&base);
     let name = xml::escape(&actor.user.display_name);
     let email = xml::escape(&actor.user.email);
@@ -77,16 +100,20 @@ pub(super) async fn discover(
                 CoreError::Invalid("unsupported Autodiscover response schema".into()).into(),
             );
         }
-        let mailbox = format!(
-            "{}@{}",
+        let mail_url = xml::escape(&mapi_url(
+            &state.app.config,
+            &settings.hostname,
             actor.user.id,
-            actor
-                .user
-                .email
-                .rsplit_once('@')
-                .ok_or(CoreError::Unauthorized)?
-                .1
-        );
+            &actor.user.email,
+            false,
+        )?);
+        let book_url = xml::escape(&mapi_url(
+            &state.app.config,
+            &settings.hostname,
+            actor.user.id,
+            &actor.user.email,
+            true,
+        )?);
         let mapi = if headers
             .get("X-MapiHttpCapability")
             .and_then(|value| value.to_str().ok())
@@ -94,13 +121,14 @@ pub(super) async fn discover(
             .is_some_and(|version| version >= 1)
         {
             format!(
-                "<Protocol Type=\"mapiHttp\" Version=\"1\"><MailStore><InternalUrl>{base}/mapi/emsmdb/?MailboxId={mailbox}</InternalUrl><ExternalUrl>{base}/mapi/emsmdb/?MailboxId={mailbox}</ExternalUrl></MailStore><AddressBook><InternalUrl>{base}/mapi/nspi/?MailboxId={mailbox}</InternalUrl><ExternalUrl>{base}/mapi/nspi/?MailboxId={mailbox}</ExternalUrl></AddressBook></Protocol>"
+                "<Protocol Type=\"mapiHttp\" Version=\"1\"><MailStore><InternalUrl>{mail_url}</InternalUrl><ExternalUrl>{mail_url}</ExternalUrl></MailStore><AddressBook><InternalUrl>{book_url}</InternalUrl><ExternalUrl>{book_url}</ExternalUrl></AddressBook></Protocol>"
             )
         } else {
             String::new()
         };
+        let server_dn = xml::escape(&server_dn(actor.user.id, &actor.user.email)?);
         let ews = format!(
-            "<Protocol><Type>EXCH</Type><Server>{}</Server><ASUrl>{base}/EWS/Exchange.asmx</ASUrl><EwsUrl>{base}/EWS/Exchange.asmx</EwsUrl><OOFUrl>{base}/EWS/Exchange.asmx</OOFUrl><OABUrl>{base}/OAB/</OABUrl><AuthPackage>NTLM</AuthPackage></Protocol>",
+            "<Protocol><Type>EXCH</Type><Server>{}</Server><ServerDN>{server_dn}</ServerDN><MdbDN>{server_dn}/cn=Microsoft Private MDB</MdbDN><ASUrl>{base}/EWS/Exchange.asmx</ASUrl><EwsUrl>{base}/EWS/Exchange.asmx</EwsUrl><OOFUrl>{base}/EWS/Exchange.asmx</OOFUrl><OABUrl>{base}/OAB/</OABUrl><AuthPackage>NTLM</AuthPackage></Protocol>",
             xml::escape(&settings.hostname)
         );
         format!(

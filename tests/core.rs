@@ -1561,6 +1561,98 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
         "abandoned address-book read retained its context"
     );
     lock.rollback().await.unwrap();
+    // Referrals are stateless, but their database work and response allocation
+    // still share cancellation/admission with session-bound directory reads.
+    let (headers, _) = call(
+        &http,
+        &book_url,
+        &authorization,
+        book_client,
+        "Bind",
+        None,
+        vec![0; 9],
+    )
+    .await;
+    let live_book_cookie = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut request = 0u32.to_le_bytes().to_vec();
+    for unit in dn.encode_utf16().chain(std::iter::once(0)) {
+        request.extend_from_slice(&unit.to_le_bytes());
+    }
+    request.extend_from_slice(&0u32.to_le_bytes());
+    let mut lock = fixture.app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE settings IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut response = open_request(
+        &http,
+        &book_url,
+        &authorization,
+        book_client,
+        "GetAddressBookUrl",
+        Some(&live_book_cookie),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(response.headers().get("set-cookie").is_none());
+    assert_eq!(
+        response.chunk().await.unwrap().unwrap(),
+        b"PROCESSING\r\n".as_slice()
+    );
+    let abandoned_backend = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query='SELECT hostname FROM settings WHERE singleton' AND cardinality(pg_blocking_pids(pid))>0 LIMIT 1")
+                .fetch_optional(&fixture.app.pool).await.unwrap();
+            if let Some(pid) = waiting { break pid; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("referral never reached its settings query");
+    drop(response);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sqlx::query("SELECT 1").execute(&solo.pool),
+    )
+    .await
+    .expect("canceled referral retained the only connection")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(abandoned_backend)
+                    .fetch_one(&fixture.app.pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled referral left a blocked backend behind");
+    let (headers, _) = call(
+        &http,
+        &book_url,
+        &authorization,
+        book_client,
+        "PING",
+        Some(&live_book_cookie),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        headers["X-ResponseCode"], "0",
+        "stateless referral cancellation destroyed an unrelated context"
+    );
+    lock.rollback().await.unwrap();
     // Unsaved sender projection resolves a directory EntryID/address too. Its
     // short read transaction must have the same cancellation behavior as NSPI.
     let preview_client = Uuid::new_v4();

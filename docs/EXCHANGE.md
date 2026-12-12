@@ -151,6 +151,19 @@ PostgreSQL ICU collation rather than byte order. Directory requests use the same
 execution deadline, streamed progress, retained reply admission and cancellation
 handling as mailbox requests. Their SQL transactions are read-only and use one
 consistent snapshot per request.
+
+English details and search dialogs use native NSPI template rows. The address
+creation table advertises an SMTP template whose required name/address controls
+and formatting script produce a recipient address. Explicit template DNs override
+display type and locale; unsupported template locales and code pages return
+protocol errors from `GetTemplateInfo`. The creation table is empty for an
+unmaintained locale. Hierarchy caching does not suppress that table.
+Authenticated `GetAddressBookUrl` and `GetMailboxUrl` referrals work before Bind,
+without creating, refreshing or invalidating an NSPI context. They map the
+authenticated account's known distinguished names to the same configured HTTPS
+URLs published in Autodiscover. Unknown or foreign identities do not produce a
+referral, and request data cannot select a different network authority.
+
 Draft attachment and recipient data can be read before
 the first save. Native recipient operations add, replace, delete and remove all
 recipients, with handle-private changes and stable row IDs through saves and
@@ -201,7 +214,7 @@ UIDs or synchronization state.
 Embedded-message writes, stream region locking,
 distribution-list recipient forms, additional property types, client spooler modes,
 deferred/expiry/resend processing, transport non-delivery reports, additional
-address-book searches, templates and referrals,
+address-book reference relationships and additional template locales/types,
 notifications and synchronization are still
 unfinished. Embedded-message read-status mutation is also unfinished; it is
 refused rather than applied to the containing message.

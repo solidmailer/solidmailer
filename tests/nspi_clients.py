@@ -93,11 +93,118 @@ def run(client, fixture, server_guid):
     assert list(gal) == [0x0fff0102, 0x36000003, 0x30050003, 0xfffd0003, 0x3001001f, 0xfffb000b]
     assert gal[0xfffd0003] == 0 and gal[0x3001001f] == "Global Address List" and gal[0xfffb000b] is False
     assert gal[0x0fff0102][24:28] == struct.pack("<I", 0x100) and gal[0x0fff0102][28:] == b"/\0"
-    for flags, version in [(4, 1), (2, 0)]:
+    unicode_hierarchy = [71, 72, 73, 74, 75, 76, 1200, 1041, 1041]
+    reader = call("GetSpecialTable", struct.pack("<I", 4) + state(unicode_hierarchy) + b"\0")
+    assert reader.number() == 1200 and reader.present() and reader.number() == 1
+    assert reader.present() and reader.number() == 1 and reader.tagged() == gal
+    reader.finish()
+    for flags, version in [(4, 1)]:
         reader = call("GetSpecialTable", struct.pack("<I", flags) + state() + b"\xff" + struct.pack("<I", version))
         assert reader.number() == 1252 and reader.present() and reader.number() == 1
         assert reader.present() and reader.number() == 0
         reader.finish()
+
+    # Address creation is a separate table: its version is not a cache key,
+    # strings stay ANSI even if the hierarchy Unicode bit is also supplied.
+    creation = None
+    for flags, version in [(2, 0), (2, 1), (6, 1), (0xfffffffe, 37)]:
+        reader = call("GetSpecialTable", struct.pack("<I", flags) + state() + b"\xff" + struct.pack("<I", version))
+        assert reader.number() == 1252 and reader.present() and reader.number() == 1
+        assert reader.present() and reader.number() == 1
+        current = reader.tagged()
+        reader.finish()
+        assert current[0x3002001e] == "SMTP" and current[0x39000003] == 0
+        assert current[0x3001001e] and current[0x30050003] == 0 and current[0x3609000b] is True
+        assert current[0x0ff60102] == struct.pack("<I", 16)
+        entry = current[0x0fff0102]
+        assert entry[:28] == b"\0" * 4 + bytes.fromhex("dca740c8c042101ab4b908002b2fe182") + struct.pack("<II", 1, 0x102)
+        assert creation is None or creation == current
+        creation = current
+    unknown_locale = [71, 72, 73, 74, 75, 76, 1252, 1041, 1041]
+    reader = call("GetSpecialTable", struct.pack("<I", 2) + state(unknown_locale) + b"\0")
+    assert reader.number() == 1252 and reader.present() and reader.number() == 1
+    assert reader.present() and reader.number() == 0
+    reader.finish()
+    template_dn = creation[0x0fff0102][28:-1].decode("ascii")
+
+    def template(display=0, dn=None, flags=5, cp=1252, locale=1033, error=0):
+        optional_dn = b"\0" if dn is None else b"\xff" + dn.encode("ascii") + b"\0"
+        reader = call("GetTemplateInfo", struct.pack("<II", flags, display) + optional_dn + struct.pack("<II", cp, locale), error)
+        assert reader.number() == (1252 if cp == 0 else cp)
+        assert reader.present() == (error == 0)
+        values = reader.tagged() if error == 0 else None
+        reader.finish()
+        return values
+
+    def controls(blob):
+        reader = Reader(blob)
+        assert reader.number() == 1
+        count = reader.number()
+        assert 1 <= count <= 32
+        rows = [struct.unpack("<9I", reader.take(36)) for _ in range(count)]
+        decoded = []
+        for x, width, y, height, kind, flags, prop, size, offset in rows:
+            assert width and height and x + width <= 400 and y + height <= 110
+            assert reader.offset <= offset < len(blob)
+            end = blob.index(b"\0", offset)
+            caption = blob[offset:end].decode("cp1252")
+            assert kind in (0, 1, 8)
+            if kind in (0, 8):
+                assert prop == 0 and size == 0 and caption
+            else:
+                assert 0 < size <= 255 and caption == "*" and prop & 0xffff in (0x1e, 0x1f)
+            decoded.append((kind, flags, prop, caption))
+        assert decoded[0][0] == 8
+        return decoded
+
+    def format_address(script, properties):
+        # Execute the published formatting instructions independently, using
+        # edited dialog values to produce an actual SMTP recipient address.
+        words = struct.unpack("<" + "I" * (len(script) // 4), script)
+        assert words[0] == len(words) - 1
+        result, offset = "", 1
+        for _ in range(32):
+            opcode = words[offset]
+            offset += 1
+            if opcode == 0:
+                assert offset == len(words)
+                return result
+            assert opcode == 2
+            result += properties[words[offset]]
+            offset += 1
+        raise AssertionError("address formatting did not halt")
+
+    smtp = template(dn=template_dn, flags=0x65)
+    assert set(smtp) == {0x00010102, 0x00040102}
+    smtp_controls = controls(smtp[0x00010102])
+    inputs = [row for row in smtp_controls if row[0] == 1]
+    assert [row[2] for row in inputs] == [0x3001001f, 0x3003001e]
+    assert all(row[1] & 6 == 6 for row in inputs), "creation fields must be editable and required"
+    assert format_address(smtp[0x00040102], {0x3003001e: "external.person@remote.invalid"}) == "external.person@remote.invalid"
+    assert template(display=0xffffffff, dn=template_dn.upper(), locale=0xffffffff) == smtp
+    assert template(display=0x102, locale=0, cp=0) == smtp
+    assert template(dn=template_dn, cp=65001) == smtp
+    assert template(dn=template_dn, flags=0x10) == {0x3002001e: "SMTP"}
+    assert template(dn=template_dn, flags=0x80000000) == {}
+    assert set(template(dn=template_dn, flags=1)) == {0x00010102}
+    assert set(template(dn=template_dn, flags=4)) == {0x00040102}
+    details = template()
+    assert template(display=6) == details
+    details_controls = controls(details[0x00010102])
+    assert [row[2] for row in details_controls if row[0] == 1] == [0x3001001f, 0x39fe001f]
+    assert all(row[1] & 2 == 0 for row in details_controls), "directory details must remain read only"
+    search = template(display=0x200)
+    search_controls = controls(search[0x00010102])
+    assert [row[2] for row in search_controls if row[0] == 1] == [0x360c001f, 0x39fe001f]
+    assert all(row[1] & 2 for row in search_controls if row[0] == 1)
+    assert format_address(search[0x00040102], {}) == ""
+    template(cp=1200, error=0x8004011e)
+    template(cp=9999, error=0x8004011e)
+    template(locale=1041, error=0x8004011f)
+    template(display=1, error=0x8004011f)
+    template(dn="/o=unknown/cn=template", error=0x8004011f)
+    template(dn="", error=0x8004011f)
+    assert client.call("PING")[0] == 0, "semantic template errors must not destroy the directory context"
 
     columns = [0xfffd0003, 0x3001001f, 0x39fe001f, 0x0fff0102, 0x300b0102]
     position = None
@@ -143,6 +250,17 @@ def run(client, fixture, server_guid):
     assert all_values[0x39fe001e] == fixture["email"] and 0x800f101e in all_values
     assert all_values[0x0ff60102] == struct.pack("<I", admin[0]), "NSPI instance keys must be four-byte little-endian MIDs"
     assert all_values[0x0ff90102] == all_values[0x39020102] == admin[3]
+    assert all_values[0x3f080003] == 0
+    assert format_address(details[0x00040102], all_values) == owner_dn
+
+    # The details dialog's controls retrieve real Unicode directory values.
+    detail_columns = [row[2] for row in details_controls if row[0] == 1]
+    detail_state = list(target_state)
+    detail_state[2] = alice[0]
+    reader = call("GetProps", b"\0" * 4 + state(detail_state) + tags(detail_columns))
+    assert reader.number() == 1252 and reader.present()
+    assert reader.tagged() == {0x3001001f: "Áaron 📨", 0x39fe001f: "alice@example.test"}
+    reader.finish()
 
     reader = call("GetProps", struct.pack("<I", 2) + state(target_state) + tags([0x0fff0102]))
     assert reader.number() == 1252 and reader.present()
@@ -382,6 +500,7 @@ def run(client, fixture, server_guid):
     matches(prop(0x800f101f, "smtp:native-alias@example.test", op=5), [alice[0]])
     matches(content(0x800f101f, "SMTP:NATIVE-ALIAS", flags=0x10002), [admin[0]])
     matches(prop(0xfffd0003, admin[0]), [admin[0]])
+    matches(prop(0x3f080003, 0), [alice[0], admin[0]])
     matches(prop(0x39000003, -1, op=2), [alice[0], admin[0]])
     matches(prop(0x3a40000b, False), [alice[0], admin[0]])
     exists = b"\x08" + struct.pack("<I", 0x3001001f)
@@ -429,6 +548,11 @@ def run(client, fixture, server_guid):
     # Hostile declarations are rejected before allocation and invalidate context.
     malformed_filter = b"\0" * 4 + state() + b"\0" + b"\0" * 4 + b"\xff\0" + struct.pack("<I", 0xffffffff)
     assert client.call("GetMatches", malformed_filter + b"\0" * 4)[0] == 12
+    assert client.call("PING")[0] != 0
+    code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
+    assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid
+
+    assert client.call("GetTemplateInfo", struct.pack("<II", 5, 0) + b"\xff" + b"x" * 1025 + b"\0" + struct.pack("<III", 1252, 1033, 0))[0] == 12
     assert client.call("PING")[0] != 0
     code, bound = client.call("Bind", struct.pack("<IBI", 0, 0, 0))
     assert code == 0 and uuid.UUID(bytes_le=bound[8:24]) == server_guid

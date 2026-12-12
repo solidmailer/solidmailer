@@ -183,6 +183,10 @@ async fn handle(
 ) -> Response {
     let result = async {
         let (kind, client) = validate(&actor, &parameters, &headers, &body)?;
+        if super::referrals::supports(kind) {
+            ensure!(endpoint == Endpoint::AddressBook, Fault(5));
+            return referral(state, actor, &headers, &body, kind);
+        }
         if (endpoint == Endpoint::Mail && kind == "Execute")
             || (endpoint == Endpoint::AddressBook && super::nspi::supports(kind))
         {
@@ -311,8 +315,35 @@ fn streamed(
             }
         }
     };
-    let mut response = super::progress::response(execution, operation, admission);
+    let mut response = super::progress::response(execution, Some(operation), admission);
     response_headers(&mut response, headers, 0, None, endpoint);
+    Ok(response)
+}
+fn referral(
+    state: HttpState,
+    actor: Actor,
+    headers: &HeaderMap,
+    body: &[u8],
+    kind: &str,
+) -> Result<Response> {
+    let request = super::referrals::prepare(kind, body)?;
+    let admission = state
+        .app
+        .mapi_sessions
+        .executions
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| CoreError::RateLimited)?;
+    let execution = async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            request.execute(&state.app, &actor.user),
+        )
+        .await
+        .map_err(|_| Fault(1))?
+    };
+    let mut response = super::progress::response(execution, None, admission);
+    response_headers(&mut response, headers, 0, None, Endpoint::AddressBook);
     Ok(response)
 }
 async fn execute(

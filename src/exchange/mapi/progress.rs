@@ -78,7 +78,7 @@ impl Drop for Progress {
 }
 pub(super) fn response(
     execution: impl Future<Output = Result<Vec<u8>>> + Send + 'static,
-    operation: Operation,
+    operation: Option<Operation>,
     admission: OwnedSemaphorePermit,
 ) -> Response {
     let slot = Arc::new(admission);
@@ -148,7 +148,7 @@ pub(super) fn response(
     Response::new(Body::from_stream(Progress {
         receiver,
         task,
-        operation: Some(operation),
+        operation,
         slot: Some(slot),
         terminal,
         ended: false,
@@ -178,7 +178,7 @@ mod tests {
                 let _ = started.send(());
                 Ok(vec![42; 262144])
             },
-            session.operation(),
+            Some(session.operation()),
             slots.clone().acquire_owned().await.unwrap(),
         );
         ready.await.unwrap();
@@ -233,7 +233,7 @@ mod tests {
                 let _ = started.send(());
                 std::future::pending::<Result<Vec<u8>>>().await
             },
-            session.operation(),
+            Some(session.operation()),
             slots.clone().acquire_owned().await.unwrap(),
         );
         ready.await.unwrap();

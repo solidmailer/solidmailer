@@ -16,6 +16,7 @@ use sqlx::{Acquire, Postgres, Transaction};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 mod filter;
+mod templates;
 
 const MAX_REPLY: usize = 1024 * 1024;
 const NOT_FOUND: u32 = 0x8004010f;
@@ -73,6 +74,7 @@ enum Op {
         columns: Vec<u32>,
     },
     Special(Option<u32>),
+    Template(templates::Request),
     Resolve {
         names: Vec<String>,
         columns: Vec<u32>,
@@ -193,6 +195,7 @@ pub(super) fn supports(kind: &str) -> bool {
             | "SeekEntries"
             | "ResortRestriction"
             | "GetMatches"
+            | "GetTemplateInfo"
     )
 }
 pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
@@ -234,6 +237,27 @@ pub(super) fn prepare(kind: &str, body: &[u8]) -> Result<Request> {
             } else {
                 None
             }),
+            "GetTemplateInfo" => {
+                let display = input.u32()?;
+                let dn = if input.byte()? != 0 {
+                    Some(input.ascii(1024)?.to_owned())
+                } else {
+                    None
+                };
+                let codepage = input.u32()?;
+                let locale = input.u32()?;
+                super::transport::auxiliary(&mut input)?;
+                input.finish()?;
+                return Ok(Request {
+                    flags,
+                    state: Some(Stat::default_for(codepage)),
+                    op: Op::Template(templates::Request {
+                        display,
+                        dn,
+                        locale,
+                    }),
+                });
+            }
             "ResolveNames" => {
                 let columns = columns(&mut input)?;
                 Op::Resolve {
@@ -457,7 +481,13 @@ impl Person {
         ] {
             put(&mut props, tag, Value::Text(value));
         }
-        for (tag, value) in [(0x0ffe, 6), (0x3900, 0), (0x3905, 0), (0xfffd, id)] {
+        for (tag, value) in [
+            (0x0ffe, 6),
+            (0x3900, 0),
+            (0x3905, 0),
+            (0x3f08, 0),
+            (0xfffd, id),
+        ] {
             put(&mut props, tag, Value::Int(value));
         }
         put(&mut props, 0x3a40, Value::Bool(false));
@@ -742,15 +772,25 @@ impl Request {
                 Ok(Data::Ids(ids))
             }
             Op::Special(version) => {
-                stat.validate()?;
-                Ok(Data::Special(
-                    if self.flags & 2 != 0 || *version == Some(1) {
-                        Vec::new()
+                ensure!(
+                    matches!(stat.0[6], 0 | 1252 | 65001)
+                        || (self.flags & 6 == 4 && stat.0[6] == 1200),
+                    Error(0x8004011e)
+                );
+                let rows = if self.flags & 2 != 0 {
+                    if matches!(stat.0[7], 0 | 1033) {
+                        vec![templates::creation()?]
                     } else {
-                        vec![gal()?]
-                    },
-                ))
+                        Vec::new()
+                    }
+                } else if *version == Some(1) {
+                    Vec::new()
+                } else {
+                    vec![gal()?]
+                };
+                Ok(Data::Special(rows))
             }
+            Op::Template(request) => Ok(Data::Props(request.properties(self.flags, stat.0[6])?)),
             Op::Props(columns) => {
                 stat.validate()?;
                 Ok(Data::Props(
@@ -1008,6 +1048,15 @@ impl Request {
         out.u32(0)?;
         out.u32(code)?;
         match (&self.op, data) {
+            (Op::Template(_), data) => {
+                out.u32(stat.codepage())?;
+                if let Ok(Data::Props(props)) = data {
+                    out.byte(1)?;
+                    tagged(&mut out, &props, &all_tags(&props, false), stat.codepage())?;
+                } else {
+                    out.byte(0)?;
+                }
+            }
             (Op::Props(columns), data) => {
                 out.u32(stat.codepage())?;
                 if let Ok(Data::Props(props)) = data {
@@ -1050,6 +1099,18 @@ impl Request {
                     out.byte(1)?;
                     out.u32(rows.len() as u32)?;
                     for props in rows {
+                        if self.flags & 2 != 0 {
+                            tagged(
+                                &mut out,
+                                &props,
+                                &[
+                                    0x3002001e, 0x3001001e, 0x39000003, 0x0fff0102, 0x30050003,
+                                    0x3609000b, 0x0ff60102,
+                                ],
+                                stat.codepage(),
+                            )?;
+                            continue;
+                        }
                         let text = if self.flags & 4 != 0 { 0x1f } else { 0x1e };
                         let columns = [
                             0x0fff0102,
@@ -1182,5 +1243,23 @@ impl Request {
         }
         out.u32(0)?;
         Ok(out.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    proptest::proptest! {
+        #[test]
+        fn address_book_request_decoders_are_bounded(data in proptest::collection::vec(proptest::prelude::any::<u8>(),0..4096)) {
+            for kind in ["GetProps", "QueryRows", "ResolveNames", "DNToMId",
+                "GetSpecialTable", "QueryColumns", "GetPropList", "UpdateStat",
+                "CompareMIds", "SeekEntries", "ResortRestriction", "GetMatches", "GetTemplateInfo"] {
+                let _ = prepare(kind, &data);
+            }
+            for kind in ["GetAddressBookUrl", "GetMailboxUrl"] {
+                let _ = super::super::referrals::prepare(kind, &data);
+            }
+        }
     }
 }

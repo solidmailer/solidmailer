@@ -11,6 +11,7 @@ mod progress;
 mod properties;
 mod read_flags;
 mod recipients;
+mod referrals;
 mod rop;
 mod rpc;
 mod senders;

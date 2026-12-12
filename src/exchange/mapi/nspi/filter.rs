@@ -298,7 +298,7 @@ fn column(tag: u32) -> Option<Column> {
         0x3003 | 0x8c36 => (Expression::Dn, Kind::Text, false),
         0x800f => (Expression::Sql("proxy.value"), Kind::Text, true),
         0x0ffe => (Expression::Sql("6::bigint"), Kind::Number, false),
-        0x3900 | 0x3905 => (Expression::Sql("0::bigint"), Kind::Number, false),
+        0x3900 | 0x3905 | 0x3f08 => (Expression::Sql("0::bigint"), Kind::Number, false),
         0xfffd | 0x3000 => (
             Expression::Sql(
                 "CASE WHEN u.nspi_id>2147483647 THEN u.nspi_id-4294967296 ELSE u.nspi_id END",

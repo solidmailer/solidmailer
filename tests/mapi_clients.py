@@ -99,11 +99,34 @@ def run(port, fixture, tls):
     assert response.status == 200
     discovery.close()
     dn = document.find(f".//{{{result_ns}}}LegacyDN").text
-    paths = []
+    paths, published = [], []
     for name in ("MailStore", "AddressBook"):
-        url = urlsplit(document.find(f".//{{{result_ns}}}{name}/{{{result_ns}}}ExternalUrl").text)
+        published.append(document.find(f".//{{{result_ns}}}{name}/{{{result_ns}}}ExternalUrl").text)
+        url = urlsplit(published[-1])
         paths.append(url.path + "?" + url.query)
     mail, address_book = Client(paths[0]), Client(paths[1])
+    server_dn = document.find(f".//{{{result_ns}}}ServerDN").text
+    database_dn = document.find(f".//{{{result_ns}}}MdbDN").text
+
+    def referral(kind, name, expected, error=0, **options):
+        payload = struct.pack("<I", 0xffffffff) + (name + "\0").encode("utf-16le") + b"\0" * 4
+        code, result = address_book.call(kind, payload, **options)
+        assert code == 0 and struct.unpack_from("<II", result) == (0, error)
+        assert result[-4:] == b"\0" * 4 and result[8:-4].decode("utf-16le") == expected + "\0"
+
+    # Referrals work before Bind, with authentication but no context allocation.
+    referral("GetAddressBookUrl", dn, published[1])
+    referral("GetAddressBookUrl", "", published[1])
+    referral("GetAddressBookUrl", dn.upper(), published[1], cookie="MapiContext=unknown")
+    referral("GetMailboxUrl", server_dn, published[0])
+    referral("GetMailboxUrl", database_dn.upper(), published[0])
+    referral("GetMailboxUrl", "/o=solidMailer/ou=Servers/cn=Configuration/cn=Servers/cn=" + urlsplit(published[0]).hostname, published[0])
+    for kind in ("GetAddressBookUrl", "GetMailboxUrl"):
+        referral(kind, "https://attacker.invalid/redirect", "", error=0x8004010f)
+        referral(kind, "/o=other/ou=other/cn=Configuration/cn=Servers/cn=other", "", error=0x8004010f)
+        assert address_book.call(kind, b"\0" * 4 + b"\0\0" + b"\0" * 4, authenticate=False)[0] == 401
+        assert address_book.call(kind, b"\0" * 5)[0] == 12
+    assert address_book.cookie is None and address_book.call("PING")[0] == 13
     connect = dn.encode("ascii") + b"\0" + struct.pack("<5I", 0, 1252, 1033, 1033, 0)
     code, body = mail.call("Connect", connect)
     assert code == 0 and struct.unpack_from("<5I", body) == (0, 0, 300000, 3, 1000)
@@ -119,9 +142,19 @@ def run(port, fixture, tls):
     assert code == 0 and len(bound) == 28 and struct.unpack_from("<II", bound) == (0, 0)
     book_guid = uuid.UUID(bytes_le=bound[8:24])
     assert book_guid.int != 0
+    before_referral = address_book.cookie
+    referral("GetAddressBookUrl", dn, published[1])
+    referral("GetMailboxUrl", server_dn, published[0])
+    assert address_book.cookie == before_referral and address_book.call("PING")[0] == 0
+    assert address_book.call("GetAddressBookUrl", b"\0" * 5)[0] == 12
+    assert address_book.call("PING")[0] == 0
+    assert mail.call("GetAddressBookUrl", b"\0" * 4 + (dn + "\0").encode("utf-16le") + b"\0" * 4)[0] == 5
+    assert mail.call("PING")[0] == 0
     assert address_book.call("PING", cookie=mail.cookie)[0] == 11
     import nspi_clients
     directory = nspi_clients.run(address_book, fixture, book_guid)
+    referral("GetAddressBookUrl", directory["alice_entry"][28:-1].decode("ascii"), "", error=0x8004010f)
+    assert address_book.call("PING")[0] == 0
     assert address_book.call("Unbind", b"\0" * 8)[0] == 0
     assert address_book.call("PING")[0] == 10
     logon = b"\xfe\0\0\1" + struct.pack("<IIH", 0, 0, len(dn) + 1) + dn.encode("ascii") + b"\0"
