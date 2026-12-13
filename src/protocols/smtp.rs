@@ -1,7 +1,7 @@
 use crate::{
+    auth::Principal,
     config,
     core::{App, CoreError},
-    model::User,
     net::{Wire, sasl_plain},
     tls::TlsManager,
 };
@@ -24,7 +24,7 @@ pub async fn connection(
     wire.write(format!("220 {} ESMTP solidMailer\r\n", settings.hostname))
         .await?;
     let mut greeting = String::new();
-    let mut sender: Option<User> = None;
+    let mut sender: Option<Principal> = None;
     let mut envelope: Option<String> = None;
     let mut recipients = Vec::new();
     let mut authentication_failures = 0;
@@ -32,8 +32,9 @@ pub async fn connection(
     loop {
         let line = wire.text_line(512).await?;
         if let Some(user) = &sender {
-            if crate::db::user(&app.pool, user.id).await?.is_none() {
-                wire.write("421 4.7.0 Account unavailable\r\n").await?;
+            if !user.valid(&app.pool).await? {
+                wire.write("421 4.7.0 Authentication is no longer valid\r\n")
+                    .await?;
                 break;
             }
         }
@@ -125,7 +126,7 @@ pub async fn connection(
                 let authenticated = match credentials {
                     Ok((name, password)) => {
                         match app
-                            .authenticate_from(&name, &password, wire.peer.ip())
+                            .authenticate_session_from(&name, &password, wire.peer.ip())
                             .await
                         {
                             Ok(user) => user,
@@ -197,7 +198,7 @@ pub async fn connection(
                             continue;
                         }
                         if let Some(user) = &sender {
-                            if address.is_empty() || !app.can_send_as(user, &address).await? {
+                            if address.is_empty() || !app.can_send_as(&user.user, &address).await? {
                                 wire.write("553 5.7.1 Sender address is not authorized\r\n")
                                     .await?;
                                 continue;
@@ -279,6 +280,15 @@ pub async fn connection(
                     }
                     raw.extend_from_slice(&line);
                 }
+                // DATA can remain open after its credential is revoked. Do
+                // not turn a previously authorized upload into a queued send.
+                if let Some(principal) = &sender {
+                    if !principal.valid(&app.pool).await? {
+                        wire.write("421 4.7.0 Authentication is no longer valid\r\n")
+                            .await?;
+                        break;
+                    }
+                }
                 let identifier = uuid::Uuid::new_v4();
                 let trace = format!(
                     "Received: from {} ({}) by {} with {} id {}; {}\r\n",
@@ -302,7 +312,7 @@ pub async fn connection(
                         envelope.as_deref().unwrap_or_default(),
                         &recipients,
                         traced,
-                        sender.as_ref(),
+                        sender.as_ref().map(|principal| &principal.user),
                     )
                     .await;
                 match result {

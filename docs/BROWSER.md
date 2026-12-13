@@ -27,6 +27,14 @@ never written to browser storage. Generated app credentials appear once and are
 cleared when their dialog closes. Server-side authorization remains authoritative
 for every API call; administrator views are also hidden from ordinary users.
 
+Existing SMTP, IMAP and POP3 sessions recheck their login credential before each
+command. Revocation closes that session; a password reset also invalidates human
+password sessions and all application credentials. Pending POP3 deletions are
+discarded, and SMTP checks again after DATA before accepting the message. IMAP
+IDLE checks on mailbox notifications and its 30-second poll, with the credential
+and mailbox view checked together before sending updates. Other valid credentials
+continue working when one application credential is revoked.
+
 Message strings are escaped by React. Formatted messages pass through DOMPurify
 and an opaque-origin sandboxed iframe, with scripts, forms, embeds, meta redirects
 and unsafe links removed. The frame cannot read the parent panel. Its content

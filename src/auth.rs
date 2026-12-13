@@ -1,8 +1,65 @@
+use crate::model::User;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+/// A live mail session retains a fingerprint of the verifier used at login,
+/// never the password or application secret. No serialization or Debug output.
+pub(crate) struct Principal {
+    pub user: User,
+    credential: Option<Uuid>,
+    fingerprint: String,
+}
+impl Principal {
+    pub fn password(user: User, hash: &str) -> Self {
+        Self {
+            user,
+            credential: None,
+            fingerprint: digest(hash),
+        }
+    }
+    pub fn application(user: User, credential: Uuid, hash: &str) -> Self {
+        Self {
+            user,
+            credential: Some(credential),
+            fingerprint: digest(hash),
+        }
+    }
+    pub async fn valid(&self, pool: &sqlx::PgPool) -> Result<bool> {
+        let current: Option<String> = if let Some(credential) = self.credential {
+            sqlx::query_scalar("SELECT p.secret_hash FROM app_passwords p JOIN users u ON u.id=p.owner_id WHERE u.id=$1 AND u.active AND p.id=$2")
+                .bind(self.user.id).bind(credential).fetch_optional(pool).await?
+        } else {
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1 AND active")
+                .bind(self.user.id)
+                .fetch_optional(pool)
+                .await?
+        };
+        Ok(current.is_some_and(|hash| verify_token(&hash, &self.fingerprint)))
+    }
+    /// The caller holds its active owner lock and releases the transaction
+    /// before writing a network response. Lock this verifier during capture.
+    pub async fn valid_locked(&self, connection: &mut sqlx::PgConnection) -> Result<bool> {
+        let current: Option<String> = if let Some(credential) = self.credential {
+            sqlx::query_scalar(
+                "SELECT secret_hash FROM app_passwords WHERE owner_id=$1 AND id=$2 FOR SHARE",
+            )
+            .bind(self.user.id)
+            .bind(credential)
+            .fetch_optional(connection)
+            .await?
+        } else {
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1 AND active FOR SHARE")
+                .bind(self.user.id)
+                .fetch_optional(connection)
+                .await?
+        };
+        Ok(current.is_some_and(|hash| verify_token(&hash, &self.fingerprint)))
+    }
+}
 static PASSWORD_WORK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
 

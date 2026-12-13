@@ -3,9 +3,9 @@ mod search;
 mod syntax;
 
 use crate::{
+    auth::Principal,
     core::{self, App, CoreError},
-    db,
-    model::{Mailbox, User},
+    model::Mailbox,
     net::{Wire, sasl_plain},
     tls::TlsManager,
 };
@@ -49,7 +49,7 @@ struct Selected {
 }
 
 struct Session {
-    user: Option<User>,
+    authentication: Option<Principal>,
     selected: Option<Selected>,
     failures: u8,
 }
@@ -65,12 +65,12 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     ))
     .await?;
     let mut session = Session {
-        user: None,
+        authentication: None,
         selected: None,
         failures: 0,
     };
     loop {
-        let command = match syntax::read(&app, &mut wire, session.user.is_some()).await {
+        let command = match syntax::read(&app, &mut wire, session.authentication.is_some()).await {
             Ok(command) => command,
             Err(error) => {
                 tracing::debug!(error=%error,"IMAP command stream ended");
@@ -84,15 +84,13 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
         let tag = text(arguments.first())?;
         let name = text(arguments.get(1))?.to_ascii_uppercase();
         let args = &arguments[2..];
-        if let Some(user) = &session.user {
-            if db::user(&app.pool, user.id).await?.is_none() {
-                wire.write("* BYE Account is no longer available\r\n")
-                    .await?;
+        if let Some(principal) = &session.authentication {
+            if !authorized(&app, &mut wire, principal).await? {
                 break;
             }
         }
         match name.as_str() {
-            "STARTTLS" if session.user.is_none() && !wire.secure && args.is_empty() => {
+            "STARTTLS" if session.authentication.is_none() && !wire.secure && args.is_empty() => {
                 wire.write(format!("{tag} OK Begin TLS\r\n")).await?;
                 drop(command);
                 wire = wire.upgrade(tls.server_config(false).await).await?;
@@ -107,7 +105,8 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
         }
         let result = execute(&app, &mut wire, &mut session, &name, args).await;
         match result {
-            Ok(code) => {
+            Ok(None) => break,
+            Ok(Some(code)) => {
                 wire.write(format!("{tag} OK {code}{name} completed\r\n"))
                     .await?
             }
@@ -164,16 +163,16 @@ async fn execute(
     session: &mut Session,
     name: &str,
     args: &[Arg],
-) -> Result<String> {
+) -> Result<Option<String>> {
     match name {
         "CAPABILITY" => {
             ensure!(args.is_empty(), "unexpected arguments");
             wire.write(format!(
                 "* CAPABILITY {}\r\n",
-                capabilities(app, wire, session.user.is_some())
+                capabilities(app, wire, session.authentication.is_some())
             ))
             .await?;
-            return Ok(String::new());
+            return Ok(Some(String::new()));
         }
         "NOOP" | "CHECK" => {
             ensure!(args.is_empty(), "unexpected arguments");
@@ -181,20 +180,25 @@ async fn execute(
                 refresh(
                     app,
                     wire,
-                    session.user.as_ref().context("missing user")?.id,
+                    session
+                        .authentication
+                        .as_ref()
+                        .context("missing user")?
+                        .user
+                        .id,
                     selected,
                 )
                 .await?;
             }
-            return Ok(String::new());
+            return Ok(Some(String::new()));
         }
         "ID" => {
             wire.write("* ID (\"name\" \"solidMailer\" \"version\" \"0.0.1\")\r\n")
                 .await?;
-            return Ok(String::new());
+            return Ok(Some(String::new()));
         }
         "LOGIN" | "AUTHENTICATE" => {
-            ensure!(session.user.is_none(), CoreError::Forbidden);
+            ensure!(session.authentication.is_none(), CoreError::Forbidden);
             ensure!(
                 wire.auth_allowed(app.config.allow_insecure_auth_on_loopback),
                 CoreError::Forbidden
@@ -223,19 +227,25 @@ async fn execute(
                 sasl_plain(&response)?
             };
             let user = app
-                .authenticate_from(&username, &password, wire.peer.ip())
+                .authenticate_session_from(&username, &password, wire.peer.ip())
                 .await?;
             if user.is_none() {
                 session.failures += 1;
                 return Err(CoreError::Unauthorized.into());
             }
-            session.user = user;
-            return Ok(format!("[CAPABILITY {}] ", capabilities(app, wire, true)));
+            session.authentication = user;
+            return Ok(Some(format!(
+                "[CAPABILITY {}] ",
+                capabilities(app, wire, true)
+            )));
         }
         _ => {}
     }
-    let user = session.user.as_ref().ok_or(CoreError::Unauthorized)?;
-    let owner = user.id;
+    let principal = session
+        .authentication
+        .as_ref()
+        .ok_or(CoreError::Unauthorized)?;
+    let owner = principal.user.id;
     match name {
         "NAMESPACE" => {
             ensure!(args.is_empty(), "unexpected arguments");
@@ -373,10 +383,10 @@ async fn execute(
                 entries,
                 budget,
             });
-            return Ok(format!(
+            return Ok(Some(format!(
                 "[{}] ",
                 if read_only { "READ-ONLY" } else { "READ-WRITE" }
-            ));
+            )));
         }
         "STATUS" => {
             ensure!(
@@ -446,7 +456,7 @@ async fn execute(
             let (_, uid) = app
                 .append_with_date(owner, mailbox.id, raw.clone(), flags, received)
                 .await?;
-            return Ok(format!("[APPENDUID {} {uid}] ", mailbox.uid_validity));
+            return Ok(Some(format!("[APPENDUID {} {uid}] ", mailbox.uid_validity)));
         }
         "UNSELECT" | "CLOSE" => {
             ensure!(args.is_empty(), "unexpected arguments");
@@ -549,7 +559,7 @@ async fn execute(
                         refresh(app, wire, owner, selected).await?;
                     }
                     if !mapped.is_empty() {
-                        return Ok(format!(
+                        return Ok(Some(format!(
                             "[COPYUID {} {} {}] ",
                             target.uid_validity,
                             mapped
@@ -562,7 +572,7 @@ async fn execute(
                                 .map(|v| v.1.to_string())
                                 .collect::<Vec<_>>()
                                 .join(",")
-                        ));
+                        )));
                     }
                 }
                 "EXPUNGE" => {
@@ -579,13 +589,15 @@ async fn execute(
                 }
                 "IDLE" if !uid => {
                     ensure!(args.is_empty(), "unexpected arguments");
-                    idle(app, wire, owner, selected).await?;
+                    if !idle(app, wire, principal, selected).await? {
+                        return Ok(None);
+                    }
                 }
                 _ => bail!("unsupported command"),
             }
         }
     }
-    Ok(String::new())
+    Ok(Some(String::new()))
 }
 
 fn special_use(role: &str) -> Option<&'static str> {
@@ -608,9 +620,25 @@ fn decode_name(arg: Option<&Arg>) -> Result<String> {
 }
 
 async fn snapshot(app: &App, owner: Uuid, mailbox: Uuid, read_only: bool) -> Result<Vec<Record>> {
+    snapshot_authenticated(app, owner, mailbox, read_only, None).await
+}
+
+async fn snapshot_authenticated(
+    app: &App,
+    owner: Uuid,
+    mailbox: Uuid,
+    read_only: bool,
+    principal: Option<&Principal>,
+) -> Result<Vec<Record>> {
     let _transfer = app.transfer_slots.acquire().await?;
     let mut tx = app.pool.begin().await?;
     core::lock_owner(&mut tx, owner).await?;
+    if let Some(principal) = principal {
+        ensure!(
+            principal.user.id == owner && principal.valid_locked(&mut tx).await?,
+            CoreError::Unauthorized
+        );
+    }
     let entries:Vec<Record>=sqlx::query_as("SELECT m.id,mm.uid,mm.flags,m.size,m.received_at,m.received_offset,mm.recent,true present FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001")
         .bind(mailbox).bind(owner).fetch_all(&mut *tx).await?;
     ensure!(
@@ -629,7 +657,18 @@ async fn snapshot(app: &App, owner: Uuid, mailbox: Uuid, read_only: bool) -> Res
 
 async fn refresh(app: &App, wire: &mut Wire, owner: Uuid, selected: &mut Selected) -> Result<()> {
     app.mailbox(owner, selected.mailbox.id).await?;
-    let mut entries = snapshot(app, owner, selected.mailbox.id, selected.read_only).await?;
+    let entries = snapshot(app, owner, selected.mailbox.id, selected.read_only).await?;
+    refresh_entries(app, wire, selected, entries, None).await?;
+    Ok(())
+}
+
+async fn refresh_entries(
+    app: &App,
+    wire: &mut Wire,
+    selected: &mut Selected,
+    mut entries: Vec<Record>,
+    principal: Option<&Principal>,
+) -> Result<bool> {
     let needed = entries.len().max(1);
     if needed > selected.budget.num_permits() {
         let extra = app
@@ -638,12 +677,13 @@ async fn refresh(app: &App, wire: &mut Wire, owner: Uuid, selected: &mut Selecte
             .try_acquire_many_owned((needed - selected.budget.num_permits()) as u32)
             .map_err(|_| CoreError::RateLimited)?;
         selected.budget.merge(extra);
-    } else if needed < selected.budget.num_permits() {
-        drop(
-            selected
-                .budget
-                .split(selected.budget.num_permits() - needed),
-        );
+    }
+    // Retain row admission during the final credential query and all output.
+    // A shrinking refresh still owns its old rows until they are replaced.
+    if let Some(principal) = principal {
+        if !authorized(app, wire, principal).await? {
+            return Ok(false);
+        }
     }
     let old: HashMap<_, _> = selected
         .entries
@@ -676,7 +716,14 @@ async fn refresh(app: &App, wire: &mut Wire, owner: Uuid, selected: &mut Selecte
         wire.write(format!("* {recent} RECENT\r\n")).await?;
     }
     selected.entries = entries;
-    Ok(())
+    if needed < selected.budget.num_permits() {
+        drop(
+            selected
+                .budget
+                .split(selected.budget.num_permits() - needed),
+        );
+    }
+    Ok(true)
 }
 
 /// Refresh flags without renumbering sequences. RFC 3501 forbids unsolicited
@@ -1010,23 +1057,75 @@ async fn expunge(app: &App, owner: Uuid, selected: &Selected, set: Option<&str>)
     Ok(())
 }
 
-async fn idle(app: &App, wire: &mut Wire, owner: Uuid, selected: &mut Selected) -> Result<()> {
+async fn authorized(app: &App, wire: &mut Wire, principal: &Principal) -> Result<bool> {
+    if principal.valid(&app.pool).await? {
+        return Ok(true);
+    }
+    wire.write("* BYE Authentication is no longer valid\r\n")
+        .await?;
+    Ok(false)
+}
+
+async fn refresh_idle(
+    app: &App,
+    wire: &mut Wire,
+    principal: &Principal,
+    selected: &mut Selected,
+) -> Result<bool> {
+    if !authorized(app, wire, principal).await? {
+        return Ok(false);
+    }
+    let captured = async {
+        app.mailbox(principal.user.id, selected.mailbox.id).await?;
+        snapshot_authenticated(
+            app,
+            principal.user.id,
+            selected.mailbox.id,
+            selected.read_only,
+            Some(principal),
+        )
+        .await
+    }
+    .await;
+    match captured {
+        Ok(entries) => refresh_entries(app, wire, selected, entries, Some(principal)).await,
+        Err(error) => {
+            // Deactivation may reject the owner lock, and revocation may reject
+            // the verifier lock. Close the session rather than completing IDLE.
+            if !authorized(app, wire, principal).await? {
+                return Ok(false);
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn idle(
+    app: &App,
+    wire: &mut Wire,
+    principal: &Principal,
+    selected: &mut Selected,
+) -> Result<bool> {
+    let owner = principal.user.id;
     let mut changes = app.changes.subscribe();
-    refresh(app, wire, owner, selected).await?;
+    if !refresh_idle(app, wire, principal, selected).await? {
+        return Ok(false);
+    }
     wire.write("+ Idling\r\n").await?;
     let mut keepalive = tokio::time::interval(Duration::from_secs(29 * 60));
     keepalive.tick().await;
     let mut polling = tokio::time::interval(Duration::from_secs(30));
+    polling.tick().await;
     let mut line = Vec::new();
     loop {
         tokio::select! {
             result=async {(&mut wire.reader).take((1025-line.len()) as u64).read_until(b'\n',&mut line).await}=>{
                 let count=result?;ensure!(count>0&&line.len()<=1024,"IDLE client disconnected or line too large");
-                if line.ends_with(b"\n"){ensure!(line==b"DONE\r\n"||line==b"done\r\n"||line==b"DONE\n", "expected DONE");return Ok(())}
+                if line.ends_with(b"\n"){ensure!(line==b"DONE\r\n"||line==b"done\r\n"||line==b"DONE\n", "expected DONE");return authorized(app,wire,principal).await}
             }
-            event=changes.recv()=>{if event.is_err()||event.is_ok_and(|event|event.owner==owner){refresh(app,wire,owner,selected).await?;}}
-            _=polling.tick()=>{refresh(app,wire,owner,selected).await?;}
-            _=keepalive.tick()=>{wire.write("* OK Still idling\r\n").await?;}
+            event=changes.recv()=>{if (event.is_err()||event.is_ok_and(|event|event.owner==owner))&&!refresh_idle(app,wire,principal,selected).await?{return Ok(false)}}
+            _=polling.tick()=>{if !refresh_idle(app,wire,principal,selected).await?{return Ok(false)}}
+            _=keepalive.tick()=>{if !authorized(app,wire,principal).await?{return Ok(false)}wire.write("* OK Still idling\r\n").await?;}
         }
     }
 }

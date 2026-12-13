@@ -11,6 +11,9 @@ use uuid::Uuid;
 #[path = "support/native_http.rs"]
 mod native_http;
 
+#[path = "support/credential_sessions.rs"]
+mod credential_sessions;
+
 struct Fixture {
     app: Arc<App>,
     database: String,

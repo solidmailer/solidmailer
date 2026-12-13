@@ -306,14 +306,32 @@ impl App {
         password: &str,
         peer: std::net::IpAddr,
     ) -> Result<Option<User>> {
+        Ok(self
+            .authenticate_session_from(address, password, peer)
+            .await?
+            .map(|principal| principal.user))
+    }
+    pub(crate) async fn authenticate_session_from(
+        &self,
+        address: &str,
+        password: &str,
+        peer: std::net::IpAddr,
+    ) -> Result<Option<auth::Principal>> {
         ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
-        let result = self.authenticate_inner(address, password).await;
-        if matches!(result, Ok(None)) {
+        let result = match self.authenticate_inner(address, password).await? {
+            Some(principal) if principal.valid(&self.pool).await? => Some(principal),
+            _ => None,
+        };
+        if result.is_none() {
             self.auth_rate.failed(peer);
         }
-        result
+        Ok(result)
     }
-    async fn authenticate_inner(&self, address: &str, password: &str) -> Result<Option<User>> {
+    async fn authenticate_inner(
+        &self,
+        address: &str,
+        password: &str,
+    ) -> Result<Option<auth::Principal>> {
         if address.len() > 254 || password.len() > 1024 {
             return Ok(None);
         }
@@ -350,11 +368,14 @@ impl App {
             };
             let verified = auth::verify_token(
                 password,
-                &hash.unwrap_or_else(|| auth::digest(&self.dummy_password)),
+                hash.as_deref()
+                    .unwrap_or(&auth::digest(&self.dummy_password)),
             );
             if verified {
-                if let Some(owner) = owner {
-                    return db::user(&self.pool, owner).await;
+                if let (Some(owner), Some(credential), Some(hash)) = (owner, credential, hash) {
+                    return Ok(db::user(&self.pool, owner)
+                        .await?
+                        .map(|user| auth::Principal::application(user, credential, &hash)));
                 }
             }
             return Ok(None);
@@ -367,7 +388,7 @@ impl App {
             .as_ref()
             .map(|r| r.get::<String, _>("password_hash"))
             .unwrap_or_else(|| self.dummy_password.clone());
-        let verified = auth::verify_password(password.to_string(), stored).await;
+        let verified = auth::verify_password(password.to_string(), stored.clone()).await;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -376,7 +397,9 @@ impl App {
             return Ok(None);
         }
         if verified {
-            return db::user(&self.pool, id).await;
+            return Ok(db::user(&self.pool, id)
+                .await?
+                .map(|user| auth::Principal::password(user, &stored)));
         }
         Ok(None)
     }

@@ -1,6 +1,6 @@
 use crate::{
+    auth::Principal,
     core::App,
-    model::User,
     net::{Wire, sasl_plain},
     tls::TlsManager,
 };
@@ -27,7 +27,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     }
     wire.write("+OK solidMailer POP3 ready\r\n").await?;
     let mut username = String::new();
-    let mut account: Option<User> = None;
+    let mut account: Option<Principal> = None;
     let mut guard = None;
     let mut _snapshot_budget = None;
     let mut mailbox = Uuid::nil();
@@ -37,8 +37,9 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     loop {
         let line = wire.text_line(2048).await?;
         if let Some(user) = &account {
-            if crate::db::user(&app.pool, user.id).await?.is_none() {
-                wire.write("-ERR [AUTH] Account unavailable\r\n").await?;
+            if !user.valid(&app.pool).await? {
+                wire.write("-ERR [AUTH] Authentication is no longer valid\r\n")
+                    .await?;
                 break;
             }
         }
@@ -97,7 +98,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                 };
                 let user = match credentials {
                     Ok((name, password)) => match app
-                        .authenticate_from(&name, &password, wire.peer.ip())
+                        .authenticate_session_from(&name, &password, wire.peer.ip())
                         .await
                     {
                         Ok(user) => user,
@@ -109,7 +110,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                     },
                     Err(_) => None,
                 };
-                let Some(user) = user else {
+                let Some(principal) = user else {
                     failures += 1;
                     wire.write("-ERR [AUTH] Invalid credentials\r\n").await?;
                     if failures >= 5 {
@@ -117,6 +118,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                     }
                     continue;
                 };
+                let user = &principal.user;
                 let acquired = {
                     let mut locks = app
                         .maildrop_locks
@@ -160,7 +162,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                 }
                 wire.write(format!("+OK {} messages\r\n", entries.len()))
                     .await?;
-                account = Some(user);
+                account = Some(principal);
             }
             "QUIT" => {
                 if let Some(user) = &account {
@@ -168,7 +170,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                         .iter()
                         .filter_map(|index| entries.get(*index).map(|entry| entry.0))
                         .collect();
-                    if let Err(error) = app.unlink(user.id, mailbox, &ids).await {
+                    if let Err(error) = app.unlink(user.user.id, mailbox, &ids).await {
                         tracing::error!(error=%error,"POP3 deletion commit failed");
                         wire.write(
                             "-ERR [SYS/TEMP] Cannot commit deletions; messages preserved\r\n",
@@ -260,7 +262,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                 let _transfer = app.transfer_slots.acquire().await?;
                 let raw = match app
                     .raw_message(
-                        account.as_ref().context("missing account")?.id,
+                        account.as_ref().context("missing account")?.user.id,
                         entries[index].0,
                     )
                     .await
