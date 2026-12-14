@@ -98,7 +98,7 @@ jobs:
           cargo test --locked --manifest-path vendor/mail-parser/Cargo.toml --lib
       - name: Verify published license notices
         run: |
-          cargo fetch --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          cargo fetch --locked
           cargo install cargo-about --version 0.9.3 --locked --features cli
           cargo about generate --offline --locked --all-features --fail --format json --output-file "$RUNNER_TEMP/licenses.json"
           python3 scripts/generate-notices.py "$RUNNER_TEMP/licenses.json"
