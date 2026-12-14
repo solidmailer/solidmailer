@@ -218,6 +218,7 @@ pub async fn start(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                     Err(_) => break,
                 }
             }
+            let count = events.len() as u64;
             let dropped = app.logging.dropped.swap(0, Ordering::Relaxed);
             if dropped > 0 {
                 events.push(Event {
@@ -227,10 +228,11 @@ pub async fn start(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                     fields: json!({"count":dropped}),
                 });
             }
-            let count = events.len() as u64;
             // A failed log write must not recursively generate more log writes.
             if app.persist_logs(events).await.is_err() {
-                app.logging.dropped.fetch_add(count, Ordering::Relaxed);
+                app.logging
+                    .dropped
+                    .fetch_add(dropped.saturating_add(count), Ordering::Relaxed);
             }
             if let Ok(policies)=sqlx::query_as("SELECT category,enabled,min_level,retention_days FROM log_policy ORDER BY category").fetch_all(&app.pool).await
                 && let Ok(mut current)=app.logging.policies.write() { *current=policies; }
@@ -365,5 +367,9 @@ mod tests {
                 && !entry.fields.to_string().contains("password")
         );
         assert!(receiver.try_recv().is_err());
+        for _ in 0..11 {
+            capture.record("system", 20, "Bounded capture event", json!({}));
+        }
+        assert_eq!(capture.dropped.load(Ordering::Relaxed), 1);
     }
 }

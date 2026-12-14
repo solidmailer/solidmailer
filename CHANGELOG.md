@@ -8,7 +8,8 @@
   per-domain Cloudflare DNS previews, and automatic addition of missing mail
   records while preserving existing records and reporting conflicts.
 - Add an administration log viewer with category, severity and retention controls,
-  pagination, automatic expiry, and configurable event-count and storage budgets.
+  pagination, automatic expiry, configurable event-count and storage budgets, and
+  dropped-event accounting during capture overload or storage outages.
 - Configure hourly console-log rotation and cron scheduling on new OpenRC installations.
 - Move account settings from the main left navigation to the profile badge above
   the logout button.
