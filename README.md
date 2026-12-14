@@ -69,9 +69,9 @@ checksums and the installation script. Signing keys remain outside the repositor
 
 Dependency and runtime attributions are included in `THIRD-PARTY-NOTICES.txt` and
 every release archive. Regenerate Rust notices using cargo-about 0.9.3 with
-`about.toml`, then run `scripts/generate-notices.py` with its JSON report and the
-pinned toolchain. The browser build generates its own dependency notices, which
-are included in the combined release notices.
+`about.toml` and `--all-features`, then run `scripts/generate-notices.py` with its
+JSON report and the pinned toolchain. The browser build generates its own
+dependency notices, which are included in the combined release notices.
 CI also audits Rust and browser dependencies. See the dated
 [dependency review](docs/DEPENDENCIES.md) for fixes and tracked maintenance findings.
 

@@ -158,13 +158,12 @@ async fn listen(
 }
 
 pub async fn serve_http(stream: BoxConnection, router: Router, transport: Transport) -> Result<()> {
-    let authentication =
-        cfg!(feature = "exchange").then(|| Arc::new(crate::exchange::Connection::default()));
+    #[cfg(feature = "exchange")]
+    let authentication = Arc::new(crate::exchange::Connection::default());
     let service = service_fn(move |mut request: Request<Incoming>| {
         request.extensions_mut().insert(transport);
-        if let Some(authentication) = &authentication {
-            request.extensions_mut().insert(authentication.clone());
-        }
+        #[cfg(feature = "exchange")]
+        request.extensions_mut().insert(authentication.clone());
         let router = router.clone();
         async move { router.oneshot(request.map(Body::new)).await }
     });
@@ -228,7 +227,7 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;
-            crate::exchange::collect(&app).await?;
+            app.collect_exchange_state().await?;
             sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.collect_blobs().await?;

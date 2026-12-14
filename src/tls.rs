@@ -34,7 +34,10 @@ struct ActiveConfig {
 fn active_config(certificate: &[u8], key: &[u8]) -> Result<ActiveConfig> {
     Ok(ActiveConfig {
         configuration: Arc::new(make_config(certificate, key)?),
+        #[cfg(feature = "exchange")]
         channel_binding: certificate_binding(certificate)?,
+        #[cfg(not(feature = "exchange"))]
+        channel_binding: None,
     })
 }
 
@@ -353,6 +356,7 @@ fn make_config(certificate: &[u8], key: &[u8]) -> Result<rustls::ServerConfig> {
         .with_single_cert(certs, key)?)
 }
 
+#[cfg(feature = "exchange")]
 fn certificate_binding(pem: &[u8]) -> Result<Option<[u8; 16]>> {
     use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
     use x509_parser::signature_algorithm::SignatureAlgorithm;

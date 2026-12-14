@@ -206,14 +206,10 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
 
 pub fn router(state: HttpState) -> Router {
     let limit = state.app.config.max_message_bytes.div_ceil(3) * 4 + 1024 * 1024;
-    let exchange = if cfg!(feature = "exchange") {
-        crate::exchange::routes(state.clone())
-    } else {
-        Router::new()
-    };
-    Router::new()
-        .merge(crate::web::routes())
-        .merge(exchange)
+    let router = crate::web::routes();
+    #[cfg(feature = "exchange")]
+    let router = router.merge(crate::exchange::routes(state.clone()));
+    router
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))

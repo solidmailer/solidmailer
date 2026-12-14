@@ -8,6 +8,7 @@ pub mod dav;
 pub mod db;
 pub mod delivery;
 mod delivery_store;
+#[cfg(feature = "exchange")]
 pub mod exchange;
 pub mod http;
 pub mod jmap;
