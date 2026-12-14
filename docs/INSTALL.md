@@ -69,6 +69,8 @@ Run `sudo solidmailer doctor` to check the published records and TLS.
 | Direct IP setup, management and webmail | 8443 |
 | ACME HTTP challenge and redirect | 80 |
 
+Choose allowed source IPs and outbound rules using the [firewall guide](FIREWALL.md).
+
 The CLI and installer use a local health listener on `127.0.0.1:8080`. Mail
 clients can use generated application credentials from the browser panel.
 The JMAP session URL is `https://mail.example.com/.well-known/jmap`. CalDAV and
