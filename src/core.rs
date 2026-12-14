@@ -78,6 +78,9 @@ pub struct App {
     pub response_bytes: Arc<Semaphore>,
     dummy_password: String,
     pub(crate) credential_key: crate::credentials::Key,
+    pub(crate) external_api_slots: Semaphore,
+    pub(crate) dns_check_slots: Semaphore,
+    pub(crate) logging: Arc<crate::logging::Capture>,
 }
 
 impl App {
@@ -102,16 +105,24 @@ impl App {
         )
         .fetch_optional(&pool)
         .await?;
+        let integration_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM external_integrations)")
+                .fetch_one(&pool)
+                .await?;
         let credential_key = if let Some((owner, credential, encrypted)) = verifier {
             let key = crate::credentials::Key::existing(&config.data_dir)?;
             let mut secret = key.open_secret(owner, credential, &encrypted)
                 .context("Application credential key does not match the database; restore the matching key and database backup")?;
             secret.fill(0);
             key
+        } else if integration_exists {
+            crate::credentials::Key::existing(&config.data_dir)?
         } else {
             crate::credentials::Key::open(&config.data_dir)?
         };
         let (changes, _) = broadcast::channel(1024);
+        crate::integrations::validate_key(&mut database_lease, Some(&credential_key)).await?;
+        let logging = crate::logging::Capture::load(&pool).await?;
         let app = Arc::new(Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
             #[cfg(feature = "exchange")]
@@ -138,6 +149,9 @@ impl App {
             response_bytes: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             dummy_password: auth::hash_password(auth::token()).await?,
             credential_key,
+            external_api_slots: Semaphore::new(1),
+            dns_check_slots: Semaphore::new(2),
+            logging,
             maildrop_locks: Mutex::new(HashSet::new()),
         });
         app.ensure_bootstrap().await?;
@@ -332,6 +346,16 @@ impl App {
         if result.is_none() {
             self.auth_rate.failed(peer);
         }
+        self.logging.record(
+            "authentication",
+            if result.is_some() { 20 } else { 30 },
+            if result.is_some() {
+                "Credential accepted"
+            } else {
+                "Credential rejected"
+            },
+            serde_json::json!({"peer":peer.to_string()}),
+        );
         Ok(result)
     }
     async fn authenticate_inner(

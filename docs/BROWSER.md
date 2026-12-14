@@ -1,5 +1,8 @@
 # Browser application
 
+See [administration tools](ADMINISTRATION.md) for the unreleased DNS checks,
+Cloudflare connection, log controls, protocol information and profile navigation.
+
 The TypeScript and React client in `web/` builds with Vite. Its HTML, JavaScript,
 stylesheet and icon are embedded into the Rust server. There is no separate
 frontend service, CDN, runtime package manager or external font dependency.

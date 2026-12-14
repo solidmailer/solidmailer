@@ -36,6 +36,7 @@ enum Protocol {
 }
 
 pub async fn run(app: Arc<App>) -> Result<()> {
+    let _logs = crate::logging::Guard(crate::logging::start(app.clone()).await);
     let manager = TlsManager::open(&app.config).await?;
     let state = HttpState {
         app: app.clone(),

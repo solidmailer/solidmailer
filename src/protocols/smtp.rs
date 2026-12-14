@@ -317,6 +317,7 @@ pub async fn connection(
                     .await;
                 match result {
                     Ok(_) => {
+                        tracing::info!("SMTP message accepted into durable storage");
                         wire.write(format!("250 2.0.0 Message accepted as {identifier}\r\n"))
                             .await?
                     }

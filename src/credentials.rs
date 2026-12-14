@@ -17,6 +17,43 @@ use uuid::Uuid;
 
 pub(crate) struct Key(Aes256Gcm, zeroize::Zeroizing<[u8; 32]>);
 impl Key {
+    pub fn seal_integration(&self, secret: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            !secret.is_empty() && secret.len() <= 4096,
+            "Invalid integration token length"
+        );
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let encrypted = self
+            .0
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: secret,
+                    aad: b"solidmailer.integration.cloudflare.v1",
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("Cannot protect integration token"))?;
+        Ok([nonce.as_slice(), encrypted.as_slice()].concat())
+    }
+
+    pub fn open_integration(&self, stored: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        ensure!(
+            (29..=4124).contains(&stored.len()),
+            "Invalid encrypted integration token"
+        );
+        let secret = self
+            .0
+            .decrypt(
+                &Nonce::from(<[u8; 12]>::try_from(&stored[..12])?),
+                Payload {
+                    msg: &stored[12..],
+                    aad: b"solidmailer.integration.cloudflare.v1",
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("Integration token key does not match the database"))?;
+        Ok(zeroize::Zeroizing::new(secret))
+    }
     pub fn open(data: &Path) -> Result<Self> {
         Self::load(data, true)
     }
@@ -264,5 +301,30 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
         assert!(Key::open(directory.path()).is_err());
+    }
+    #[test]
+    fn integration_tokens_require_the_matching_key_and_authenticated_ciphertext() {
+        let key = Key::from_bytes(&[7; 32]).unwrap();
+        let encrypted = key
+            .seal_integration(b"opaque-cloudflare-test-token")
+            .unwrap();
+        assert_eq!(
+            &**key.open_integration(&encrypted).unwrap(),
+            b"opaque-cloudflare-test-token"
+        );
+        assert_ne!(
+            encrypted,
+            key.seal_integration(b"opaque-cloudflare-test-token")
+                .unwrap()
+        );
+        assert!(
+            Key::from_bytes(&[8; 32])
+                .unwrap()
+                .open_integration(&encrypted)
+                .is_err()
+        );
+        let mut tampered = encrypted;
+        tampered[15] ^= 1;
+        assert!(key.open_integration(&tampered).is_err());
     }
 }

@@ -53,6 +53,8 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         let mut secret = key.open_secret(owner, id, &encrypted)?;
         secret.fill(0);
     }
+    let integration_key = crate::credentials::Key::existing(&config.data_dir).ok();
+    crate::integrations::validate_key(&mut tx, integration_key.as_ref()).await?;
     let previous: i64 = sqlx::query_scalar("SELECT greatest(COALESCE((SELECT max(uid_validity) FROM mailboxes),0),(SELECT last_value FROM mailboxes_uid_validity_seq))")
         .fetch_one(&mut *tx).await?;
     let second = chrono::Utc::now().timestamp();

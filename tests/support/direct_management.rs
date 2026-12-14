@@ -252,6 +252,33 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
             200
         );
     }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let response = client
+                .get(format!("{management}/api/admin/logs?category=system"))
+                .header("Cookie", format!("{cookie}; {gate_cookie}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let events: Vec<Value> = response.json().await.unwrap();
+            if events.iter().any(|e| {
+                e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("listener ready"))
+            }) {
+                assert!(
+                    !serde_json::to_string(&events)
+                        .unwrap()
+                        .contains("correct listener gate password")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("running server did not persist its tracing events");
     server.kill().await.unwrap();
     fixture.close().await;
 }

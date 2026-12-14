@@ -21,6 +21,9 @@ mod direct_management;
 #[path = "support/management_access.rs"]
 mod management_access;
 
+#[path = "support/administration.rs"]
+mod administration;
+
 struct Fixture {
     app: Arc<App>,
     database: String,

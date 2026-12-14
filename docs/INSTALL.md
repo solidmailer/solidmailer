@@ -90,6 +90,8 @@ setting is absent.
 For planned optional administration password controls, see
 [management access](MANAGEMENT-ACCESS.md). That page marks the feature as
 unreleased until a release containing it is published.
+The [administration guide](ADMINISTRATION.md) describes the additional unreleased
+DNS, Cloudflare, logging and protocol tools.
 
 ```sh
 sudo solidmailer update --check

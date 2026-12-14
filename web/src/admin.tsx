@@ -4,6 +4,9 @@ import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from '
 import { AdminUsers } from './admin-users';
 import { AdminAliases, AdminDomains } from './admin-domains';
 import { ManagementAccess } from './admin-access';
+import { CloudflareConnection } from './admin-integrations';
+import { AdminLogs } from './admin-logs';
+import { AdminProtocols } from './admin-protocols';
 interface Settings {
   hostname: string;
   primary_domain: string;
@@ -39,6 +42,8 @@ const navigation = [
   ['aliases', 'link', 'Aliases'],
   ['queue', 'send', 'Delivery queue'],
   ['security', 'shield', 'Security'],
+  ['protocols', 'link', 'Protocols'],
+  ['logs', 'archive', 'Logs'],
   ['updates', 'refresh', 'Updates'],
 ];
 export function Admin({
@@ -82,6 +87,10 @@ export function Admin({
           <AdminAliases notify={notify} />
         ) : section === 'queue' ? (
           <Queue notify={notify} />
+        ) : section === 'logs' ? (
+          <AdminLogs notify={notify} />
+        ) : section === 'protocols' ? (
+          <AdminProtocols />
         ) : section === 'security' ? (
           data.data && (
             <Security
@@ -124,13 +133,19 @@ export function Admin({
         ) : data.loading && !data.data ? (
           <Loading />
         ) : (
-          data.data && <OverviewPanel data={data.data} />
+          data.data && <OverviewPanel data={data.data} notify={notify} />
         )}
       </div>
     </section>
   );
 }
-function OverviewPanel({ data }: { data: Overview }) {
+function OverviewPanel({
+  data,
+  notify,
+}: {
+  data: Overview;
+  notify: (message: string, error?: boolean) => void;
+}) {
   return (
     <>
       <div className="section-heading">
@@ -204,6 +219,7 @@ function OverviewPanel({ data }: { data: Overview }) {
           </a>
         </section>
       </div>
+      <CloudflareConnection notify={notify} />
     </>
   );
 }

@@ -263,6 +263,7 @@ pub async fn create(config: &Config, _config_path: &Path, output: &Path) -> Resu
             .context("Backup application credential key does not match its database snapshot")?;
         secret.fill(0);
     }
+    crate::integrations::validate_key(&mut transaction, credential_key.as_ref()).await?;
     sqlx::query("ROLLBACK TO SAVEPOINT solidmailer_backup_files")
         .execute(&mut *transaction)
         .await?;

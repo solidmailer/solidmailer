@@ -113,6 +113,16 @@ case "$sm_family" in
 esac
 openssl version | python3 -I -c 'import sys; v=sys.stdin.read().split(); assert len(v)>1 and v[0]=="OpenSSL" and int(v[1].split(".")[0])>=3, "OpenSSL 3 or newer is required"'
 
+if [ "$sm_manager" = openrc ]; then
+    case "$sm_family" in
+        apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends logrotate cron ;;
+        rpm|fedora) dnf install -y logrotate cronie ;;
+        alpine) apk add --no-cache logrotate ;;
+        arch) pacman -S --needed --noconfirm logrotate cronie ;;
+        suse) zypper --non-interactive install logrotate cron ;;
+    esac
+fi
+
 # Check conflicts before provisioning a database or installing any mail service.
 python3 -I - <<'PY'
 import socket
@@ -443,6 +453,37 @@ depend() { need net; after postgresql; }
 RC
     chmod 755 /etc/init.d/solidmailer
     install -d -o root -g root -m 750 /var/log/solidmailer
+    install -d -o root -g root -m 755 /etc/logrotate.d
+    cat > /etc/logrotate.d/solidmailer <<'ROTATE'
+/var/log/solidmailer/server.log {
+    size 4M
+    rotate 3
+    nodateext
+    maxage 14
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
+ROTATE
+    chmod 644 /etc/logrotate.d/solidmailer
+    if [ -d /etc/periodic/hourly ]; then sm_log_cron=/etc/periodic/hourly
+    else sm_log_cron=/etc/cron.hourly; install -d -o root -g root -m 755 "$sm_log_cron"; fi
+    cat > "$sm_log_cron/solidmailer-logrotate" <<'ROTATE_JOB'
+#!/bin/sh
+exec /usr/sbin/logrotate /etc/logrotate.d/solidmailer
+ROTATE_JOB
+    chmod 755 "$sm_log_cron/solidmailer-logrotate"
+    for sm_cron_service in crond cron; do
+        if rc-service --exists "$sm_cron_service"; then
+            rc-update add "$sm_cron_service" default
+            if [ "$sm_start" = yes ]; then
+                rc-service "$sm_cron_service" status >/dev/null 2>&1 || rc-service "$sm_cron_service" start
+            fi
+            break
+        fi
+    done
     setcap cap_net_bind_service=ep "$sm_root/releases/v$sm_version/solidmailer"
     rc-update add solidmailer default
     if [ "$sm_start" = yes ]; then rc-service solidmailer start; fi

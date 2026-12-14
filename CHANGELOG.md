@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Add per-domain public DNS diagnostics for MX, SPF, DKIM, DMARC, server addresses
+  and reverse DNS, with configurable expected public VPS addresses.
+- Add Cloudflare API connections to the overview, encrypted token storage,
+  per-domain Cloudflare DNS previews, and automatic addition of missing mail
+  records while preserving existing records and reporting conflicts.
+- Add an administration log viewer with category, severity and retention controls,
+  pagination, automatic expiry, and configurable event-count and storage budgets.
+- Configure hourly console-log rotation and cron scheduling on new OpenRC installations.
+- Move account settings from the main left navigation to the profile badge above
+  the logout button.
+- Add a Protocols administration page with configured ports, TLS modes, discovery
+  URLs and client connection guidance.
+
 - Add an optional separate management password, disabled by default, configurable in
   Administration → Security → Management access and through the local
   `solidmailer management-access` CLI. The `/admin/` portal and administration API

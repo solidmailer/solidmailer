@@ -4,6 +4,7 @@ import path from 'node:path';
 import { chromium, expect } from '@playwright/test';
 import { verifySessionRaces } from './session.mjs';
 import { verifyManagementAccess } from './management-access.mjs';
+import { verifyAdministration } from './administration.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
@@ -310,7 +311,7 @@ try {
   // Fixture imports bypass the UI's bounded request queue. Leave the mail
   // view and finish its reads before preparing another message, so seeding
   // cannot race the reader and folder refresh for JSON admission.
-  await page.getByRole('link', { name: 'Account', exact: true }).click();
+  await page.getByRole('link', { name: 'Account settings', exact: true }).click();
   await expect(
     page.getByRole('heading', { name: 'Make yourself at home.', exact: true }),
   ).toBeVisible();
@@ -425,6 +426,7 @@ try {
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   assert.equal(errors.length, 0, errors.join('\n'));
   await verifySessionRaces(browser, base, fixture, artifacts);
+  await verifyAdministration(browser, base, fixture, artifacts);
   await verifyManagementAccess(browser, base, fixture, artifacts);
   console.log(
     'Browser setup, administration, draft, delivery, attachment, isolation, hostile HTML, tracking and mobile checks passed.',

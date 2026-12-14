@@ -159,15 +159,16 @@ function App() {
                   <span>Admin</span>
                 </a>
               )}
-              <a href="/#settings" className={page === 'settings' ? 'active' : ''}>
-                <Icon name="settings" size={23} />
-                <span>Account</span>
-              </a>
             </nav>
             <div className="rail-bottom">
-              <span className="avatar" title={user.email}>
+              <a
+                className="avatar"
+                href="/#settings"
+                title={user.email}
+                aria-label="Account settings"
+              >
                 {(user.display_name || user.email).slice(0, 1).toUpperCase()}
-              </span>
+              </a>
               <button
                 className="icon-button"
                 aria-label="Sign out"

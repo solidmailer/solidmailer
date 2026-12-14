@@ -8,11 +8,14 @@ pub mod dav;
 pub mod db;
 pub mod delivery;
 mod delivery_store;
+pub mod dns;
 #[cfg(feature = "exchange")]
 pub mod exchange;
 pub mod http;
+pub mod integrations;
 pub mod jmap;
 pub mod limits;
+pub mod logging;
 pub mod mail;
 mod mail_index;
 mod mailbox_store;

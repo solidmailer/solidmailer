@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { api } from './api';
 import type { User } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Modal, Notice, text, useLoad } from './ui';
+import { DnsIdentity } from './admin-integrations';
+import { DomainDnsCheck } from './admin-domain-check';
 export interface Domain {
   name: string;
   active: boolean;
@@ -18,6 +20,8 @@ export function AdminDomains({
   const [epoch, setEpoch] = useState(0);
   const [adding, setAdding] = useState(false);
   const [dns, setDns] = useState<Domain>();
+  const [check, setCheck] = useState<{ domain: string; cloudflare: boolean }>();
+  const [identity, setIdentity] = useState(false);
   const domains = useLoad(() => api<Domain[]>('/api/admin/domains'), [epoch]);
   return (
     <>
@@ -26,10 +30,15 @@ export function AdminDomains({
           <h1>Domains</h1>
           <p>Your mail domains and their signing records.</p>
         </div>
-        <button className="button primary" onClick={() => setAdding(true)}>
-          <Icon name="plus" size={17} />
-          Add domain
-        </button>
+        <div className="form-actions">
+          <button className="button" onClick={() => setIdentity(true)}>
+            DNS settings
+          </button>
+          <button className="button primary" onClick={() => setAdding(true)}>
+            <Icon name="plus" size={17} />
+            Add domain
+          </button>
+        </div>
       </div>
       {domains.error && <Notice error>{domains.error}</Notice>}
       {domains.loading ? (
@@ -50,9 +59,40 @@ export function AdminDomains({
                 View DNS records
                 <Icon name="chevron" size={16} />
               </button>
+              <button
+                className="button"
+                onClick={() => setCheck({ domain: domain.name, cloudflare: false })}
+              >
+                Check DNS
+              </button>
+              <button
+                className="button"
+                onClick={() => setCheck({ domain: domain.name, cloudflare: true })}
+              >
+                Check Cloudflare
+              </button>
             </section>
           ))}
         </div>
+      )}
+      {identity && (
+        <Modal title="DNS settings" close={() => setIdentity(false)}>
+          <DnsIdentity
+            saved={() => {
+              setIdentity(false);
+              notify('DNS settings saved.');
+            }}
+          />
+        </Modal>
+      )}
+      {check && (
+        <Modal
+          title={`${check.cloudflare ? 'Cloudflare' : 'DNS check'} for ${check.domain}`}
+          wide
+          close={() => setCheck(undefined)}
+        >
+          <DomainDnsCheck domain={check.domain} cloudflare={check.cloudflare} notify={notify} />
+        </Modal>
       )}
       {adding && (
         <Modal title="Add mail domain" close={() => setAdding(false)}>

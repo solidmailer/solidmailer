@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tracing_subscriber::prelude::*;
 
 #[derive(Parser)]
 #[command(
@@ -158,12 +159,20 @@ struct Inputs {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "solidmailer=info".into()),
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stderr)
+                .with_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "solidmailer=info".into()),
+                ),
         )
-        .with_writer(io::stderr)
+        .with(solidmailer::logging::CaptureLayer.with_filter(
+            tracing_subscriber::filter::filter_fn(|metadata| {
+                metadata.target().starts_with("solidmailer::")
+            }),
+        ))
         .init();
     let cli = Cli::parse();
     let mut inputs = Inputs::default();

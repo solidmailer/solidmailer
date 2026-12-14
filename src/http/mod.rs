@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
+mod administration;
 mod management_access;
 
 #[derive(Clone)]
@@ -231,6 +232,30 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/credentials/{id}", delete(delete_credential))
         .route("/api/admin/overview", get(overview))
         .route(
+            "/api/admin/dns-identity",
+            get(administration::dns_identity).put(administration::set_dns_identity),
+        )
+        .route(
+            "/api/admin/domains/{domain}/dns-check",
+            post(administration::check_dns),
+        )
+        .route(
+            "/api/admin/integrations/cloudflare",
+            get(administration::cloudflare)
+                .put(administration::connect_cloudflare)
+                .delete(administration::disconnect_cloudflare),
+        )
+        .route(
+            "/api/admin/domains/{domain}/cloudflare",
+            get(administration::cloudflare_plan).post(administration::apply_cloudflare),
+        )
+        .route("/api/admin/logs", get(administration::logs))
+        .route(
+            "/api/admin/logs/settings",
+            get(administration::log_settings).put(administration::set_log_settings),
+        )
+        .route("/api/admin/protocols", get(administration::protocols))
+        .route(
             "/api/admin/management-access",
             get(management_access::status)
                 .put(management_access::update)
@@ -250,6 +275,10 @@ pub fn router(state: HttpState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             management_access::browser_access,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            administration::record_request,
         ))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -328,10 +357,15 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
 
 async fn request_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let maximum = if matches!(
-        path,
-        "/api/login" | "/api/setup" | "/api/admin/management-access"
-    ) {
+    let maximum = if path.starts_with("/api/admin/integrations/")
+        || matches!(
+            path,
+            "/api/login"
+                | "/api/setup"
+                | "/api/admin/management-access"
+                | "/api/admin/logs/settings"
+                | "/api/admin/dns-identity"
+        ) {
         16 * 1024
     } else if path.starts_with("/mapi/") {
         256 * 1024
