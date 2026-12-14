@@ -8,6 +8,9 @@ description = "A Rust mail and collaboration server with an integrated administr
 repository = "https://github.com/solidmailer/solidmailer"
 homepage = "https://solidmailer.dev"
 
+[features]
+exchange = []
+
 [dependencies]
 anyhow = "1"
 aho-corasick = "1.1"

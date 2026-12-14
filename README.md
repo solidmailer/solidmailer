@@ -3,21 +3,18 @@
 An open-source Rust mail and collaboration server, with PostgreSQL storage, an
 operator CLI, an administration panel and integrated webmail.
 
-**Development status:** v0.0.1 is under construction. No official release has been
-published. The installation and update tools are being tested with private test
-assets. The complete protocol scope and prepublication review remain release gates.
-
-The v0.0.1 scope includes native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV,
-plus Exchange compatibility through EWS, ActiveSync and MAPI over HTTP. Protocol
-names here describe the release goal; see [the roadmap](docs/ROADMAP.md) for the
-implementation and interoperability gates.
+Version 0.0.1 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
+Exchange interoperability is planned for a later release. The experimental
+Exchange endpoints are available in source builds with `--features exchange`.
+See the [roadmap](docs/ROADMAP.md) for release acceptance checks.
 
 The `solidmailer` binary provides both the server and its management CLI. The web
-panel calls the same Rust management core used by the CLI. Production deployment
-will use a dedicated service account and a versioned installation under
+panel calls the same Rust management core used by the CLI. The installer uses a
+dedicated service account and a versioned installation under
 `/opt/solidmailer`, with configuration in `/etc/solidmailer`, private runtime data
 in `/var/lib/solidmailer`, and PostgreSQL for durable messages and account state.
 
+The [installation guide](docs/INSTALL.md) covers a fresh VPS, DNS and updates.
 The installer detects the Linux distribution and CPU architecture, provisions
 dependencies, verifies signed release assets and installs a systemd or OpenRC
 service. Identity, domains, the first administrator, DKIM records and automatic TLS
@@ -63,19 +60,12 @@ See [backups](docs/BACKUPS.md) for snapshot behavior and restore requirements.
 Chromium exercises first-run setup, account administration, webmail, attachments,
 cross-account authorization, hostile HTML isolation and mobile navigation.
 See [browser development](docs/BROWSER.md) for its testing and rendering policy.
-The independent Exchange clients check NTLMv2, native EWS mailbox operations and
-ActiveSync mail, folders, attachments, retries, follow-up metadata and push;
-they also exercise MAPI mailbox logon, store/folder properties, paging, message
-and attachment edits, binary streams, native submission, rollback and cancellation.
-Address-book checks cover NSPI discovery, paging, Unicode properties, name
-resolution and reconnects.
-See [Exchange development status](docs/EXCHANGE.md) for the remaining
-client gates.
+The [Exchange development notes](docs/EXCHANGE.md) describe the experimental
+protocols and their separate test suite.
 
-Release packaging uses `scripts/package-release.py`. Official Linux binaries must
-be static for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Publication
-will include archives, `manifest.json`, its detached signature, checksums and the
-installation script. Signing keys remain outside the repository.
+Release packaging uses `scripts/package-release.py`. The Linux release includes
+static x86-64 and ARM64 archives, `manifest.json`, its detached signature,
+checksums and the installation script. Signing keys remain outside the repository.
 
 Dependency and runtime attributions are included in `THIRD-PARTY-NOTICES.txt` and
 every release archive. Regenerate Rust notices using cargo-about 0.9.3 with

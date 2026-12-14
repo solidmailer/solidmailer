@@ -1,7 +1,9 @@
 # Exchange development status
 
-Exchange interoperability remains a release gate. No Outlook-compatible release
-has been published. An Autodiscover response is insufficient to establish this.
+Exchange interoperability is planned for a later release. Developers can enable
+the experimental endpoints with `cargo build --features exchange` and run the
+additional cases with `cargo test --features exchange --test core -- --ignored`
+against a disposable PostgreSQL database.
 
 Native HTTPS Autodiscover and NTLMv2 authentication pass an independent pyspnego
 client test. NTLM requires a generated application credential; human passwords

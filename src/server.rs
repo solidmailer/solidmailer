@@ -158,10 +158,13 @@ async fn listen(
 }
 
 pub async fn serve_http(stream: BoxConnection, router: Router, transport: Transport) -> Result<()> {
-    let authentication = Arc::new(crate::exchange::Connection::default());
+    let authentication =
+        cfg!(feature = "exchange").then(|| Arc::new(crate::exchange::Connection::default()));
     let service = service_fn(move |mut request: Request<Incoming>| {
         request.extensions_mut().insert(transport);
-        request.extensions_mut().insert(authentication.clone());
+        if let Some(authentication) = &authentication {
+            request.extensions_mut().insert(authentication.clone());
+        }
         let router = router.clone();
         async move { router.oneshot(request.map(Body::new)).await }
     });

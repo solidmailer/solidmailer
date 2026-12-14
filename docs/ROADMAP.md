@@ -1,7 +1,7 @@
 # v0.0.1 release gates
 
-The first release includes the complete protocol roadmap. A working endpoint or
-an advertised capability alone does not establish client compatibility.
+The first release covers native mail and DAV protocols, the browser panel,
+and the installation and update tools.
 
 | Area | Work and acceptance checks |
 | --- | --- |
@@ -13,7 +13,6 @@ an advertised capability alone does not establish client compatibility.
 | CalDAV | Principal/calendar discovery, event/task storage, conditional writes, recurrence/time-range queries, multiget and sync |
 | CardDAV | Address-book discovery, vCard storage, conditional writes, queries, multiget and sync |
 | WebDAV | Collections, file reads/writes, properties, copy/move, preconditions, authorization and change tracking |
-| Exchange | Autodiscover, EWS, ActiveSync and MAPI/HTTP with real operations, automated protocol tests and a classic Outlook check |
 | Administration | First-run browser setup, domains, addresses, users, roles, queues, certificates, DNS records and diagnostics |
 | Webmail | Reading and composing mail, attachments, folders, search, safe message rendering and client preferences |
 | Deployment | One installer, explicit OS support matrix, dedicated service account, service hardening, fresh-VPS tests |
@@ -29,10 +28,9 @@ thread reads, state changes, event streams and account isolation. JMAP submissio
 also passes local/queued delivery, independent SMTP outcome, source-deletion,
 sender/recipient authorization and Sent-folder follow-up checks. The embedded web
 panel and webmail pass real Chromium desktop/mobile workflows and message-rendering
-security checks. Exchange NTLMv2, Autodiscover, initial EWS mailbox/synchronization
-operations and ActiveSync mail/folder/attachment/push operations pass independent
-HTTPS checks; see [Exchange status](EXCHANGE.md). Exchange calendar/contact paths,
-additional ActiveSync semantics, MAPI/HTTP, the classic Outlook check and the
-complete prepublication review remain pending.
-A support matrix with exact tested clients and known limits will accompany the
-reviewed release.
+security checks. The release includes an installation support matrix and known
+protocol limits.
+
+Exchange is planned for a later release. Its compatibility targets include
+Autodiscover, EWS, ActiveSync, and MAPI over HTTP, with a classic Outlook check.
+See [Exchange development status](EXCHANGE.md).

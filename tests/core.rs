@@ -8,6 +8,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[cfg(feature = "exchange")]
 #[path = "support/native_http.rs"]
 mod native_http;
 
@@ -739,6 +740,7 @@ async fn derived_index_backfill_rescans_late_lower_ids_without_changing_mail_ide
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies aggregate MAPI cancellation and context recovery"]
 async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidated() {
@@ -1968,6 +1970,7 @@ async fn mapi_batches_have_a_total_deadline_and_abandoned_contexts_are_invalidat
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the independent Python NTLM client"]
 async fn exchange_discovery_and_ntlm_work_with_an_independent_client() {
@@ -2100,6 +2103,7 @@ async fn native_sync_versions_survive_read_changes_parent_moves_and_journal_prun
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies native directory result bounds over real TLS"]
 async fn nspi_search_limits_return_complete_tables_or_errors_without_truncating() {
@@ -2259,6 +2263,7 @@ async fn nspi_search_limits_return_complete_tables_or_errors_without_truncating(
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies persistent NSPI directory identities"]
 async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_accounts() {
@@ -2334,88 +2339,103 @@ async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the independent Python Exchange clients"]
 async fn exchange_reads_and_sync_work_with_one_runtime_connection() {
     exchange_clients(1).await;
 }
 
+#[cfg(feature = "exchange")]
 async fn exchange_clients(connections: u32) {
     exchange_clients_mode(connections, "all").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies native notifications over actual TLS with one runtime connection"]
 async fn native_notifications_preserve_ids_scope_and_separate_wait_admission() {
     exchange_clients_mode(1, "notifications").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies live MAPI refresh against a fully reserved snapshot budget"]
 async fn live_mapi_tables_reuse_their_reservations_and_recover_after_growth_is_denied() {
     exchange_clients_mode(1, "table-budget").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies PCL and stable read-state versions through native MIME saves"]
 async fn native_sync_properties_and_mime_saves_preserve_read_state_identity() {
     exchange_clients_mode(1, "sync-state").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; independently decodes native FastTransfer through actual TLS"]
 async fn native_fast_transfer_preserves_atoms_full_values_and_subobject_filters() {
     exchange_clients_mode(1, "fast-transfer").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies lazy native message-list transfer under file admission"]
 async fn native_fast_transfer_sequences_are_lazy_ordered_and_recover_individual_failures() {
     exchange_clients_mode(1, "fx-sequence").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies real hierarchy ICS and frozen checkpoint state over TLS"]
 async fn native_hierarchy_synchronization_tracks_parents_deletions_and_frozen_state() {
     exchange_clients_mode(1, "hierarchy-sync").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; independently decodes native contents changes over actual TLS"]
 async fn native_contents_synchronization_preserves_delivered_versions_and_read_scope() {
     exchange_clients_mode(1, "contents-sync").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; independently imports native folder history and subtree moves over TLS"]
 async fn native_folder_imports_preserve_ids_history_and_atomic_parent_changes() {
     exchange_clients_mode(1, "folder-uploads").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies contiguous native client ID reservations against concurrent server writes"]
 async fn native_client_id_reservations_cannot_overlap_server_changes_or_failed_work() {
     exchange_clients_mode(4, "replica-ids").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies durable per-folder unused ID ranges and private upload races over TLS"]
 async fn native_unused_ids_are_scoped_durable_and_cannot_resurrect_through_open_uploads() {
     exchange_clients_mode(1, "replica-holes").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies atomic native hard deletes, shared labels and pending-upload fences over TLS"]
 async fn native_hard_deletes_preserve_other_labels_and_reject_partial_batches() {
     exchange_clients_mode(1, "hard-deletes").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies atomic native hierarchy hard deletes and shared mail through independent TLS clients"]
 async fn native_hierarchy_hard_deletes_preserve_scope_defaults_and_shared_mail() {
     exchange_clients_mode(1, "hierarchy-deletes").await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies native moves, shared-label collisions and newer-client warnings over TLS"]
 async fn native_message_moves_preserve_versions_and_destination_collisions() {
@@ -2518,12 +2538,14 @@ async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; verifies upload collector read changes and frozen checkpoints over actual TLS"]
 async fn native_upload_collectors_preserve_read_state_and_private_message_imports() {
     exchange_clients_mode(1, "collector-read").await;
 }
 
+#[cfg(feature = "exchange")]
 async fn exchange_clients_mode(connections: u32, mode: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("solidmailer::exchange=debug")
@@ -3669,6 +3691,20 @@ async fn http_enforces_tls_origins_roles_and_private_credentials() {
         app: fixture.app.clone(),
         tls,
     });
+    #[cfg(not(feature = "exchange"))]
+    for (method, path) in [
+        ("POST", "/autodiscover/autodiscover.xml"),
+        ("POST", "/Autodiscover/Autodiscover.xml"),
+        ("POST", "/EWS/Exchange.asmx"),
+        ("OPTIONS", "/Microsoft-Server-ActiveSync"),
+        ("POST", "/mapi/emsmdb/"),
+        ("POST", "/mapi/nspi/"),
+    ] {
+        let (status, headers, _) =
+            http_request(&router, method, path, None, None, json!(null), true).await;
+        assert_eq!(status, 404, "unexpected route {path} in the release build");
+        assert!(!headers.contains_key("www-authenticate"));
+    }
     assert_eq!(
         http_request(&router, "GET", "/api/me", None, None, json!(null), true)
             .await
@@ -4576,6 +4612,11 @@ async fn recovery_protocol_probe(
     ))
     .arg(port.to_string())
     .arg(mode)
+    .arg(if cfg!(feature = "exchange") {
+        "exchange"
+    } else {
+        "standard"
+    })
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
@@ -5514,6 +5555,7 @@ async fn dav_http_works_with_an_independent_https_xml_client() {
     fixture.close().await;
 }
 
+#[cfg(feature = "exchange")]
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn native_contexts_reject_a_rotated_replica_namespace() {

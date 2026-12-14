@@ -10,9 +10,11 @@ import xml.etree.ElementTree as ET
 from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
 
-from pyactivesync._wbxml import WBXMLReader, WBXMLWriter, find, text_of, wtag
-
 port, mode = int(sys.argv[1]), sys.argv[2]
+assert sys.argv[3] in ("standard", "exchange")
+exchange = sys.argv[3] == "exchange"
+if exchange:
+    from pyactivesync._wbxml import WBXMLReader, WBXMLWriter, find, text_of, wtag
 fixture = json.load(sys.stdin)
 old = fixture.get("state", {})
 tls = ssl._create_unverified_context()  # Ephemeral, local-only test certificate.
@@ -118,6 +120,17 @@ propfind = b'<d:propfind xmlns:d="DAV:"><d:prop><d:sync-token/></d:prop></d:prop
 status, data, _ = request("PROPFIND", path, propfind, {"Depth": "0", "Content-Type": "application/xml"})
 assert status == 207, (status, data[:300])
 dav = ET.fromstring(data).find(".//{DAV:}sync-token").text
+if mode == "verify":
+    assert jmap("Email/changes", {"sinceState": old["jmap"]}) == ["error", {"type": "cannotCalculateChanges"}]
+    assert jmap("Email/set", {"ifInState": old["jmap"], "update": {}}) == ["error", {"type": "stateMismatch"}]
+    assert jmap("Email/changes", {"sinceState": email["state"]})[0] == "Email/changes"
+    report = ('<d:sync-collection xmlns:d="DAV:"><d:sync-token>' + escape(old["dav"]) +
+              '</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>')
+    status, data, _ = request("REPORT", path, report.encode(), {"Content-Type": "application/xml"})
+    assert status == 403 and ET.fromstring(data).find("{DAV:}valid-sync-token") is not None, (status, data[:400])
+if not exchange:
+    print(json.dumps({"verified": True} if mode == "verify" else {"jmap": email["state"], "dav": dav}))
+    sys.exit(0)
 folder = '<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="inbox"/></m:FolderIds>'
 folder_id = ews("GetFolder", folder).find(".//t:FolderId", NS).attrib
 sync_request = ('<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>'
@@ -164,13 +177,6 @@ if mode == "verify":
     assert entry.hex() != old["entry"] and message_keys[0].hex() != old["message_entry"]
     assert folder_id["Id"] == old["folder"]["Id"] and folder_id["ChangeKey"] != old["folder"]["ChangeKey"]
     assert item_id["Id"] == old["item"]["Id"] and item_id["ChangeKey"] != old["item"]["ChangeKey"]
-    assert jmap("Email/changes", {"sinceState": old["jmap"]}) == ["error", {"type": "cannotCalculateChanges"}]
-    assert jmap("Email/set", {"ifInState": old["jmap"], "update": {}}) == ["error", {"type": "stateMismatch"}]
-    assert jmap("Email/changes", {"sinceState": email["state"]})[0] == "Email/changes"
-    report = ('<d:sync-collection xmlns:d="DAV:"><d:sync-token>' + escape(old["dav"]) +
-              '</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>')
-    status, data, _ = request("REPORT", path, report.encode(), {"Content-Type": "application/xml"})
-    assert status == 403 and ET.fromstring(data).find("{DAV:}valid-sync-token") is not None, (status, data[:400])
     ews("SyncFolderItems", sync_request + '<m:SyncState>' + old["ews"] + '</m:SyncState>', "ErrorInvalidSyncStateData")
     def identifier(value, tag):
         return f'<t:{tag} Id={quoteattr(value["Id"])} ChangeKey={quoteattr(value["ChangeKey"])}/>'

@@ -72,6 +72,24 @@ esac
 if [ -d /run/systemd/system ]; then sm_manager=systemd
 elif [ -d /run/openrc ]; then sm_manager=openrc
 else fail 'A running systemd or OpenRC service manager is required'; fi
+if [ "$sm_manager" = systemd ]; then
+    [ "$(systemctl show -p LoadState --value solidmailer.service)" = not-found ] || fail 'A solidmailer.service unit already exists'
+elif [ -e /etc/init.d/solidmailer ] || [ -L /etc/init.d/solidmailer ]; then
+    fail 'A solidmailer OpenRC service already exists'
+fi
+case "$sm_family" in
+    apt)
+        case "${VERSION_CODENAME:-}" in jammy|noble|resolute|bookworm|trixie|forky|sid) : ;; *) fail 'This Debian/Ubuntu release is not supported by PGDG' ;; esac ;;
+    rpm)
+        sm_os_major=${VERSION_ID%%.*}
+        case "$sm_os_major" in 9|10) : ;; *) fail 'PGDG setup requires Enterprise Linux 9 or 10' ;; esac ;;
+    fedora) [ "$sm_arch" = x86_64 ] || fail 'The Fedora installer currently requires x86_64 PGDG packages' ;;
+    arch)
+        # Use the package index for the installed system. Refreshing only the
+        # index can install libraries incompatible with the rolling base OS.
+        sm_arch_pg=$(LC_ALL=C pacman -Si postgresql | awk '$1 == "Version" {print $3; exit}')
+        case "$sm_arch_pg" in 19.*) : ;; *) fail 'The configured repositories must provide PostgreSQL 19 before installing' ;; esac ;;
+esac
 
 mkdir /run/solidmailer-install.lock 2>/dev/null || fail 'Another installer is running (lock: /run/solidmailer-install.lock)'
 sm_locked=yes
@@ -90,7 +108,7 @@ case "$sm_family" in
     apt) apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl openssl python3 gnupg util-linux ;;
     rpm|fedora) dnf install -y ca-certificates curl openssl python3 gnupg2 util-linux shadow-utils ;;
     alpine) apk add --no-cache ca-certificates curl openssl python3 su-exec libcap-utils ;;
-    arch) pacman -Sy --needed --noconfirm ca-certificates curl openssl python util-linux shadow ;;
+    arch) pacman -S --needed --noconfirm ca-certificates curl openssl python util-linux shadow ;;
     suse) zypper --non-interactive install ca-certificates curl openssl python3 util-linux shadow ;;
 esac
 openssl version | python3 -I -c 'import sys; v=sys.stdin.read().split(); assert len(v)>1 and v[0]=="OpenSSL" and int(v[1].split(".")[0])>=3, "OpenSSL 3 or newer is required"'
@@ -115,6 +133,12 @@ if os.statvfs("/var").f_bavail*os.statvfs("/var").f_frsize<2*1024**3:
 PY
 
 fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --max-filesize "$3" --output "$2" "$1"; }
+pgdg_key() {
+    fetch "$1" "$sm_tmp/pgdg.asc" 32768
+    gpg --homedir "$sm_tmp" --batch --show-keys --with-colons "$sm_tmp/pgdg.asc" |
+        awk -F: '$1 == "pub" { primary=1; next } $1 == "fpr" && primary { print $10; primary=0 }' > "$sm_tmp/pgdg.fpr"
+    [ "$(cat "$sm_tmp/pgdg.fpr")" = "$2" ] || fail 'Unexpected PGDG primary signing key'
+}
 if [ -n "$sm_bundle" ]; then
     [ -d "$sm_bundle" ] || fail 'Signed release directory not found'
     cp -- "$sm_bundle/manifest.json" "$sm_tmp/manifest.json"
@@ -216,9 +240,7 @@ chmod 755 "$sm_stage/solidmailer" "$sm_stage"
 # Install a PostgreSQL client on every host and a server only for a local database.
 case "$sm_family" in
     apt)
-        case "${VERSION_CODENAME:-}" in jammy|noble|resolute|stonking|bookworm|trixie|forky|sid) : ;; *) fail 'This Debian/Ubuntu release is not supported by PGDG' ;; esac
-        fetch https://www.postgresql.org/media/keys/ACCC4CF8.asc "$sm_tmp/pgdg.asc" 32768
-        gpg --batch --show-keys --with-colons "$sm_tmp/pgdg.asc" | python3 -I -c 'import sys; assert any(l.startswith("fpr:") and l.split(":")[9]=="B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" for l in sys.stdin),"Unexpected PGDG signing key"'
+        pgdg_key https://www.postgresql.org/media/keys/ACCC4CF8.asc B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
         install -m 644 "$sm_tmp/pgdg.asc" /usr/share/keyrings/solidmailer-pgdg.asc
         sm_deb_arch=$(dpkg --print-architecture)
         cat > /etc/apt/sources.list.d/solidmailer-pgdg.sources <<PGDG
@@ -242,20 +264,36 @@ PGDG
         ;;
     rpm|fedora)
         if [ "$sm_family" = rpm ]; then
-            sm_os_major=${VERSION_ID%%.*}; case "$sm_os_major" in 9|10) : ;; *) fail 'PGDG setup requires Enterprise Linux 9 or 10' ;; esac
             sm_repo="https://download.postgresql.org/pub/repos/yum/reporpms/EL-$sm_os_major-$sm_arch/pgdg-redhat-repo-latest.noarch.rpm"
-        else sm_repo="https://download.postgresql.org/pub/repos/yum/reporpms/F-$VERSION_ID-$sm_arch/pgdg-fedora-repo-latest.noarch.rpm"; fi
-        fetch https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL "$sm_tmp/pgdg-rpm.asc" 32768
-        rpm --import "$sm_tmp/pgdg-rpm.asc"
+            if [ "$sm_arch" = aarch64 ]; then
+                sm_key=PGDG-RPM-GPG-KEY-AARCH64-RHEL
+                sm_fingerprint=B031F89FC983E98262906B6E177B343BB9738825
+            else
+                sm_key=PGDG-RPM-GPG-KEY-RHEL
+                sm_fingerprint=D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20
+            fi
+        else
+            sm_repo="https://download.postgresql.org/pub/repos/yum/reporpms/F-$VERSION_ID-$sm_arch/pgdg-fedora-repo-latest.noarch.rpm"
+            sm_key=PGDG-RPM-GPG-KEY-Fedora
+            sm_fingerprint=D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20
+        fi
+        pgdg_key "https://download.postgresql.org/pub/repos/yum/keys/$sm_key" "$sm_fingerprint"
         fetch "$sm_repo" "$sm_tmp/pgdg-repo.rpm" 1048576
-        rpmkeys --checksig "$sm_tmp/pgdg-repo.rpm" >/dev/null || fail 'PGDG repository RPM signature check failed'
+        rpm --dbpath "$sm_tmp/rpmdb" --initdb
+        rpm --dbpath "$sm_tmp/rpmdb" --import "$sm_tmp/pgdg.asc"
+        LC_ALL=C rpmkeys --dbpath "$sm_tmp/rpmdb" --checksig --verbose "$sm_tmp/pgdg-repo.rpm" > "$sm_tmp/rpmcheck" || fail 'PGDG repository RPM signature check failed'
+        awk '/Signature/ && /: OK$/ { valid=1 } END { exit !valid }' "$sm_tmp/rpmcheck" || fail 'PGDG repository RPM has no verified signature'
+        rpm --import "$sm_tmp/pgdg.asc"
         dnf install -y "$sm_tmp/pgdg-repo.rpm"
         if [ "$sm_family" = rpm ]; then dnf -qy module disable postgresql 2>/dev/null || :; fi
         if [ -z "$sm_database_file" ]; then dnf install -y postgresql19-server postgresql19
         else dnf install -y postgresql19; fi
         sm_pg_bin=/usr/pgsql-19/bin
         if [ -z "$sm_database_file" ]; then
-            [ -e /var/lib/pgsql/19/data/PG_VERSION ] || /usr/pgsql-19/bin/postgresql-19-setup initdb
+            if [ ! -e /var/lib/pgsql/19/data/PG_VERSION ]; then
+                PGSETUP_INITDB_OPTIONS='--auth-local=peer --auth-host=scram-sha-256' \
+                    /usr/pgsql-19/bin/postgresql-19-setup initdb
+            fi
             systemctl enable --now postgresql-19.service
         fi
         sm_pg_port=5432
@@ -312,7 +350,7 @@ env.update(PGHOST=u.hostname or "localhost",PGPORT=str(u.port or 5432),PGUSER=ur
 names={"host":"PGHOST","port":"PGPORT","sslmode":"PGSSLMODE","sslrootcert":"PGSSLROOTCERT","sslcert":"PGSSLCERT","sslkey":"PGSSLKEY","options":"PGOPTIONS"}
 for key,value in urllib.parse.parse_qsl(u.query):
     if key in names: env[names[key]]=value
-r=subprocess.run([sys.argv[1],"-XAt","-v","ON_ERROR_STOP=1","-c","SHOW server_version_num"],env=env,capture_output=True,text=True)
+r=subprocess.run([sys.argv[1],"-XAt","--no-password","-v","ON_ERROR_STOP=1","-c","SHOW server_version_num"],env=env,capture_output=True,text=True,timeout=25)
 if r.returncode: raise SystemExit("Cannot connect to PostgreSQL using the configured database URL")
 print(r.stdout.strip())
 PY
@@ -410,14 +448,18 @@ RC
     if [ "$sm_start" = yes ]; then rc-service solidmailer start; fi
 fi
 
-printf '\nsolidMailer %s installed.\n' "$sm_version"
 if [ "$sm_start" = yes ]; then
     sm_attempt=0
     until curl --fail --silent --max-time 2 http://127.0.0.1:8080/healthz >/dev/null; do
         sm_attempt=$((sm_attempt+1)); [ "$sm_attempt" -lt 30 ] || fail 'Service did not become healthy; inspect its service log'
         sleep 1
     done
-    printf 'Open https://SERVER-IP/ to complete setup. The initial certificate is self-signed.\n'
+fi
+printf '\nsolidMailer %s installed.\n' "$sm_version"
+if [ "$sm_start" = yes ]; then
+    printf 'Complete setup over SSH port forwarding. See docs/INSTALL.md in the solidMailer repository.\n'
+    printf 'Initial HTTPS certificate fingerprint (compare before entering the token):\n'
+    openssl x509 -in /var/lib/solidmailer/tls/current/certificate.pem -noout -sha256 -fingerprint
     printf 'One-time setup token (also available with solidmailer setup-token):\n'
     /usr/local/bin/solidmailer setup-token
 else printf 'Start the solidmailer service, then run: solidmailer setup-token\n'; fi
