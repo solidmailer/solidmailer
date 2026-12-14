@@ -273,11 +273,16 @@ pub async fn update(
         rustix::process::geteuid().is_root(),
         "Run solidmailer update as root"
     );
-    ensure_schema(config).await?;
     let root = Path::new(INSTALL_ROOT);
     check_directory(root)?;
     let _lock = update_lock(root)?;
     let previous = current_version(root)?;
+    check_upgrade(&Version::parse(&previous)?, &release.manifest)?;
+    if previous == release.manifest.version {
+        println!("solidMailer {previous} is already active.");
+        return Ok(());
+    }
+    ensure_schema(config).await?;
     let service = Service::detect()?;
     let temporary = tempfile::Builder::new()
         .prefix(".download-")
