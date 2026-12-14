@@ -18,7 +18,7 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [--version 0.0.1] [--database-url-file /private/file]
+Usage: sh install.sh [--version 0.0.2] [--database-url-file /private/file]
                      [--release-dir /path/to/signed/release] [--no-start]
 
 Installs a verified release, PostgreSQL 19, a private service account, and a
@@ -117,7 +117,7 @@ openssl version | python3 -I -c 'import sys; v=sys.stdin.read().split(); assert 
 python3 -I - <<'PY'
 import socket
 import os
-for port in (25,80,110,143,443,465,587,993,995,8080):
+for port in (25,80,110,143,443,465,587,993,995,8080,8443):
     families=[(socket.AF_INET,"127.0.0.1" if port==8080 else "0.0.0.0")]
     if socket.has_ipv6 and port!=8080: families.append((socket.AF_INET6,"::"))
     for family,host in families:
@@ -457,11 +457,23 @@ if [ "$sm_start" = yes ]; then
 fi
 printf '\nsolidMailer %s installed.\n' "$sm_version"
 if [ "$sm_start" = yes ]; then
-    printf 'Complete setup over SSH port forwarding. See docs/INSTALL.md in the solidMailer repository.\n'
+    sm_address=$(python3 -I - <<'PY'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    try:
+        probe.connect(("192.0.2.1",9))
+        print(probe.getsockname()[0])
+    except OSError:
+        print("YOUR_VPS_IP")
+PY
+)
+    printf 'First-run setup: https://%s:8443/setup\n' "$sm_address"
+    printf 'Webmail and management: https://%s:8443/\n' "$sm_address"
+    printf 'Allow inbound TCP 8443 in your VPS and provider firewalls.\n'
     printf 'Initial HTTPS certificate fingerprint (compare before entering the token):\n'
     openssl x509 -in /var/lib/solidmailer/tls/current/certificate.pem -noout -sha256 -fingerprint
     printf 'One-time setup token (also available with solidmailer setup-token):\n'
     /usr/local/bin/solidmailer setup-token
 else printf 'Start the solidmailer service, then run: solidmailer setup-token\n'; fi
-printf 'Required TCP ports: 25, 80, 110, 143, 443, 465, 587, 993, 995.\n'
+printf 'Required TCP ports: 25, 80, 110, 143, 443, 465, 587, 993, 995, 8443.\n'
 printf 'After setup: solidmailer doctor\nFuture updates: solidmailer update\n'

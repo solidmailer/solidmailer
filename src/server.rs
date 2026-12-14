@@ -48,6 +48,12 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     for (protocol, address) in [
         (Protocol::Http, Some(config.http_bind)),
         (Protocol::Https, config.https_bind),
+        (
+            Protocol::Https,
+            config
+                .management_https_bind
+                .filter(|address| Some(*address) != config.https_bind),
+        ),
         (Protocol::Acme, config.acme_bind),
         (Protocol::Smtp, config.smtp_bind),
         (Protocol::Submission, config.submission_bind),

@@ -15,6 +15,9 @@ mod native_http;
 #[path = "support/credential_sessions.rs"]
 mod credential_sessions;
 
+#[path = "support/direct_management.rs"]
+mod direct_management;
+
 struct Fixture {
     app: Arc<App>,
     database: String,

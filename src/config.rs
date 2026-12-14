@@ -20,6 +20,11 @@ pub struct Config {
         deserialize_with = "optional_address",
         serialize_with = "serialize_address"
     )]
+    pub management_https_bind: Option<SocketAddr>,
+    #[serde(
+        deserialize_with = "optional_address",
+        serialize_with = "serialize_address"
+    )]
     pub acme_bind: Option<SocketAddr>,
     #[serde(
         deserialize_with = "optional_address",
@@ -114,6 +119,7 @@ impl Default for Config {
             data_dir: "/var/lib/solidmailer".into(),
             http_bind: "127.0.0.1:8080".parse().expect("constant address"),
             https_bind: Some("0.0.0.0:443".parse().expect("constant address")),
+            management_https_bind: Some("0.0.0.0:8443".parse().expect("constant address")),
             acme_bind: Some("0.0.0.0:80".parse().expect("constant address")),
             smtp_bind: Some("0.0.0.0:25".parse().expect("constant address")),
             submission_bind: Some("0.0.0.0:587".parse().expect("constant address")),
@@ -247,6 +253,8 @@ impl Config {
         let mut addresses = vec![self.http_bind];
         for address in [
             self.https_bind,
+            self.management_https_bind
+                .filter(|address| Some(*address) != self.https_bind),
             self.acme_bind,
             self.smtp_bind,
             self.submission_bind,
@@ -412,13 +420,36 @@ mod tests {
             database_url: "postgresql://test:example@127.0.0.1/test".into(),
             smtp_bind: None,
             https_bind: None,
+            management_https_bind: None,
             ..Config::default()
         };
         let encoded = toml::to_string(&config).unwrap();
         assert!(encoded.contains("smtp_bind = false"));
         let decoded: Config = toml::from_str(&encoded).unwrap();
         assert!(decoded.smtp_bind.is_none() && decoded.https_bind.is_none());
+        assert!(decoded.management_https_bind.is_none());
         assert_eq!(decoded.imaps_bind, config.imaps_bind);
         decoded.validate().unwrap();
+    }
+
+    #[test]
+    fn existing_configuration_enables_direct_management_by_default() {
+        let config: Config = toml::from_str(
+            "database_url = 'postgresql://test:example@127.0.0.1/test'\nhttps_bind = '0.0.0.0:443'",
+        )
+        .unwrap();
+        assert_eq!(
+            config.management_https_bind,
+            Some("0.0.0.0:8443".parse().unwrap())
+        );
+        config.validate().unwrap();
+        let mut duplicate = config.clone();
+        duplicate.management_https_bind = Some(config.http_bind);
+        assert!(duplicate.validate().is_err());
+        let legacy_custom_port: Config = toml::from_str(
+            "database_url = 'postgresql://test:example@127.0.0.1/test'\nhttps_bind = '0.0.0.0:8443'",
+        )
+        .unwrap();
+        legacy_custom_port.validate().unwrap();
     }
 }

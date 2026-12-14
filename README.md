@@ -3,7 +3,7 @@
 An open-source Rust mail and collaboration server, with PostgreSQL storage, an
 operator CLI, an administration panel and integrated webmail.
 
-Version 0.0.1 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
+Version 0.0.2 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
 Exchange interoperability is planned for a later release. The experimental
 Exchange endpoints are available in source builds with `--features exchange`.
 See the [roadmap](docs/ROADMAP.md) for release acceptance checks.
@@ -15,6 +15,8 @@ dedicated service account and a versioned installation under
 in `/var/lib/solidmailer`, and PostgreSQL for durable messages and account state.
 
 The [installation guide](docs/INSTALL.md) covers a fresh VPS, DNS and updates.
+Open `https://YOUR_VPS_IP:8443/setup` after installation. Use
+`https://YOUR_VPS_IP:8443/` for webmail and management after setup.
 The installer detects the Linux distribution and CPU architecture, provisions
 dependencies, verifies signed release assets and installs a systemd or OpenRC
 service. Identity, domains, the first administrator, DKIM records and automatic TLS

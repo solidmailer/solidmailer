@@ -17,8 +17,8 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 Download the installer from the release page and run it with root privileges.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.0.1/install.sh
-sudo sh install.sh --version 0.0.1
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.0.2/install.sh
+sudo sh install.sh --version 0.0.2
 ```
 
 Use `--no-start` to configure the installed service before starting it. To use
@@ -31,13 +31,14 @@ downloading release assets.
 
 ## First-run setup
 
-Connect from your workstation through SSH port forwarding. Open
-`https://localhost:8443/setup` while the tunnel is running and verify the initial
-certificate fingerprint printed by the installer before entering the token.
+Open `https://YOUR_VPS_IP:8443/setup` directly in your browser. The installer
+prints the setup and management URLs using the server's outbound IPv4 address.
+For a VPS behind NAT, use its public IPv4 address. Allow inbound TCP 8443 in both
+the VPS firewall and the provider firewall.
 
-```sh
-ssh -N -L 8443:127.0.0.1:443 YOUR_SSH_USER@YOUR_VPS
-```
+The initial certificate is self-signed, so the browser displays a certificate
+warning. Compare its SHA-256 fingerprint with the one printed by the installer
+before proceeding and entering the setup token.
 
 The installer prints a one-time claim token. Run `sudo solidmailer setup-token`
 on the VPS to retrieve it again before setup. In the panel, enter the mail
@@ -46,7 +47,11 @@ mailbox, `postmaster` and `abuse` addresses, and a DKIM key for the mail domain.
 Choose automatic certificates when the hostname resolves publicly to this VPS
 and TCP 80 is reachable for Let's Encrypt. The panel reports issuance progress.
 For a manual certificate, import the certificate chain and matching key from the
-admin panel or with `solidmailer tls`. After issuance, use the public hostname.
+admin panel or with `solidmailer tls`. The IP management URL
+`https://YOUR_VPS_IP:8443/` stays available after setup. A certificate issued for
+the mail hostname causes a name warning when accessed by IP. Use
+`https://mail.example.com:8443/` with the matching hostname for a trusted
+management connection.
 
 Use the DNS records shown under **Administration → Domains** for MX, SPF, DKIM
 and DMARC. Set reverse DNS for the VPS IP with its hosting provider. Check that
@@ -61,6 +66,7 @@ Run `sudo solidmailer doctor` to check the published records and TLS.
 | IMAP | 143 with STARTTLS, 993 with implicit TLS |
 | POP3 | 110 with STLS, 995 with implicit TLS |
 | Webmail, administration, JMAP and DAV | 443 |
+| Direct IP setup, management and webmail | 8443 |
 | ACME HTTP challenge and redirect | 80 |
 
 The CLI and installer use a local health listener on `127.0.0.1:8080`. Mail
@@ -69,6 +75,13 @@ The JMAP session URL is `https://mail.example.com/.well-known/jmap`. CalDAV and
 CardDAV clients can discover their collections using `/.well-known/caldav` and
 `/.well-known/carddav` on the same host. The principal returned by DAV discovery
 identifies that user's calendar, address book and file collections.
+
+The `management_https_bind` setting defaults to `"0.0.0.0:8443"`. It uses
+the same HTTPS application, certificate and authentication as port 443.
+Set it to another socket address or `false` in
+`/etc/solidmailer/config.toml` to configure the listener, then restart the
+service. Configurations created by v0.0.1 enable port 8443 on upgrade when this
+setting is absent.
 
 ## Updates and backups
 
