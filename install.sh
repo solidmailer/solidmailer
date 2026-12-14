@@ -117,7 +117,12 @@ if [ "$sm_manager" = openrc ]; then
     case "$sm_family" in
         apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends logrotate cron ;;
         rpm|fedora) dnf install -y logrotate cronie ;;
-        alpine) apk add --no-cache logrotate ;;
+        alpine)
+            apk add --no-cache logrotate
+            if ! rc-service --exists crond && ! rc-service --exists cron; then
+                apk add --no-cache busybox-openrc
+            fi
+            ;;
         arch) pacman -S --needed --noconfirm logrotate cronie ;;
         suse) zypper --non-interactive install logrotate cron ;;
     esac
@@ -312,7 +317,12 @@ PGDG
         if [ -z "$sm_database_file" ]; then apk add --no-cache postgresql19 postgresql19-client postgresql19-openrc
         else apk add --no-cache postgresql19-client; fi
         sm_pg_bin=/usr/bin; sm_pg_port=5432
-        if [ -z "$sm_database_file" ]; then rc-update add postgresql default; rc-service postgresql start; fi
+        if [ -z "$sm_database_file" ]; then
+            rc-update add postgresql default
+            # OpenRC creates the version directory as root before it runs initdb
+            # as postgres. The parent must be traversable by the service user.
+            (umask 022; rc-service postgresql start)
+        fi
         ;;
     arch)
         if [ -z "$sm_database_file" ]; then pacman -S --needed --noconfirm postgresql
@@ -450,9 +460,14 @@ pidfile="/run/solidmailer.pid"
 output_log="/var/log/solidmailer/server.log"
 error_log="/var/log/solidmailer/server.log"
 depend() { need net; after postgresql; }
+start_pre() {
+    # OpenRC opens the output after switching to the service account.
+    # Keep the directory root-owned and allow writes only to the log file.
+    checkpath -d -o root:solidmailer -m 0750 /var/log/solidmailer || return 1
+    checkpath -f -o solidmailer:solidmailer -m 0600 "$output_log"
+}
 RC
     chmod 755 /etc/init.d/solidmailer
-    install -d -o root -g root -m 750 /var/log/solidmailer
     install -d -o root -g root -m 755 /etc/logrotate.d
     cat > /etc/logrotate.d/solidmailer <<'ROTATE'
 /var/log/solidmailer/server.log {

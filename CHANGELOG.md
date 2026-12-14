@@ -29,6 +29,8 @@
   pagination, automatic expiry, configurable event-count and storage budgets, and
   dropped-event accounting during capture overload or storage outages.
 - Configure hourly console-log rotation and cron scheduling on new OpenRC installations.
+- Fix Alpine PostgreSQL initialization and OpenRC log creation on fresh installs.
+  The updater now finds Alpine's system copy of `setcap`.
 - Move account settings from the main left navigation to the profile badge above
   the logout button.
 - Add a Protocols administration page with configured ports, TLS modes, discovery

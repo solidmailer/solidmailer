@@ -671,7 +671,11 @@ impl Service {
     }
     async fn prepare(&self, release: &Path) -> Result<()> {
         if matches!(self, Self::OpenRc) {
-            let output = Command::new("/sbin/setcap")
+            let setcap = ["/usr/sbin/setcap", "/sbin/setcap"]
+                .into_iter()
+                .find(|path| Path::new(path).is_file())
+                .context("OpenRC updates require setcap from the system libcap tools")?;
+            let output = Command::new(setcap)
                 .arg("cap_net_bind_service=ep")
                 .arg(release.join("solidmailer"))
                 .output()
