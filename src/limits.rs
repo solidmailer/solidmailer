@@ -142,6 +142,11 @@ pub fn memory_limit() -> usize {
     .filter(|limit| *limit > 0)
     .fold(physical, usize::min)
 }
+
+pub(crate) fn message_size_limit() -> usize {
+    memory_limit() / 32
+}
+
 pub fn capacities(maximum: usize) -> (usize, usize) {
     let memory = memory_limit();
     let transfers =

@@ -84,7 +84,7 @@ impl App {
     pub async fn open(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         ensure!(
-            config.max_message_bytes <= crate::limits::memory_limit() / 32,
+            config.max_message_bytes <= crate::limits::message_size_limit(),
             CoreError::Invalid("max_message_bytes exceeds the server memory budget".into())
         );
         let (transfers, memory) = crate::limits::capacities(config.max_message_bytes);

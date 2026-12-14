@@ -5,6 +5,7 @@ systemd or OpenRC. Start with an updated OS image and a hostname such as
 `mail.example.com` for the VPS. The installer provisions PostgreSQL 19 and the
 solidMailer service account, then installs the signed static binary and embedded
 browser app. Runtime dependencies are installed through the OS package manager.
+The initial message-size limit fits the server's memory budget, up to 25 MiB.
 
 | Distribution | PostgreSQL package source |
 | --- | --- |

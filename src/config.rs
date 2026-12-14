@@ -122,7 +122,7 @@ impl Default for Config {
             imaps_bind: Some("0.0.0.0:993".parse().expect("constant address")),
             pop3_bind: Some("0.0.0.0:110".parse().expect("constant address")),
             pop3s_bind: Some("0.0.0.0:995".parse().expect("constant address")),
-            max_message_bytes: 25 * 1024 * 1024,
+            max_message_bytes: (25 * 1024 * 1024).min(crate::limits::message_size_limit()),
             max_connections: 256,
             max_connections_per_ip: 64,
             database_connections: 16,
