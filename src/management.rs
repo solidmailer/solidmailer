@@ -1,3 +1,4 @@
+use crate::directory::{AliasOptions, Scope};
 use crate::{
     auth, config,
     core::{App, CoreError},
@@ -51,6 +52,13 @@ pub struct DomainInfo {
     pub active: bool,
     pub dkim_selector: String,
     pub dkim_public_key: String,
+    pub plus_addressing: bool,
+    pub catch_all: Option<Uuid>,
+    pub mailboxes: i64,
+    pub used_bytes: i64,
+    pub quota_bytes: i64,
+    pub aliases: i64,
+    pub forwarders: i64,
 }
 
 impl App {
@@ -73,22 +81,13 @@ impl App {
         ensure!(
             update.display_name.len() <= 256
                 && matches!(update.role.as_str(), "admin" | "user")
-                && update.quota_bytes > 0,
+                && (1..=107374182400000).contains(&update.quota_bytes),
             CoreError::Invalid("invalid account options".into())
         );
         let mut tx = self.pool.begin().await?;
-        lock_admin(&mut tx, actor).await?;
-        // Serialize administrator changes and address allocation, including concurrent requests.
-        sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
-            .execute(&mut *tx)
-            .await?;
-        let permitted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND active AND role='admin')",
-        )
-        .bind(actor.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        ensure!(permitted, CoreError::Forbidden);
+        let scope = Scope::load(&mut tx, actor, true).await?;
+        scope.account(&mut tx, id).await?;
+        ensure!(scope.global || update.role == "user", CoreError::Forbidden);
         let previous: Option<(String, bool)> =
             sqlx::query_as("SELECT role,active FROM users WHERE id=$1 FOR UPDATE")
                 .bind(id)
@@ -104,6 +103,12 @@ impl App {
                 count > 1,
                 CoreError::Invalid("at least one active administrator is required".into())
             );
+        }
+        if update.role == "admin" {
+            sqlx::query("DELETE FROM domain_admins WHERE owner_id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query(
             "UPDATE users SET display_name=$1,role=$2,active=$3,quota_bytes=$4 WHERE id=$5",
@@ -146,122 +151,43 @@ impl App {
     }
 
     pub async fn domains(&self, actor: &User) -> Result<Vec<DomainInfo>> {
-        self.require_admin(actor).await?;
-        Ok(sqlx::query_as(
-            "SELECT name,active,dkim_selector,dkim_public_key FROM domains ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?)
+        let mut tx = self.pool.begin().await?;
+        let scope = Scope::load(&mut tx, actor, false).await?;
+        let result=sqlx::query_as(
+            "SELECT d.name,d.active,d.dkim_selector,d.dkim_public_key,d.plus_addressing,d.catch_all,
+                (SELECT count(*) FROM aliases a WHERE split_part(a.address,'@',2)=d.name) aliases,
+                (SELECT count(*) FROM forward_routes r WHERE split_part(r.address,'@',2)=d.name) forwarders,
+                s.* FROM domains d CROSS JOIN LATERAL
+                (SELECT count(*) mailboxes,COALESCE(sum(a.used_bytes),0)::bigint used_bytes,COALESCE(sum(a.quota_bytes),0)::bigint quota_bytes
+                 FROM users u JOIN account_storage a ON a.id=u.id WHERE u.domain=d.name) s
+             WHERE $1 OR d.name=ANY($2) ORDER BY d.name",
+        ).bind(scope.global).bind(scope.domains).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result)
     }
-
     pub async fn add_alias(&self, actor: &User, address: &str, owner: Uuid) -> Result<()> {
-        self.require_admin(actor).await?;
-        let address = config::email(address).map_err(crate::core::invalid)?;
-        let domain = address
-            .rsplit_once('@')
-            .ok_or_else(|| CoreError::Invalid("invalid address".into()))?
-            .1;
-        let mut tx = self.pool.begin().await?;
-        lock_admin(&mut tx, actor).await?;
-        sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
-            .execute(&mut *tx)
-            .await?;
-        ensure!(
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND active)"
-            )
-            .bind(owner)
-            .fetch_one(&mut *tx)
-            .await?,
-            CoreError::NotFound
-        );
-        ensure!(
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM domains WHERE name=$1 AND active)"
-            )
-            .bind(domain)
-            .fetch_one(&mut *tx)
-            .await?,
-            CoreError::NotFound
-        );
-        ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1 UNION ALL SELECT 1 FROM aliases WHERE address=$1)").bind(&address).fetch_one(&mut *tx).await?,CoreError::Conflict);
-        ensure!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aliases WHERE owner_id=$1")
-                .bind(owner)
-                .fetch_one(&mut *tx)
-                .await?
-                < 255,
-            CoreError::Quota
-        );
-        sqlx::query("INSERT INTO aliases(address,owner_id) VALUES($1,$2)")
-            .bind(&address)
-            .bind(owner)
-            .execute(&mut *tx)
-            .await?;
-        let seq = crate::core::change(
-            &mut tx,
-            owner,
-            "Identity",
-            &crate::model::identity_id(owner, &address),
-            "created",
+        self.write_alias(
+            actor,
+            address,
+            Some(AliasOptions {
+                owner_id: owner,
+                send_as: true,
+                receive: true,
+                expires_at: None,
+            }),
+            true,
         )
-        .await?;
-        sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'alias.created',$2)")
-            .bind(actor.id)
-            .bind(address)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        self.notify(owner, seq, "Identity");
-        Ok(())
+        .await
     }
-
     pub async fn aliases(&self, actor: &User) -> Result<Vec<Value>> {
-        self.require_admin(actor).await?;
-        let rows=sqlx::query("SELECT a.address,a.owner_id,u.email FROM aliases a JOIN users u ON u.id=a.owner_id ORDER BY a.address LIMIT 10000").fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(|row|json!({"address":row.get::<String,_>("address"),"owner_id":row.get::<Uuid,_>("owner_id"),"email":row.get::<String,_>("email")})).collect())
-    }
-
-    pub async fn remove_alias(&self, actor: &User, address: &str) -> Result<()> {
-        self.require_admin(actor).await?;
-        let address = config::email(address).map_err(crate::core::invalid)?;
         let mut tx = self.pool.begin().await?;
-        lock_admin(&mut tx, actor).await?;
-        let owner: Option<Uuid> =
-            sqlx::query_scalar("DELETE FROM aliases WHERE address=$1 RETURNING owner_id")
-                .bind(&address)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let notice = if let Some(owner) = owner {
-            sqlx::query("DELETE FROM identity_settings WHERE owner_id=$1 AND address=$2")
-                .bind(owner)
-                .bind(&address)
-                .execute(&mut *tx)
-                .await?;
-            Some((
-                owner,
-                crate::core::change(
-                    &mut tx,
-                    owner,
-                    "Identity",
-                    &crate::model::identity_id(owner, &address),
-                    "destroyed",
-                )
-                .await?,
-            ))
-        } else {
-            None
-        };
-        sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'alias.deleted',$2)")
-            .bind(actor.id)
-            .bind(address)
-            .execute(&mut *tx)
-            .await?;
+        let s = Scope::load(&mut tx, actor, false).await?;
+        let rows=sqlx::query_scalar("SELECT (to_jsonb(a)-'expiry_reported') || jsonb_build_object('email',u.email,'editable',$1 OR sm_delegable(u.id,$2)) FROM aliases a JOIN users u ON u.id=a.owner_id WHERE $1 OR (split_part(a.address,'@',2)=ANY($2) AND u.domain=ANY($2)) ORDER BY a.address LIMIT 10000").bind(s.global).bind(s.domains).fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        if let Some((owner, seq)) = notice {
-            self.notify(owner, seq, "Identity");
-        }
-        Ok(())
+        Ok(rows)
+    }
+    pub async fn remove_alias(&self, actor: &User, address: &str) -> Result<()> {
+        self.write_alias(actor, address, None, false).await
     }
 
     pub async fn update_identity(&self, actor: &User, update: IdentityUpdate) -> Result<()> {

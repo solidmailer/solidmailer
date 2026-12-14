@@ -17,8 +17,8 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 Download the installer from the release page and run it with root privileges.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.0.2/install.sh
-sudo sh install.sh --version 0.0.2
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.1.0/install.sh
+sudo sh install.sh --version 0.1.0
 ```
 
 Use `--no-start` to configure the installed service before starting it. To use
@@ -87,11 +87,10 @@ setting is absent.
 
 ## Updates and backups
 
-For planned optional administration password controls, see
-[management access](MANAGEMENT-ACCESS.md). That page marks the feature as
-unreleased until a release containing it is published.
-The [administration guide](ADMINISTRATION.md) describes the additional unreleased
-DNS, Cloudflare, logging and protocol tools.
+See [mailboxes and routing](MAILBOXES.md) for addresses, aliases, forwarding,
+filtering and delegation. The [administration guide](ADMINISTRATION.md)
+covers DNS, Cloudflare, logs and protocols. An optional [management
+password](MANAGEMENT-ACCESS.md) protects the administration portal.
 
 ```sh
 sudo solidmailer update --check
@@ -101,6 +100,9 @@ sudo solidmailer update
 The CLI reads the latest stable GitHub release and verifies its signed manifest.
 It backs up the database and configuration before switching the installed binary.
 Use `sudo solidmailer rollback` to return to the previous compatible binary.
+Review rollback before you enable new options. Older versions ignore 0.1.0
+features including alias permission flags, forwarding, filters, delegated access
+and the additional management password. Restrict access during a rollback.
 If the next release changes database compatibility, follow its migration
 instructions. Keep backup archives private and store a copy outside the VPS.
 See [backup and recovery](BACKUPS.md) for restoring a server.

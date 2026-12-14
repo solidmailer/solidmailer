@@ -1,6 +1,6 @@
 [package]
 name = "solidmailer"
-version = "0.0.2"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "AGPL-3.0-or-later"
@@ -34,6 +34,7 @@ idna = "1"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
 mail-auth = { version = "0.17.1", default-features = false, features = ["aws-lc-rs", "dns-hickory", "webpki-roots"] }
 mail-builder = "0.4"
+mailrs-sieve-core = "0.3.0"
 mail-parser = { version = "1.0.4", features = ["serde", "full_encoding"] }
 mail-send = { version = "0.7.0", default-features = false, features = ["aws_lc_rs", "tls12"] }
 md4 = "0.10"

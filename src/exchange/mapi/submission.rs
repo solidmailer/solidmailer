@@ -236,6 +236,7 @@ pub(super) async fn submit(
         .await
         .map_err(native)?;
     let mut outcome = delivery_store::persist(
+        app,
         &mut tx,
         &plan,
         &prepared.senders[0],

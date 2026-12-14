@@ -193,8 +193,11 @@ async fn execute(
             return Ok(Some(String::new()));
         }
         "ID" => {
-            wire.write("* ID (\"name\" \"solidMailer\" \"version\" \"0.0.1\")\r\n")
-                .await?;
+            wire.write(&format!(
+                "* ID (\"name\" \"solidMailer\" \"version\" \"{}\")\r\n",
+                crate::VERSION
+            ))
+            .await?;
             return Ok(Some(String::new()));
         }
         "LOGIN" | "AUTHENTICATE" => {

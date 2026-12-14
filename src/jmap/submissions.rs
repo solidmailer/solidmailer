@@ -162,7 +162,7 @@ async fn prepare(
     let identity = context
         .resolve(string(value, "identityId").map_err(|_| invalid(&["identityId"]))?)
         .map_err(|_| invalid(&["identityId"]))?;
-    let addresses:Vec<String>=sqlx::query_scalar("SELECT u.email FROM users u JOIN domains d ON d.name=u.domain WHERE u.id=$1 AND u.active AND d.active UNION SELECT a.address FROM aliases a JOIN users u ON u.id=a.owner_id JOIN domains d ON d.name=split_part(a.address,'@',2) WHERE u.id=$1 AND u.active AND d.active").bind(user.id).fetch_all(&mut **tx).await?;
+    let addresses:Vec<String>=sqlx::query_scalar("SELECT u.email FROM users u JOIN domains d ON d.name=u.domain WHERE u.id=$1 AND u.active AND d.active UNION SELECT a.address FROM sending_aliases a JOIN users u ON u.id=a.owner_id JOIN domains d ON d.name=split_part(a.address,'@',2) WHERE u.id=$1 AND u.active AND d.active").bind(user.id).fetch_all(&mut **tx).await?;
     let identity = addresses
         .into_iter()
         .find(|address| model::identity_id(user.id, address) == identity)
@@ -260,7 +260,7 @@ async fn prepare(
         detail("tooManyRecipients", "maxRecipients", 100.into())
     );
     let recipients = recipients.into_iter().collect::<Vec<_>>();
-    let plan = delivery_store::resolve(tx, &recipients, true)
+    let plan = delivery_store::resolve(tx, &recipients, true, &from)
         .await
         .map_err(
             |error| match error.downcast_ref::<delivery_store::InvalidRecipients>() {
@@ -398,7 +398,7 @@ pub async fn set(
             let now=Utc::now();
             let seq=core::change(&mut item,user.id,"EmailSubmission",&id.to_string(),"created").await?;
             sqlx::query("INSERT INTO submissions(id,owner_id,email_id,thread_id,identity_address,envelope,send_at,delivery_status,change_seq) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(id).bind(user.id).bind(prepared.email).bind(prepared.thread).bind(&prepared.identity).bind(&prepared.envelope).bind(now).bind(json!(status)).bind(seq).execute(&mut *item).await?;
-            let outcome=delivery_store::persist(&mut item,&prepared.plan,&prepared.from,&raw,&metadata,Some(user.id),false,Some(id)).await?;
+            let outcome=delivery_store::persist(app,&mut item,&prepared.plan,&prepared.from,&raw,&metadata,Some(user.id),false,Some(id)).await?;
             let mut created=json!({"id":id,"threadId":prepared.thread,"sendAt":mime::utc(now),"undoStatus":"final","deliveryStatus":status,"dsnBlobIds":[],"mdnBlobIds":[]});
             if request.create.and_then(|map|map.get(&key)).and_then(|value|value.get("envelope")).is_none_or(Value::is_null) {created["envelope"]=prepared.envelope.clone();}
             Ok::<_,anyhow::Error>((id,created,outcome))

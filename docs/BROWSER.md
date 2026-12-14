@@ -1,6 +1,6 @@
 # Browser application
 
-See [administration tools](ADMINISTRATION.md) for the unreleased DNS checks,
+See [administration tools](ADMINISTRATION.md) for the DNS checks,
 Cloudflare connection, log controls, protocol information and profile navigation.
 
 The TypeScript and React client in `web/` builds with Vite. Its HTML, JavaScript,
@@ -30,7 +30,7 @@ never written to browser storage. Generated app credentials appear once and are
 cleared when their dialog closes. Server-side authorization remains authoritative
 for every API call; administrator views are also hidden from ordinary users.
 
-Unreleased: administration has a dedicated `/admin/` entry point and an optional
+Administration has a dedicated `/admin/` entry point and an optional
 [additional management password](MANAGEMENT-ACCESS.md). The gate uses a separate
 HttpOnly cookie and covers administration APIs on all HTTPS listeners. Browser
 API authentication failures advertise Bearer sessions instead of triggering a

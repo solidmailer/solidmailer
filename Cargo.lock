@@ -1867,6 +1867,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailrs-rfc5322"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dc89eb874f0a2801c03bdf17d9c9e35f3e17a29c976c352d1aa611000050184"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "mailrs-sieve-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04acd7bdde8b0f199f6353eb1318a61ca6a5cc6639ad4e3e08fe5531be492b68"
+dependencies = [
+ "mailrs-rfc5322",
+ "memchr",
+ "thiserror",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2982,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "solidmailer"
-version = "0.0.2"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -3009,6 +3029,7 @@ dependencies = [
  "mail-builder",
  "mail-parser",
  "mail-send",
+ "mailrs-sieve-core",
  "md-5 0.10.6",
  "md4",
  "percent-encoding",

@@ -235,6 +235,7 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;
+            app.expire_aliases().await?;
             app.collect_exchange_state().await?;
             sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;

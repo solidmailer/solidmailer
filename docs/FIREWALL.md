@@ -1,6 +1,6 @@
 # Firewall and network ports
 
-This guide covers the default service ports in solidMailer v0.0.2. Apply the
+This guide covers the default service ports in solidMailer v0.1.0. Apply the
 rules in both the VPS firewall and your provider firewall.
 
 For receiving Internet mail and using the built-in Let's Encrypt integration,
@@ -27,7 +27,7 @@ using 993 and SMTP submission on 465 or 587 can operate with 110, 143 and 995
 blocked. Restricting a client port to fixed source IPs requires those users
 to connect from the allowed addresses.
 
-Both 443 and 8443 serve the administration panel in v0.0.2. Apply source IP
+Both 443 and 8443 serve the administration panel in v0.1.0. Apply source IP
 restrictions to both HTTPS ports when you need private panel access. Those
 restrictions also affect webmail, JMAP and DAV access on the same ports.
 

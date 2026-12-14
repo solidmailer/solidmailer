@@ -1,3 +1,4 @@
+import { verifyDirectory } from './directory.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { expect } from '@playwright/test';
@@ -136,6 +137,7 @@ export async function verifyAdministration(browser, base, fixture, artifacts) {
     await expect(
       page.getByRole('button', { name: 'Connect Cloudflare', exact: true }),
     ).toBeVisible();
+    await verifyDirectory(page, browser, base, fixture, artifacts);
     assert.deepEqual(errors, []);
     console.log(
       'DNS diagnostics, provider controls, log settings, protocols and profile navigation browser checks passed.',

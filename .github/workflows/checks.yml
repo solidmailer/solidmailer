@@ -141,7 +141,7 @@ jobs:
           export "CC_$(printf '%s' '${{ matrix.target }}' | tr '-' '_')=musl-gcc"
           export "CARGO_TARGET_${sm_ci_suffix}_LINKER=musl-gcc"
           cargo build --locked --release --no-default-features --target "${{ matrix.target }}" --bin solidmailer
-          python3 scripts/package-release.py --version 0.0.2 --asset "${{ matrix.target }}=target/${{ matrix.target }}/release/solidmailer" --output target/release-check
+          python3 scripts/package-release.py --version 0.1.0 --asset "${{ matrix.target }}=target/${{ matrix.target }}/release/solidmailer" --output target/release-check
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: solidmailer-${{ matrix.target }}

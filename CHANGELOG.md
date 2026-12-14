@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 · 2026-12-14
+
+- Manage domains and mailboxes from one screen. Add addresses using a domain
+  selector and search accounts, aliases and forwarders by domain or address.
+- Display actual mailbox and aggregate domain usage alongside quotas. Rename
+  accounts with optional alias retention, suspend them and permanently delete
+  suspended mailboxes after confirmation and dependency checks.
+- Reassign aliases, set expiration and control receiving and sending separately.
+  Set a default webmail sender and reply from a matching recipient identity.
+- Add mailbox and standalone forwarding to multiple local or confirmed external
+  recipients, with optional local copies, loop checks and local bounce handling.
+- Enable plus addressing by default, with a per-domain switch and an optional
+  catch-all mailbox. Exact and disabled addresses retain precedence.
+- Add scheduled vacation replies with sender cooldowns, and server-side Sieve
+  filtering for local filing, flags, keeping and discarding mail.
+- Delegate selected domains to ordinary accounts while reserving privileged
+  accounts and server settings for server administrators.
+- Extend the CLI with mailbox lifecycle, routing, delegation, forwarding,
+  sender, Sieve and autoresponder commands. See [mailboxes](docs/MAILBOXES.md).
 
 - Add per-domain public DNS diagnostics for MX, SPF, DKIM, DMARC, server addresses
   and reverse DNS, with configurable expected public VPS addresses.
@@ -30,4 +48,11 @@
   continues to use its existing challenge.
 - Preserve older administration hash links by sending them to `/admin/`.
 
-These changes have not been released. The current published release is v0.0.2.
+## v0.0.2
+
+- Enable first-run setup, webmail and management through the VPS IP on HTTPS 8443.
+
+## v0.0.1
+
+- Initial Linux release with native mail and DAV services, webmail,
+  PostgreSQL storage, installation script and signed CLI updates.

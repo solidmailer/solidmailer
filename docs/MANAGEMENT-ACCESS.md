@@ -1,7 +1,6 @@
 # Optional management password
 
-This feature is under development for the next release. It is not included in
-the published v0.0.2 binaries.
+Available since v0.1.0. The gate covers server and domain administrators.
 
 The optional management gate adds a separate browser Basic Auth username and
 password before administration. It is disabled by default. After passing the

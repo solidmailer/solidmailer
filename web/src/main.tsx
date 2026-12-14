@@ -111,7 +111,8 @@ function App() {
     return () => clearTimeout(timer);
   }, [toast]);
   const page = route.split('/')[0];
-  const administration = user?.role === 'admin' && page === 'admin';
+  const operator = user?.role === 'admin' || Boolean(user?.managed_domains?.length);
+  const administration = operator && page === 'admin';
   return (
     <>
       {error ? (
@@ -153,7 +154,7 @@ function App() {
                 <Icon name="mail" size={23} />
                 <span>Mail</span>
               </a>
-              {user.role === 'admin' && (
+              {operator && (
                 <a href="/admin/#admin/overview" className={administration ? 'active' : ''}>
                   <Icon name="grid" size={23} />
                   <span>Admin</span>
@@ -207,11 +208,17 @@ function App() {
                 </Notice>
               )}
               {administration ? (
-                <Admin section={route.split('/')[1] || 'overview'} notify={notify} />
+                <Admin
+                  route={route}
+                  server={user.role === 'admin'}
+                  hostname={status.hostname}
+                  notify={notify}
+                />
               ) : page === 'settings' ? (
                 <AccountSettings
                   user={user}
                   notify={notify}
+                  updated={refreshAccount}
                   signedOut={() => changeAccount(null, false)}
                 />
               ) : (

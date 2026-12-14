@@ -52,6 +52,9 @@ enum Command {
     Domain(DomainCommand),
     #[command(subcommand)]
     Alias(AliasCommand),
+    /// Manage automatic delivery destinations.
+    #[command(subcommand)]
+    Forward(ForwardCommand),
     #[command(subcommand)]
     Queue(QueueCommand),
     #[command(subcommand)]
@@ -86,6 +89,40 @@ enum Command {
 
 #[derive(Subcommand)]
 enum UserCommand {
+    /// Choose the primary address or a permitted alias for new webmail messages.
+    Sender {
+        email: String,
+        address: String,
+    },
+    /// Update an account display name, server role or quota in bytes.
+    Edit {
+        email: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        quota: Option<i64>,
+    },
+    /// Rename within a domain, revoking credentials. Optionally keep the original as an alias.
+    Rename {
+        email: String,
+        new_address: String,
+        #[arg(long)]
+        retain_alias: bool,
+    },
+    /// Permanently remove a suspended mailbox. Repeat the address with --confirm.
+    Delete {
+        email: String,
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Print Sieve and vacation settings, or replace them using JSON on stdin.
+    Rules {
+        email: String,
+        #[arg(long)]
+        set: bool,
+    },
     List,
     Add {
         email: String,
@@ -112,14 +149,75 @@ enum UserCommand {
 }
 #[derive(Subcommand)]
 enum DomainCommand {
+    /// Delegate management to an ordinary user or revoke the grant.
+    Admin {
+        domain: String,
+        email: String,
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Set plus addressing or choose an active catch-all address (off disables it).
+    Routing {
+        domain: String,
+        #[arg(long)]
+        plus: Option<bool>,
+        #[arg(long)]
+        catch_all: Option<String>,
+    },
     List,
-    Add { name: String },
+    Add {
+        name: String,
+    },
+}
+#[derive(Subcommand)]
+enum ForwardCommand {
+    /// Deliver a test message through a verified forwarding route.
+    Test {
+        address: String,
+    },
+    List,
+    /// Set up to ten targets. External addresses receive a verification code.
+    Set {
+        address: String,
+        #[arg(required = true)]
+        destinations: Vec<String>,
+        #[arg(long)]
+        standalone: bool,
+        #[arg(long)]
+        keep_copy: bool,
+    },
+    /// Read the destination confirmation code from stdin.
+    Verify {
+        address: String,
+        destination: String,
+    },
+    Remove {
+        address: String,
+        #[arg(long)]
+        standalone: bool,
+    },
 }
 #[derive(Subcommand)]
 enum AliasCommand {
+    /// Replace the owner, receive and send permissions and optional RFC 3339 expiration.
+    Set {
+        address: String,
+        email: String,
+        #[arg(long)]
+        no_receive: bool,
+        #[arg(long)]
+        no_send: bool,
+        #[arg(long)]
+        expires: Option<chrono::DateTime<chrono::Utc>>,
+    },
     List,
-    Add { address: String, email: String },
-    Remove { address: String },
+    Add {
+        address: String,
+        email: String,
+    },
+    Remove {
+        address: String,
+    },
 }
 #[derive(Subcommand)]
 enum QueueCommand {
@@ -184,6 +282,7 @@ fn main() -> Result<()> {
             | Command::User(_)
             | Command::Domain(_)
             | Command::Alias(_)
+            | Command::Forward(_)
             | Command::Queue(_)
             | Command::Tls(_)
             | Command::ManagementAccess(_)
@@ -503,9 +602,61 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
         Command::User(command) => {
             let admin = administrator(&app).await?;
             match command {
+                UserCommand::Sender { email, address } => {
+                    app.default_sender(&admin, account(&app, &email).await?.id, &address)
+                        .await?
+                }
+                UserCommand::Edit {
+                    email,
+                    name,
+                    role,
+                    quota,
+                } => {
+                    let u = account(&app, &email).await?;
+                    app.update_user(
+                        &admin,
+                        u.id,
+                        UserUpdate {
+                            display_name: name.unwrap_or(u.display_name),
+                            role: role.unwrap_or(u.role),
+                            active: u.active,
+                            quota_bytes: quota.unwrap_or(u.quota_bytes),
+                        },
+                    )
+                    .await?;
+                }
+                UserCommand::Rename {
+                    email,
+                    new_address,
+                    retain_alias,
+                } => {
+                    app.rename_account(
+                        &admin,
+                        account(&app, &email).await?.id,
+                        &new_address,
+                        retain_alias,
+                    )
+                    .await?
+                }
+                UserCommand::Delete { email, confirm } => {
+                    app.delete_account(&admin, account(&app, &email).await?.id, &confirm)
+                        .await?
+                }
+                UserCommand::Rules { email, set } => {
+                    let id = account(&app, &email).await?.id;
+                    if set {
+                        let data = serde_json::from_reader(io::stdin().take(131072))?;
+                        app.set_rules(&admin, id, data).await?;
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&app.rules(&admin, id).await?)?
+                        );
+                    }
+                }
                 UserCommand::List => println!(
                     "{}",
-                    serde_json::to_string_pretty(&app.users(&admin).await?)?
+                    serde_json::to_string_pretty(&app.directory(&admin).await?)?
                 ),
                 UserCommand::Add {
                     email,
@@ -555,6 +706,40 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
         Command::Domain(command) => {
             let admin = administrator(&app).await?;
             match command {
+                DomainCommand::Admin {
+                    domain,
+                    email,
+                    revoke,
+                } => {
+                    app.set_delegate(&admin, &domain, account(&app, &email).await?.id, !revoke)
+                        .await?
+                }
+                DomainCommand::Routing {
+                    domain,
+                    plus,
+                    catch_all,
+                } => {
+                    let d = app
+                        .domains(&admin)
+                        .await?
+                        .into_iter()
+                        .find(|d| d.name == domain)
+                        .context("Domain not found")?;
+                    let target = match catch_all.as_deref() {
+                        Some("off") => None,
+                        Some(email) => Some(account(&app, email).await?.id),
+                        None => d.catch_all,
+                    };
+                    app.domain_options(
+                        &admin,
+                        &domain,
+                        solidmailer::directory::DomainOptions {
+                            catch_all: target,
+                            plus_addressing: plus.unwrap_or(d.plus_addressing),
+                        },
+                    )
+                    .await?;
+                }
                 DomainCommand::List => println!(
                     "{}",
                     serde_json::to_string_pretty(&app.domains(&admin).await?)?
@@ -568,6 +753,26 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
         Command::Alias(command) => {
             let admin = administrator(&app).await?;
             match command {
+                AliasCommand::Set {
+                    address,
+                    email,
+                    no_receive,
+                    no_send,
+                    expires,
+                } => {
+                    app.write_alias(
+                        &admin,
+                        &address,
+                        Some(solidmailer::directory::AliasOptions {
+                            owner_id: account(&app, &email).await?.id,
+                            receive: !no_receive,
+                            send_as: !no_send,
+                            expires_at: expires,
+                        }),
+                        false,
+                    )
+                    .await?
+                }
                 AliasCommand::List => println!(
                     "{}",
                     serde_json::to_string_pretty(&app.aliases(&admin).await?)?
@@ -580,6 +785,65 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 AliasCommand::Remove { address } => {
                     app.remove_alias(&admin, &address).await?;
                     println!("Alias removed");
+                }
+            }
+        }
+        Command::Forward(command) => {
+            use solidmailer::forwarding::{Route, Verification};
+            let admin = administrator(&app).await?;
+            match command {
+                ForwardCommand::List => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.forwarders(&admin).await?)?
+                ),
+                ForwardCommand::Set {
+                    address,
+                    destinations,
+                    standalone,
+                    keep_copy,
+                } => {
+                    app.set_forwarder(
+                        &admin,
+                        Route {
+                            address,
+                            destinations,
+                            standalone,
+                            keep_copy,
+                        },
+                    )
+                    .await?
+                }
+                ForwardCommand::Remove {
+                    address,
+                    standalone,
+                } => {
+                    app.set_forwarder(
+                        &admin,
+                        Route {
+                            address,
+                            standalone,
+                            keep_copy: false,
+                            destinations: vec![],
+                        },
+                    )
+                    .await?
+                }
+                ForwardCommand::Test { address } => app.test_forwarder(&admin, &address).await?,
+                ForwardCommand::Verify {
+                    address,
+                    destination,
+                } => {
+                    let mut code = String::new();
+                    io::stdin().take(256).read_to_string(&mut code)?;
+                    app.verify_forwarder(
+                        &admin,
+                        Verification {
+                            address,
+                            destination,
+                            code,
+                        },
+                    )
+                    .await?;
                 }
             }
         }

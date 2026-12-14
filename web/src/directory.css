@@ -1,0 +1,142 @@
+.domain-summary,
+.quota-usage {
+  display: grid;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.domain-summary {
+  margin: 18px 0 24px;
+  color: var(--muted);
+}
+.domain-summary strong {
+  color: var(--text);
+  font-weight: 550;
+}
+progress {
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+  accent-color: var(--accent);
+}
+progress::-webkit-progress-bar {
+  background: var(--line);
+}
+progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 4px;
+}
+.quota-usage {
+  min-width: 120px;
+  max-width: 230px;
+  font-variant-numeric: tabular-nums;
+}
+.directory .section-heading h1,
+.modal-head h2,
+.domain-card h2 {
+  overflow-wrap: anywhere;
+}
+.domain-buttons,
+.permission-pair,
+.directory-actions,
+.target-row,
+.directory-filters,
+.directory-row,
+.mailbox-overview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.domain-buttons {
+  margin-top: 10px;
+}
+.directory-filters {
+  margin-bottom: 18px;
+}
+.directory-filters input {
+  flex: 1;
+  min-width: 180px;
+  max-width: 440px;
+}
+.directory-filters select {
+  max-width: 250px;
+}
+.directory .back-link {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+.directory-row,
+.mailbox-overview {
+  justify-content: space-between;
+  margin: 28px 0 14px;
+}
+.directory-row h2 {
+  margin: 0;
+}
+.mailbox-overview > div:first-child {
+  min-width: 180px;
+}
+.target-row {
+  margin: 5px 0;
+  overflow-wrap: anywhere;
+}
+.permission-pair {
+  gap: 20px;
+  margin-block: 16px;
+}
+.address-fields {
+  display: grid;
+  grid-template-columns: 1fr 1.15fr;
+  gap: 8px;
+}
+.domain-tabs {
+  display: flex;
+  gap: 18px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  margin: 0 0 23px;
+}
+.domain-tabs a {
+  padding: 9px 2px 13px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  border-bottom: 2px solid transparent;
+  text-decoration: none;
+}
+.domain-tabs a.current,
+.domain-tabs a:hover {
+  color: var(--accent);
+  border-bottom-color: currentColor;
+}
+.sieve-editor {
+  background: #f5faf7;
+  font:
+    13px/1.65 ui-monospace,
+    monospace;
+  white-space: pre;
+  tab-size: 2;
+}
+@media (max-width: 540px) {
+  .address-fields {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .domain-buttons .button,
+  .directory-actions .button {
+    flex: auto;
+  }
+  .directory-filters select {
+    max-width: 100%;
+  }
+  .directory .card {
+    padding: 16px;
+  }
+}

@@ -69,7 +69,8 @@ pub(super) async fn route(
         let permitted = delivery_store::allowed_sender(tx, user.id, address).await?;
         ensure!(permitted, fail("ErrorSendAsDenied"));
     }
-    let plan = delivery_store::resolve(tx, &prepared.recipients, true).await?;
+    let plan =
+        delivery_store::resolve(tx, &prepared.recipients, true, &prepared.senders[0]).await?;
     delivery_store::lock(tx, &[&plan], Some(user.id)).await?;
     Ok(plan)
 }
@@ -141,6 +142,7 @@ pub(super) async fn message(
     };
     let Signed { raw, metadata } = sign(app, tx, &prepared, None).await?;
     let mut outcome = delivery_store::persist(
+        app,
         tx,
         &plan,
         &prepared.senders[0],

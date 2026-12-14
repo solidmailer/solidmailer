@@ -21,6 +21,7 @@ use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
 mod administration;
+mod directory;
 mod management_access;
 
 #[derive(Clone)]
@@ -227,6 +228,7 @@ pub fn router(state: HttpState) -> Router {
         )
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/sender", put(directory::sender))
         .route("/api/password", put(password))
         .route("/api/credentials", get(credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
@@ -264,11 +266,36 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/admin/identity", put(identity))
         .route("/api/admin/tls", post(install_tls))
         .route("/api/admin/users", get(users).post(create_user))
-        .route("/api/admin/users/{id}", put(update_user))
+        .route(
+            "/api/admin/users/{id}",
+            put(update_user).delete(directory::remove),
+        )
+        .route("/api/admin/users/{id}/rename", put(directory::rename))
+        .route(
+            "/api/admin/users/{id}/rules",
+            get(directory::rules).put(directory::update_rules),
+        )
+        .route(
+            "/api/admin/domains/{domain}/administrators",
+            put(directory::delegate),
+        )
+        .route(
+            "/api/admin/domains/{domain}/routing",
+            put(directory::options),
+        )
+        .route(
+            "/api/admin/forwarders",
+            get(directory::forwarders).put(directory::route),
+        )
+        .route("/api/admin/forwarders/verify", post(directory::verify))
+        .route("/api/admin/forwarders/test", post(directory::test_route))
         .route("/api/admin/users/{id}/password", put(reset_password))
         .route("/api/admin/domains", get(domains).post(add_domain))
         .route("/api/admin/aliases", get(aliases).post(add_alias))
-        .route("/api/admin/aliases/{address}", delete(remove_alias))
+        .route(
+            "/api/admin/aliases/{address}",
+            delete(remove_alias).put(directory::edit_alias),
+        )
         .route("/api/admin/queue", get(queue))
         .route("/api/admin/queue/{id}/retry", post(retry_queue))
         .layer(DefaultBodyLimit::max(limit))
@@ -367,6 +394,8 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
                 | "/api/admin/dns-identity"
         ) {
         16 * 1024
+    } else if path.starts_with("/api/admin/") && path != "/api/admin/tls" {
+        128 * 1024
     } else if path.starts_with("/mapi/") {
         256 * 1024
     } else if path.eq_ignore_ascii_case("/autodiscover/autodiscover.xml") {
@@ -548,7 +577,7 @@ async fn login(State(state): State<HttpState>, request: Request) -> Result<Respo
 
 async fn session_response(state: &HttpState, user: User) -> Result<Response, ApiError> {
     let token = state.app.create_session(user.id).await?;
-    let mut response = Json(json!({"user":user})).into_response();
+    let mut response = Json(json!({"user":state.app.profile(&user).await?})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
@@ -571,8 +600,8 @@ async fn logout(State(state): State<HttpState>, actor: Actor) -> Result<Response
     );
     Ok(response)
 }
-async fn me(actor: Actor) -> Json<User> {
-    Json(actor.user)
+async fn me(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(state.app.profile(&actor.user).await?))
 }
 
 #[derive(Deserialize)]
@@ -606,7 +635,10 @@ async fn reset_password(
     Path(id): Path<Uuid>,
     Json(input): Json<Password>,
 ) -> Result<StatusCode, ApiError> {
-    state.app.require_admin(&actor.user).await?;
+    state.app.require_operator(&actor.user).await?;
+    if id == actor.user.id {
+        state.app.require_admin(&actor.user).await?;
+    }
     state
         .app
         .set_password(&actor.user, id, input.password)
@@ -703,8 +735,8 @@ async fn install_tls(
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn users(State(state): State<HttpState>, actor: Actor) -> Result<Json<Vec<User>>, ApiError> {
-    Ok(Json(state.app.users(&actor.user).await?))
+async fn users(State(state): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {
+    Ok(Json(state.app.directory(&actor.user).await?))
 }
 #[derive(Deserialize)]
 struct NewUser {
@@ -763,7 +795,8 @@ async fn aliases(State(state): State<HttpState>, actor: Actor) -> Result<Json<Va
 #[derive(Deserialize)]
 struct Alias {
     address: String,
-    owner_id: Uuid,
+    #[serde(flatten)]
+    options: crate::directory::AliasOptions,
 }
 async fn add_alias(
     State(state): State<HttpState>,
@@ -772,7 +805,7 @@ async fn add_alias(
 ) -> Result<StatusCode, ApiError> {
     state
         .app
-        .add_alias(&actor.user, &input.address, input.owner_id)
+        .write_alias(&actor.user, &input.address, Some(input.options), true)
         .await?;
     Ok(StatusCode::CREATED)
 }

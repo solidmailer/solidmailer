@@ -5,6 +5,10 @@ export interface User {
   role: 'admin' | 'user';
   active: boolean;
   quota_bytes: number;
+  used_bytes: number;
+  managed_domains: string[];
+  editable: boolean;
+  default_sender?: string;
 }
 export interface Address {
   name?: string | null;

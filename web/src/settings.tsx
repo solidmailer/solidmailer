@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, checkSet, date, jmap } from './api';
+import { api, bytes, checkSet, date, jmap } from './api';
 import type { Get, Identity, SetResult, User } from './api';
 import { ActionForm, Field, Icon, Loading, Modal, Notice, text, useLoad } from './ui';
 interface Credential {
@@ -11,10 +11,12 @@ export function AccountSettings({
   user,
   notify,
   signedOut,
+  updated,
 }: {
   user: User;
   notify: (message: string, error?: boolean) => void;
   signedOut: () => void;
+  updated: (user: User) => void;
 }) {
   const [epoch, setEpoch] = useState(0);
   const [adding, setAdding] = useState(false);
@@ -32,7 +34,9 @@ export function AccountSettings({
         <div>
           <span className="eyebrow">YOUR ACCOUNT</span>
           <h1>Make yourself at home.</h1>
-          <p>{user.email}</p>
+          <p>
+            {user.email} · {bytes(user.used_bytes)} of {bytes(user.quota_bytes)} used
+          </p>
         </div>
       </div>
       {data.error && <Notice error>{data.error}</Notice>}
@@ -135,6 +139,30 @@ export function AccountSettings({
       </div>
       <section className="card">
         <h2>Sender identities</h2>
+        {data.data && (
+          <ActionForm
+            submit="Save default sender"
+            action={async (form) => {
+              const address = text(form, 'sender');
+              await api('/api/sender', 'PUT', { address });
+              updated({ ...user, default_sender: address });
+              notify('Default sender saved.');
+            }}
+          >
+            <Field
+              label="Default sender for new messages"
+              help="Replies use the address the original message was sent to when possible."
+            >
+              <select name="sender" defaultValue={user.default_sender || user.email}>
+                {data.data.identities.map((i) => (
+                  <option key={i.id} value={i.email}>
+                    {i.email}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </ActionForm>
+        )}
         <p className="muted">
           These addresses are assigned by your administrator. Your display name, signature and
           default Bcc are shared with JMAP clients.

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api, bytes, date } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from './ui';
-import { AdminUsers } from './admin-users';
-import { AdminAliases, AdminDomains } from './admin-domains';
+import { AdminDirectory } from './admin-users';
+import { AdminDomains } from './admin-domains';
 import { ManagementAccess } from './admin-access';
 import { CloudflareConnection } from './admin-integrations';
 import { AdminLogs } from './admin-logs';
@@ -40,6 +40,7 @@ const navigation = [
   ['users', 'users', 'Accounts'],
   ['domains', 'globe', 'Domains'],
   ['aliases', 'link', 'Aliases'],
+  ['forwarders', 'send', 'Forwarders'],
   ['queue', 'send', 'Delivery queue'],
   ['security', 'shield', 'Security'],
   ['protocols', 'link', 'Protocols'],
@@ -47,26 +48,42 @@ const navigation = [
   ['updates', 'refresh', 'Updates'],
 ];
 export function Admin({
-  section,
+  route,
+  server,
+  hostname,
   notify,
 }: {
-  section: string;
+  route: string;
+  server: boolean;
+  hostname: string;
   notify: (message: string, error?: boolean) => void;
 }) {
+  const [, rawSection, domain, tab] = route.split('/');
+  const visible = server
+    ? navigation
+    : navigation.filter(([id]) => ['domains', 'users', 'aliases', 'forwarders'].includes(id));
+  const section = visible.some(([id]) => id === rawSection)
+    ? rawSection
+    : server
+      ? 'overview'
+      : 'domains';
   const [epoch, setEpoch] = useState(0);
-  const data = useLoad(() => api<Overview>('/api/admin/overview'), [epoch]);
+  const data = useLoad(
+    async () => (server ? api<Overview>('/api/admin/overview') : undefined),
+    [epoch, server],
+  );
   useEffect(() => {
-    if (section !== 'overview') return;
+    if (!server || section !== 'overview') return;
     const timer = setInterval(() => setEpoch((value) => value + 1), 30000);
     return () => clearInterval(timer);
   }, [section]);
   return (
     <section className="section-layout">
       <aside className="section-nav">
-        <span className="eyebrow">YOUR SERVER</span>
+        <span className="eyebrow">{server ? 'YOUR SERVER' : 'YOUR DOMAINS'}</span>
         <h2>Administration</h2>
         <nav aria-label="Administration">
-          {navigation.map(([id, icon, name]) => (
+          {visible.map(([id, icon, name]) => (
             <a key={id} href={`#admin/${id}`} className={section === id ? 'active' : ''}>
               <Icon name={icon} size={18} />
               {name}
@@ -76,15 +93,20 @@ export function Admin({
       </aside>
       <div className="section-content">
         {data.error && <Notice error>{data.error}</Notice>}
-        {section === 'users' ? (
-          <AdminUsers notify={notify} />
-        ) : section === 'domains' ? (
+        {section === 'domains' && !domain ? (
           <AdminDomains
-            hostname={data.data?.settings.hostname || location.hostname}
+            server={server}
+            hostname={data.data?.settings.hostname || hostname}
             notify={notify}
           />
-        ) : section === 'aliases' ? (
-          <AdminAliases notify={notify} />
+        ) : ['domains', 'aliases', 'forwarders', 'users'].includes(section) ? (
+          <AdminDirectory
+            key={route}
+            server={server}
+            domainName={section === 'domains' ? domain : undefined}
+            section={section === 'domains' ? tab || 'users' : section}
+            notify={notify}
+          />
         ) : section === 'queue' ? (
           <Queue notify={notify} />
         ) : section === 'logs' ? (

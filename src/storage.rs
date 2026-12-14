@@ -221,6 +221,12 @@ impl App {
     /// Delete only unreferenced blobs; KEY SHARE locks in writers make concurrent
     /// creation/import safe. Work is bounded to keep cleanup from starving mail.
     pub async fn collect_blobs(&self) -> Result<u64> {
+        sqlx::query("DELETE FROM forward_receipts WHERE expires_at<now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM vacation_history WHERE replied_at<now()-interval '30 days'")
+            .execute(&self.pool)
+            .await?;
         let removed=sqlx::query("WITH garbage AS (SELECT id FROM blobs b WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM queue q WHERE q.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM uploads a WHERE a.blob_id=b.id) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 128) DELETE FROM blobs b USING garbage g WHERE b.id=g.id").execute(&self.pool).await?;
         Ok(removed.rows_affected())
     }

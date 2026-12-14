@@ -80,6 +80,12 @@ export function Compose({
   const selected =
     identities.data?.list.find((item) => item.id === identity) ||
     identities.data?.list.find((item) => item.email === initial?.from?.[0]?.email) ||
+    [...(reply?.to || []), ...(reply?.cc || [])]
+      .map((a) =>
+        identities.data?.list.find((i) => i.email.toLowerCase() === a.email.toLowerCase()),
+      )
+      .find(Boolean) ||
+    identities.data?.list.find((item) => item.email === user.default_sender) ||
     identities.data?.list.find((item) => item.email === user.email) ||
     identities.data?.list[0];
   useEffect(() => {

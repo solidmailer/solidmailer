@@ -6,7 +6,7 @@ use crate::{
     mail,
 };
 use anyhow::{Context, Result, ensure};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -14,6 +14,14 @@ use uuid::Uuid;
 pub(crate) struct Plan {
     pub local: BTreeMap<Uuid, Vec<String>>,
     pub remote: BTreeSet<String>,
+    // Keep the original envelope separate from private delivery targets.
+    inboxes: BTreeMap<Uuid, Vec<String>>,
+    direct: BTreeMap<Uuid, Vec<String>>,
+    fallback: BTreeMap<Uuid, Vec<String>>,
+    forwards: BTreeMap<String, (Uuid, String, bool)>,
+    reply_to: Option<Uuid>,
+    reply_external: bool,
+    vacations: bool,
 }
 #[derive(Debug, thiserror::Error)]
 #[error("one or more hosted recipients do not exist")]
@@ -22,17 +30,52 @@ pub(crate) async fn resolve(
     tx: &mut Transaction<'_, Postgres>,
     recipients: &[String],
     authenticated: bool,
+    from: &str,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut invalid = Vec::new();
     for recipient in recipients {
         let address = config::transport_email(recipient).map_err(core::invalid)?;
         let hosted = config::email(&address).map_err(core::invalid)?;
-        let owner:Option<Uuid>=sqlx::query_scalar("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR EXISTS(SELECT 1 FROM aliases a WHERE a.address=$1 AND a.owner_id=u.id)) LIMIT 1").bind(&hosted).fetch_optional(&mut **tx).await?;
-        if let Some(owner) = owner {
-            let addresses = plan.local.entry(owner).or_default();
-            if !addresses.contains(&address) {
-                addresses.push(address);
+        let hit: Option<(Uuid, String, String)> =
+            sqlx::query_as("SELECT account,kind,matched FROM sm_recipient($1)")
+                .bind(&hosted)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some((owner, kind, matched)) = hit {
+            plan.local.entry(owner).or_default().push(address.clone());
+            if kind == "receipt" {
+                plan.inboxes.entry(owner).or_default().push(address);
+                continue;
+            }
+            let standalone = kind == "forwarder";
+            if matches!(kind.as_str(), "mailbox" | "alias") {
+                plan.direct.entry(owner).or_default().push(address.clone());
+            }
+            let targets:Vec<(bool,String,Option<Uuid>,String)>=sqlx::query_as(
+                "SELECT r.keep_copy,t.destination,t.local_id,r.address FROM forward_routes r JOIN forward_targets t ON t.address=r.address LEFT JOIN users u ON t.local_id=u.id
+                 WHERE r.owner_id=$1 AND r.standalone=$2 AND (NOT $2 OR r.address=$3) AND t.verified
+                 AND (u.active OR (t.local_id IS NULL AND NOT EXISTS(SELECT 1 FROM domains WHERE name=split_part(t.destination,'@',2))))"
+            ).bind(owner).bind(standalone).bind(&matched).fetch_all(&mut **tx).await?;
+            if !standalone && targets.first().is_none_or(|t| t.0) {
+                plan.inboxes.entry(owner).or_default().push(address.clone());
+            }
+            for (_, to, local, source) in targets {
+                if let Some(id) = local {
+                    plan.inboxes.entry(id).or_default().push(to);
+                } else {
+                    if !standalone {
+                        plan.fallback
+                            .entry(owner)
+                            .or_default()
+                            .push(address.clone());
+                    }
+                    plan.forwards.entry(to).or_insert((
+                        owner,
+                        crate::directory::host(&source).to_owned(),
+                        standalone,
+                    ));
+                }
             }
         } else {
             let hosted: bool = sqlx::query_scalar(
@@ -52,6 +95,32 @@ pub(crate) async fn resolve(
     if !invalid.is_empty() {
         return Err(anyhow::Error::new(CoreError::NotFound).context(InvalidRecipients(invalid)));
     }
+    ensure!(
+        plan.inboxes.len() + plan.forwards.len() + plan.remote.len() <= 200,
+        CoreError::Quota
+    );
+    if !plan.direct.is_empty() && !from.is_empty() {
+        plan.vacations = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM mail_rules WHERE owner_id=ANY($1) AND vacation<>'')",
+        )
+        .bind(plan.direct.keys().copied().collect::<Vec<_>>())
+        .fetch_one(&mut **tx)
+        .await?;
+        if plan.vacations {
+            plan.reply_to = sqlx::query_scalar(
+                "SELECT account FROM sm_recipient($1) WHERE kind IN ('mailbox','alias')",
+            )
+            .bind(from.to_ascii_lowercase())
+            .fetch_optional(&mut **tx)
+            .await?;
+            plan.reply_external = !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM domains WHERE name=$1)",
+            )
+            .bind(crate::directory::host(from))
+            .fetch_one(&mut **tx)
+            .await?;
+        }
+    }
     Ok(plan)
 }
 pub(crate) async fn lock(
@@ -59,14 +128,23 @@ pub(crate) async fn lock(
     plans: &[&Plan],
     sender: Option<Uuid>,
 ) -> Result<()> {
-    if plans.iter().any(|plan| !plan.remote.is_empty()) {
+    if plans
+        .iter()
+        .any(|plan| !plan.remote.is_empty() || !plan.forwards.is_empty() || plan.reply_external)
+    {
         sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
             .execute(&mut **tx)
             .await?;
     }
     let owners = plans
         .iter()
-        .flat_map(|plan| plan.local.keys().copied())
+        .flat_map(|plan| {
+            plan.local
+                .keys()
+                .chain(plan.inboxes.keys())
+                .copied()
+                .chain(plan.reply_to)
+        })
         .chain(sender)
         .collect::<BTreeSet<_>>();
     for owner in owners {
@@ -80,6 +158,7 @@ pub(crate) struct Outcome {
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist(
+    app: &App,
     tx: &mut Transaction<'_, Postgres>,
     plan: &Plan,
     envelope_from: &str,
@@ -112,20 +191,17 @@ pub(crate) async fn persist(
         jobs: Vec::new(),
         notices: Vec::new(),
     };
-    for owner in plan.local.keys() {
-        let inbox: Uuid =
-            sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='inbox'")
-                .bind(owner)
-                .fetch_one(&mut **tx)
-                .await?;
-        let (message, _, seq) =
-            core::append_tx(tx, *owner, inbox, blob, parsed, raw.len() as i64, &[], None).await?;
-        // Transport delivery is distinguishable from imports and ordinary
-        // mailbox copies. Keep that fact in the same committed journal entry.
-        sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
-            .bind(owner).bind(inbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;
-        outcome.notices.push((*owner, seq));
-    }
+    deliver_local(
+        app,
+        tx,
+        plan,
+        envelope_from,
+        blob,
+        raw,
+        parsed,
+        &mut outcome,
+    )
+    .await?;
     if save_sent {
         let owner = sender.context("saving Sent requires an authenticated sender")?;
         let sent: Uuid =
@@ -168,7 +244,7 @@ pub(crate) async fn allowed_sender(
     address: &str,
 ) -> Result<bool> {
     let address = config::email(address).map_err(core::invalid)?;
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(owner).bind(address).fetch_one(&mut **tx).await?)
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM sending_aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(owner).bind(address).fetch_one(&mut **tx).await?)
 }
 
 impl App {
@@ -209,4 +285,193 @@ impl App {
         )
         .await
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_local(
+    app: &App,
+    tx: &mut Transaction<'_, Postgres>,
+    plan: &Plan,
+    from: &str,
+    blob: Uuid,
+    raw: &[u8],
+    parsed: &mail::Metadata,
+    out: &mut Outcome,
+) -> Result<()> {
+    use crate::{filters, forwarding};
+    let mut inboxes = plan.inboxes.clone();
+    if !plan.forwards.is_empty() {
+        let hostname: String = sqlx::query_scalar("SELECT hostname FROM settings WHERE singleton")
+            .fetch_one(&mut **tx)
+            .await?;
+        let headers = &parsed.search_fields["headers"];
+        let looped = headers["x-solidmailer-forwarded"]
+            .as_array()
+            .is_some_and(|h| {
+                h.len() >= 8
+                    || h.iter().any(|v| {
+                        v.as_str()
+                            .is_some_and(|name| name.trim().eq_ignore_ascii_case(&hostname))
+                    })
+            });
+        if looped {
+            ensure!(
+                !plan.forwards.values().any(|t| t.2),
+                CoreError::Invalid("Forwarding loop".into())
+            );
+            for (id, addresses) in &plan.fallback {
+                inboxes.entry(*id).or_default().extend(addresses.clone());
+            }
+        } else {
+            // Prepend a loop marker. Keep the original DKIM headers and body intact.
+            let mut forwarded = format!("X-solidMailer-Forwarded: {hostname}\r\n").into_bytes();
+            forwarded.extend_from_slice(raw);
+            let fblob = core::store_blob(tx, &forwarded).await?;
+            for (to, (owner, domain, _)) in &plan.forwards {
+                if plan.remote.contains(to) {
+                    continue;
+                }
+                // Opaque local return paths accept asynchronous DSNs for the
+                // responsible mailbox. Never relay a bounce to an untrusted sender.
+                let mut reverse = String::new();
+                if !from.is_empty() {
+                    reverse = format!("srs0={}@{domain}", Uuid::new_v4().simple());
+                    config::email(&reverse).map_err(core::invalid)?;
+                    sqlx::query("INSERT INTO forward_receipts(address,owner_id) VALUES($1,$2)")
+                        .bind(&reverse)
+                        .bind(owner)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+                let job = forwarding::enqueue(
+                    tx,
+                    *owner,
+                    &reverse,
+                    to,
+                    fblob,
+                    forwarded.len() as i64,
+                    "forward",
+                )
+                .await?;
+                out.jobs.push(job);
+            }
+        }
+    }
+    for (owner, addresses) in &inboxes {
+        let rules = filters::load(tx, *owner).await?;
+        let fallback = || BTreeMap::from([("INBOX".to_owned(), Vec::new())]);
+        let folders = if let Some(r) = rules.filter(|r| !r.sieve.is_empty()) {
+            filters::filing(&r.sieve, raw, from, addresses).unwrap_or_else(|_| {
+                tracing::warn!("Sieve evaluation failed, delivering to INBOX");
+                fallback()
+            })
+        } else {
+            fallback()
+        };
+        let mut delivered = BTreeSet::new();
+        for (folder, flags) in folders {
+            let mailbox:Uuid=sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND (name=$2 OR role='inbox') ORDER BY (name=$2) DESC LIMIT 1").bind(owner).bind(&folder).fetch_one(&mut **tx).await?;
+            if !delivered.insert(mailbox) {
+                continue;
+            }
+            let (message, _, seq) = core::append_tx(
+                tx,
+                *owner,
+                mailbox,
+                blob,
+                parsed,
+                raw.len() as i64,
+                &flags,
+                None,
+            )
+            .await?;
+            sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
+                .bind(owner).bind(mailbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;
+            out.notices.push((*owner, seq));
+        }
+    }
+    if plan.vacations && (plan.reply_to.is_some() || plan.reply_external) {
+        for (owner, addresses) in &plan.direct {
+            if Some(*owner) == plan.reply_to || !out.notices.iter().any(|(id, _)| id == owner) {
+                continue;
+            }
+            let Some(rules) = filters::load(tx, *owner).await? else {
+                continue;
+            };
+            // Match a visible direct recipient. Do not expose a primary address
+            // behind a receive-only alias or an unrelated blind copy.
+            let Some(recipient) = addresses
+                .iter()
+                .find(|addr| filters::eligible(&rules, parsed, from, std::slice::from_ref(*addr)))
+            else {
+                continue;
+            };
+            let email:Option<String>=sqlx::query_scalar("SELECT matched FROM sm_recipient($1) WHERE account=$2 AND (kind='mailbox' OR matched IN(SELECT address FROM sending_aliases WHERE owner_id=$2))")
+                .bind(recipient.to_ascii_lowercase()).bind(owner).fetch_optional(&mut **tx).await?;
+            let Some(email) = email else {
+                continue;
+            };
+            // A full reply destination or failed signature must not lose inbound mail.
+            let mut attempt = tx.begin().await?;
+            let result = async {
+                if !filters::reserve(&mut attempt, *owner, from, rules.days).await? {
+                    return Ok(None);
+                }
+                let reply = app
+                    .automatic_message(
+                        &mut attempt,
+                        &email,
+                        from,
+                        &rules.subject,
+                        &rules.vacation,
+                        true,
+                    )
+                    .await?;
+                let blob = core::store_blob(&mut attempt, &reply).await?;
+                if let Some(id) = plan.reply_to {
+                    let inbox = sqlx::query_scalar(
+                        "SELECT id FROM mailboxes WHERE owner_id=$1 AND role='inbox'",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *attempt)
+                    .await?;
+                    let (_, _, seq) = core::append_tx(
+                        &mut attempt,
+                        id,
+                        inbox,
+                        blob,
+                        &mail::metadata(&reply)?,
+                        reply.len() as i64,
+                        &[],
+                        None,
+                    )
+                    .await?;
+                    return Ok(Some((id, seq)));
+                }
+                forwarding::enqueue(
+                    &mut attempt,
+                    *owner,
+                    "",
+                    from,
+                    blob,
+                    reply.len() as i64,
+                    "vacation",
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(None)
+            }
+            .await;
+            match result {
+                Ok(notice) => {
+                    attempt.commit().await?;
+                    out.notices.extend(notice);
+                }
+                Err(_) => {
+                    attempt.rollback().await?;
+                    tracing::warn!("Could not send automatic reply");
+                }
+            }
+        }
+    }
+    Ok(())
 }

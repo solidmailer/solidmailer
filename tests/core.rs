@@ -23,6 +23,8 @@ mod management_access;
 
 #[path = "support/administration.rs"]
 mod administration;
+#[path = "support/directory.rs"]
+mod directory;
 
 struct Fixture {
     app: Arc<App>,

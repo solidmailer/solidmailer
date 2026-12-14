@@ -8,9 +8,12 @@ pub mod dav;
 pub mod db;
 pub mod delivery;
 mod delivery_store;
+pub mod directory;
 pub mod dns;
 #[cfg(feature = "exchange")]
 pub mod exchange;
+pub mod filters;
+pub mod forwarding;
 pub mod http;
 pub mod integrations;
 pub mod jmap;

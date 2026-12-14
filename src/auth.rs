@@ -33,10 +33,13 @@ impl Principal {
             sqlx::query_scalar("SELECT p.secret_hash FROM app_passwords p JOIN users u ON u.id=p.owner_id WHERE u.id=$1 AND u.active AND p.id=$2")
                 .bind(self.user.id).bind(credential).fetch_optional(pool).await?
         } else {
-            sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1 AND active")
-                .bind(self.user.id)
-                .fetch_optional(pool)
-                .await?
+            sqlx::query_scalar(
+                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2",
+            )
+            .bind(self.user.id)
+            .bind(&self.user.email)
+            .fetch_optional(pool)
+            .await?
         };
         Ok(current.is_some_and(|hash| verify_token(&hash, &self.fingerprint)))
     }
@@ -52,10 +55,13 @@ impl Principal {
             .fetch_optional(connection)
             .await?
         } else {
-            sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1 AND active FOR SHARE")
-                .bind(self.user.id)
-                .fetch_optional(connection)
-                .await?
+            sqlx::query_scalar(
+                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2 FOR SHARE",
+            )
+            .bind(self.user.id)
+            .bind(&self.user.email)
+            .fetch_optional(connection)
+            .await?
         };
         Ok(current.is_some_and(|hash| verify_token(&hash, &self.fingerprint)))
     }

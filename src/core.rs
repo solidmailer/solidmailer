@@ -497,7 +497,7 @@ impl App {
         role: &str,
         quota: i64,
     ) -> Result<User> {
-        self.require_admin(actor).await?;
+        self.require_operator(actor).await?;
         let address = config::email(address).map_err(invalid)?;
         let domain = address
             .rsplit_once('@')
@@ -505,26 +505,18 @@ impl App {
             .1
             .to_string();
         ensure!(
-            matches!(role, "admin" | "user") && quota > 0 && name.len() <= 256,
+            matches!(role, "admin" | "user")
+                && (1..=107374182400000).contains(&quota)
+                && name.len() <= 256,
             CoreError::Invalid("invalid account options".into())
         );
         let _slot = self.auth_slots.acquire().await?;
         let hash = auth::hash_password(password).await.map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
-        crate::management::lock_admin(&mut tx, actor).await?;
-        sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
-            .execute(&mut *tx)
-            .await?;
-        ensure!(
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM domains WHERE name=$1 AND active)"
-            )
-            .bind(&domain)
-            .fetch_one(&mut *tx)
-            .await?,
-            CoreError::NotFound
-        );
-        ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1 UNION ALL SELECT 1 FROM aliases WHERE address=$1)").bind(&address).fetch_one(&mut *tx).await?,CoreError::Conflict);
+        let scope = crate::directory::Scope::load(&mut tx, actor, true).await?;
+        scope.domain(&domain)?;
+        ensure!(scope.global || role == "user", CoreError::Forbidden);
+        crate::directory::vacant(&mut tx, &address).await?;
         let id = Uuid::new_v4();
         create_user_tx(&mut tx, id, &address, name, &domain, &hash, role, quota).await?;
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES ($1,'user.created',$2)")
@@ -539,19 +531,31 @@ impl App {
     }
 
     pub async fn set_password(&self, actor: &User, owner: Uuid, password: String) -> Result<()> {
-        ensure!(
-            db::user(&self.pool, actor.id)
-                .await?
-                .is_some_and(|user| user.is_admin() || user.id == owner),
-            CoreError::Forbidden
-        );
+        if actor.id != owner {
+            self.require_operator(actor).await?;
+        }
         let _slot = self.auth_slots.acquire().await?;
         let hash = auth::hash_password(password).await.map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
-            .execute(&mut *tx)
-            .await?;
-        ensure!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND active AND (role='admin' OR id=$2))").bind(actor.id).bind(owner).fetch_one(&mut *tx).await?,CoreError::Forbidden);
+        if actor.id != owner {
+            crate::directory::Scope::load(&mut tx, actor, true)
+                .await?
+                .account(&mut tx, owner)
+                .await?;
+        } else {
+            sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
+                .execute(&mut *tx)
+                .await?;
+            ensure!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND active)"
+                )
+                .bind(owner)
+                .fetch_one(&mut *tx)
+                .await?,
+                CoreError::Forbidden
+            );
+        }
         let result = sqlx::query("UPDATE users SET password_hash=$1 WHERE id=$2")
             .bind(hash)
             .bind(owner)
@@ -624,8 +628,12 @@ impl App {
 
     pub async fn resolve_recipient(&self, address: &str) -> Result<Option<Uuid>> {
         let normalized = config::email(address).map_err(invalid)?;
-        Ok(sqlx::query_scalar::<_,Uuid>("SELECT u.id FROM users u JOIN domains d ON d.name=split_part($1,'@',2) WHERE u.active AND d.active AND (u.email=$1 OR u.id IN(SELECT owner_id FROM aliases WHERE address=$1)) LIMIT 1")
-            .bind(normalized).fetch_optional(&self.pool).await?)
+        Ok(
+            sqlx::query_scalar::<_, Uuid>("SELECT account FROM sm_recipient($1)")
+                .bind(normalized)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn is_local_domain(&self, address: &str) -> Result<bool> {
@@ -643,7 +651,7 @@ impl App {
     pub async fn can_send_as(&self, user: &User, address: &str) -> Result<bool> {
         let normalized = config::email(address).map_err(invalid)?;
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))",
+            "SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM sending_aliases a WHERE a.owner_id=u.id AND a.address=$2)))",
         )
         .bind(user.id)
         .bind(normalized)
@@ -878,13 +886,16 @@ impl App {
                 .chain(mail::sender_addresses(&raw).map_err(invalid)?)
             {
                 let address = config::email(&address).map_err(invalid)?;
-                let permitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(address).fetch_one(&mut *tx).await?;
+                let permitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM sending_aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(address).fetch_one(&mut *tx).await?;
                 ensure!(permitted, CoreError::Forbidden);
             }
         }
-        let plan = crate::delivery_store::resolve(&mut tx, recipients, sender.is_some()).await?;
+        let plan =
+            crate::delivery_store::resolve(&mut tx, recipients, sender.is_some(), envelope_from)
+                .await?;
         crate::delivery_store::lock(&mut tx, &[&plan], sender.map(|user| user.id)).await?;
         let outcome = crate::delivery_store::persist(
+            self,
             &mut tx,
             &plan,
             envelope_from,

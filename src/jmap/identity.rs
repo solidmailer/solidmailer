@@ -40,7 +40,7 @@ async fn read(
     ids: Option<&[String]>,
     limit: usize,
 ) -> Result<Vec<Identity>> {
-    let rows:Vec<Identity>=sqlx::query_as("WITH addresses AS(SELECT u.email address,u.display_name name FROM users u JOIN domains d ON d.name=u.domain WHERE u.id=$1 AND u.active AND d.active UNION SELECT a.address,u.display_name FROM aliases a JOIN users u ON u.id=a.owner_id JOIN domains d ON d.name=split_part(a.address,'@',2) WHERE u.id=$1 AND u.active AND d.active) SELECT a.address,COALESCE(p.name,a.name) name,p.reply_to,p.bcc,COALESCE(p.text_signature,'') text_signature,COALESCE(p.html_signature,'') html_signature FROM addresses a LEFT JOIN identity_settings p ON p.owner_id=$1 AND p.address=a.address WHERE ($2::text[] IS NULL OR 'i_'||encode(sha256(convert_to('solidmailer.identity.v1:'||$1::uuid::text||':'||a.address,'UTF8')),'hex')=ANY($2)) ORDER BY a.address LIMIT $3").bind(owner).bind(ids.map(|ids|ids.to_vec())).bind(limit as i64+1).fetch_all(&mut **tx).await?;
+    let rows:Vec<Identity>=sqlx::query_as("WITH addresses AS(SELECT u.email address,u.display_name name FROM users u JOIN domains d ON d.name=u.domain WHERE u.id=$1 AND u.active AND d.active UNION SELECT a.address,u.display_name FROM sending_aliases a JOIN users u ON u.id=a.owner_id JOIN domains d ON d.name=split_part(a.address,'@',2) WHERE u.id=$1 AND u.active AND d.active) SELECT a.address,COALESCE(p.name,a.name) name,p.reply_to,p.bcc,COALESCE(p.text_signature,'') text_signature,COALESCE(p.html_signature,'') html_signature FROM addresses a LEFT JOIN identity_settings p ON p.owner_id=$1 AND p.address=a.address WHERE ($2::text[] IS NULL OR 'i_'||encode(sha256(convert_to('solidmailer.identity.v1:'||$1::uuid::text||':'||a.address,'UTF8')),'hex')=ANY($2)) ORDER BY a.address LIMIT $3").bind(owner).bind(ids.map(|ids|ids.to_vec())).bind(limit as i64+1).fetch_all(&mut **tx).await?;
     ensure!(rows.len() <= limit, fail("requestTooLarge"));
     Ok(rows)
 }
@@ -177,7 +177,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &Context) -> Res
             .ok()
             .and_then(|email| config::email(email).ok())
         {
-            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(email).fetch_one(&mut *tx).await?
+            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users u JOIN domains d ON d.name=split_part($2,'@',2) WHERE u.id=$1 AND u.active AND d.active AND (u.email=$2 OR EXISTS(SELECT 1 FROM sending_aliases a WHERE a.owner_id=u.id AND a.address=$2)))").bind(user.id).bind(email).fetch_one(&mut *tx).await?
         } else {
             false
         };

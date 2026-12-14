@@ -1,6 +1,6 @@
 # Administration tools
 
-These additions are unreleased. The published v0.0.2 binaries do not include them.
+For mailbox and domain operations, see [mailboxes and routing](MAILBOXES.md).
 Older `/#admin/...` bookmarks open the canonical `/admin/#admin/...` portal in
 versions that include the new management tools.
 
