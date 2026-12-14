@@ -3,6 +3,7 @@ import { api, bytes, date } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from './ui';
 import { AdminUsers } from './admin-users';
 import { AdminAliases, AdminDomains } from './admin-domains';
+import { ManagementAccess } from './admin-access';
 interface Settings {
   hostname: string;
   primary_domain: string;
@@ -221,10 +222,11 @@ function Security({
       <div className="section-heading">
         <div>
           <h1>Security</h1>
-          <p>Server identity, trusted TLS and certificate renewal.</p>
+          <p>Management access, server identity and trusted TLS.</p>
         </div>
       </div>
       {settings.tls_error && <Notice error>{settings.tls_error}</Notice>}
+      <ManagementAccess saved={saved} />
       <div className="settings-grid">
         <section className="card">
           <h2>Identity & renewal</h2>

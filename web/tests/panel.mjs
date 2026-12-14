@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, expect } from '@playwright/test';
 import { verifySessionRaces } from './session.mjs';
+import { verifyManagementAccess } from './management-access.mjs';
 
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
@@ -424,6 +425,7 @@ try {
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   assert.equal(errors.length, 0, errors.join('\n'));
   await verifySessionRaces(browser, base, fixture, artifacts);
+  await verifyManagementAccess(browser, base, fixture, artifacts);
   console.log(
     'Browser setup, administration, draft, delivery, attachment, isolation, hostile HTML, tracking and mobile checks passed.',
   );

@@ -18,6 +18,9 @@ mod credential_sessions;
 #[path = "support/direct_management.rs"]
 mod direct_management;
 
+#[path = "support/management_access.rs"]
+mod management_access;
+
 struct Fixture {
     app: Arc<App>,
     database: String,
@@ -5660,6 +5663,18 @@ async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
     let admin = fixture.admin().await;
     fixture
         .app
+        .set_management_access(
+            Some(&admin),
+            solidmailer::management_access::Update {
+                enabled: true,
+                username: "operator".into(),
+                password: Some("correct recovery gate password".into()),
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .app
         .create_app_password(admin.id, "Recovery epoch test")
         .await
         .unwrap();
@@ -5706,6 +5721,17 @@ async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
         "an old App reconnected across recovery and can apply cached native IDs"
     );
     let reopened = App::open(config).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM management_access_sessions")
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "offline recovery retained management access cookies"
+    );
+    let gate = reopened.management_access().await.unwrap();
+    assert!(gate.enabled);
+    assert_eq!(gate.username, "operator");
     let user = solidmailer::db::user(&reopened.pool, admin.id)
         .await
         .unwrap()
@@ -6224,6 +6250,54 @@ async fn root_cli_imports_certificates_as_the_service_data_owner() {
         &current.join("private-key.pem"),
     ] {
         assert_eq!(std::fs::metadata(path).unwrap().uid(), 62212);
+    }
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+            .env_remove("SOLIDMAILER_DATABASE_URL")
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "management-access",
+                "enable",
+                "--username",
+                "operator",
+                "--password-stdin",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"correct service owner gate password\n")
+            .await
+            .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(fixture.app.management_access().await.unwrap().enabled);
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+            .env_remove("SOLIDMAILER_DATABASE_URL")
+            .arg("--config")
+            .arg(&config)
+            .args(["management-access", "disable"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.app.management_access().await.unwrap().enabled);
     }
     std::fs::remove_dir_all(data.join("tls")).unwrap();
     let protected = directory.join("root-protected");

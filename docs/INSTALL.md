@@ -87,6 +87,10 @@ setting is absent.
 
 ## Updates and backups
 
+For planned optional administration password controls, see
+[management access](MANAGEMENT-ACCESS.md). That page marks the feature as
+unreleased until a release containing it is published.
+
 ```sh
 sudo solidmailer update --check
 sudo solidmailer update

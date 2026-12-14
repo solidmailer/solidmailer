@@ -27,6 +27,12 @@ never written to browser storage. Generated app credentials appear once and are
 cleared when their dialog closes. Server-side authorization remains authoritative
 for every API call; administrator views are also hidden from ordinary users.
 
+Unreleased: administration has a dedicated `/admin/` entry point and an optional
+[additional management password](MANAGEMENT-ACCESS.md). The gate uses a separate
+HttpOnly cookie and covers administration APIs on all HTTPS listeners. Browser
+API authentication failures advertise Bearer sessions instead of triggering a
+native Basic Auth prompt. JMAP and DAV retain their native client challenges.
+
 Existing SMTP, IMAP and POP3 sessions recheck their login credential before each
 command. Revocation closes that session; a password reset also invalidates human
 password sessions and all application credentials. Pending POP3 deletions are
@@ -52,6 +58,8 @@ test machine. The test verifies sandbox isolation and mobile navigation.
 It also pauses a refresh, injects both kinds of busy response, checks retained
 folders and reader, and verifies a rejected send is repeated only after an
 explicit user action with its attachment bytes preserved.
+It also verifies the optional management gate, independent administrator login,
+Basic credential scope, password rotation and disabling the gate.
 
 Set `SOLIDMAILER_TEST_DATABASE_URL` to an isolated PostgreSQL server and install
 Playwright Chromium with `pnpm --dir web exec playwright install --with-deps chromium`.

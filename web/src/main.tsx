@@ -15,11 +15,20 @@ interface Status {
   hostname: string;
   version: string;
 }
+const managementPortal = location.pathname === '/admin/';
+function currentRoute() {
+  const route = location.hash.slice(1) || (managementPortal ? 'admin/overview' : 'mail');
+  if (!managementPortal && route.startsWith('admin/')) {
+    location.replace(`/admin/#${route}`);
+  }
+  return route;
+}
 function App() {
   const [status, setStatus] = useState<Status>();
   const [user, setUser] = useState<User | null>();
   const [error, setError] = useState('');
-  const [route, setRoute] = useState(location.hash.slice(1) || 'mail');
+  const [route, setRoute] = useState(currentRoute);
+  const [managementRequired, setManagementRequired] = useState(false);
   const [toast, setToast] = useState<{ message: string; error: boolean }>();
   const account = useRef<User | null | undefined>(undefined);
   const principal = useRef(0);
@@ -33,6 +42,7 @@ function App() {
     account.current = next;
     setUser(next);
     setError('');
+    setManagementRequired(false);
     if (clearToast) setToast(undefined);
   }
   function refreshAccount(next: User) {
@@ -67,12 +77,16 @@ function App() {
     }
   }
   useEffect(() => {
-    const hash = () => setRoute(location.hash.slice(1) || 'mail');
+    const hash = () => setRoute(currentRoute());
     const expired = (event: Event) => {
       if (isCurrentSession((event as CustomEvent<number>).detail)) changeAccount(null);
     };
+    const managementExpired = (event: Event) => {
+      if (isCurrentSession((event as CustomEvent<number>).detail)) setManagementRequired(true);
+    };
     window.addEventListener('hashchange', hash);
     window.addEventListener('solidmailer:unauthorized', expired);
+    window.addEventListener('solidmailer:management-required', managementExpired);
     void load();
     const timer = setInterval(() => {
       if (!account.current) return;
@@ -86,6 +100,7 @@ function App() {
     return () => {
       window.removeEventListener('hashchange', hash);
       window.removeEventListener('solidmailer:unauthorized', expired);
+      window.removeEventListener('solidmailer:management-required', managementExpired);
       clearInterval(timer);
       invalidateSession();
     };
@@ -124,27 +139,27 @@ function App() {
                 if (isCurrentSession(version)) setStatus(next);
               })
               .catch(() => undefined);
-            location.hash = 'mail';
+            location.hash = managementPortal ? 'admin/overview' : 'mail';
           }}
         />
       ) : (
         <div className="workspace" key={principal.current}>
           <aside className="rail">
-            <a className="rail-brand" href="#mail" aria-label="solidMailer home">
+            <a className="rail-brand" href="/#mail" aria-label="solidMailer home">
               <img src="/assets/mark.svg" alt="solidMailer" />
             </a>
             <nav aria-label="Workspace">
-              <a href="#mail" className={!administration && page !== 'settings' ? 'active' : ''}>
+              <a href="/#mail" className={!administration && page !== 'settings' ? 'active' : ''}>
                 <Icon name="mail" size={23} />
                 <span>Mail</span>
               </a>
               {user.role === 'admin' && (
-                <a href="#admin/overview" className={administration ? 'active' : ''}>
+                <a href="/admin/#admin/overview" className={administration ? 'active' : ''}>
                   <Icon name="grid" size={23} />
                   <span>Admin</span>
                 </a>
               )}
-              <a href="#settings" className={page === 'settings' ? 'active' : ''}>
+              <a href="/#settings" className={page === 'settings' ? 'active' : ''}>
                 <Icon name="settings" size={23} />
                 <span>Account</span>
               </a>
@@ -177,11 +192,19 @@ function App() {
                 <span className="status-dot" />
                 {status.hostname}
               </span>
-              <a href="#settings" className="account-label">
+              <a href="/#settings" className="account-label">
                 {user.display_name || user.email}
               </a>
             </header>
             <main className="app-main">
+              {administration && managementRequired && (
+                <Notice error>
+                  Unlock management access to continue administering your server.{' '}
+                  <button className="text-button" onClick={() => location.reload()}>
+                    Unlock management access
+                  </button>
+                </Notice>
+              )}
               {administration ? (
                 <Admin section={route.split('/')[1] || 'overview'} notify={notify} />
               ) : page === 'settings' ? (

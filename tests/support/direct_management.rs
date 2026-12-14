@@ -187,6 +187,71 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
             .unwrap()["configured"],
         true
     );
+    let response = client
+        .put(format!("{management}/api/admin/management-access"))
+        .header("Origin", &management)
+        .header("Cookie", cookie)
+        .json(&json!({"enabled":true,"username":"operator","password":"correct listener gate password"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let gate_cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    for address in &addresses[1..] {
+        let base = format!("https://{address}");
+        let response = client.get(format!("{base}/admin/")).send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        assert!(
+            response.headers()["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .contains("solidMailer Management")
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/admin/users"))
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/admin/users"))
+                .header("Cookie", format!("{cookie}; {gate_cookie}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/.well-known/jmap"))
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/admin/"))
+                .basic_auth("operator", Some("correct listener gate password"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
     server.kill().await.unwrap();
     fixture.close().await;
 }

@@ -17,6 +17,7 @@ pub mod mail;
 mod mail_index;
 mod mailbox_store;
 pub mod management;
+pub mod management_access;
 pub mod model;
 pub mod net;
 pub mod protocols;

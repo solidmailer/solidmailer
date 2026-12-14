@@ -3,7 +3,7 @@ use crate::http::HttpState;
 use axum::{
     Router,
     http::header,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 
@@ -14,6 +14,8 @@ pub fn routes() -> Router<HttpState> {
     Router::new()
         .route("/", get(index))
         .route("/setup", get(index))
+        .route("/admin", get(|| async { Redirect::permanent("/admin/") }))
+        .route("/admin/", get(index))
         .route(
             "/app.js",
             get(|| async {

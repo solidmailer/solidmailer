@@ -55,6 +55,9 @@ enum Command {
     Queue(QueueCommand),
     #[command(subcommand)]
     Tls(TlsCommand),
+    /// Configure an optional extra password for the administration portal.
+    #[command(subcommand)]
+    ManagementAccess(ManagementAccessCommand),
     /// Create a private PostgreSQL and server-configuration backup.
     Backup {
         #[arg(long)]
@@ -132,6 +135,21 @@ enum TlsCommand {
     Renew,
 }
 
+#[derive(Subcommand)]
+enum ManagementAccessCommand {
+    /// Print whether the additional management gate is enabled.
+    Status,
+    /// Set separate gate credentials; existing gate sessions are revoked.
+    Enable {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Disable the gate locally, including when its password has been lost.
+    Disable,
+}
+
 #[derive(Default)]
 struct Inputs {
     config: Option<Config>,
@@ -159,6 +177,7 @@ fn main() -> Result<()> {
             | Command::Alias(_)
             | Command::Queue(_)
             | Command::Tls(_)
+            | Command::ManagementAccess(_)
             | Command::Recover { .. }
     );
     if data_operation && rustix::process::geteuid().is_root() {
@@ -181,6 +200,12 @@ fn main() -> Result<()> {
                     UserCommand::Add { password_stdin, .. }
                     | UserCommand::Password { password_stdin, .. },
                 ) => inputs.password = Some(new_password(*password_stdin)?),
+                Command::ManagementAccess(ManagementAccessCommand::Enable {
+                    password_stdin,
+                    ..
+                }) => {
+                    inputs.password = Some(new_password(*password_stdin)?);
+                }
                 Command::Tls(TlsCommand::Import {
                     certificate,
                     private_key,
@@ -349,6 +374,43 @@ fn new_password(stdin: bool) -> Result<String> {
 
 async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result<()> {
     match command {
+        Command::ManagementAccess(command) => {
+            let status = match command {
+                ManagementAccessCommand::Status => app.management_access().await?,
+                ManagementAccessCommand::Enable {
+                    username,
+                    password_stdin,
+                } => {
+                    let password = match inputs.password.take() {
+                        Some(value) => value,
+                        None => new_password(password_stdin)?,
+                    };
+                    app.set_management_access(
+                        None,
+                        solidmailer::management_access::Update {
+                            enabled: true,
+                            username,
+                            password: Some(password),
+                        },
+                    )
+                    .await?
+                    .status
+                }
+                ManagementAccessCommand::Disable => {
+                    app.set_management_access(
+                        None,
+                        solidmailer::management_access::Update {
+                            enabled: false,
+                            username: String::new(),
+                            password: None,
+                        },
+                    )
+                    .await?
+                    .status
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
         Command::Check => {
             let version: String = sqlx::query_scalar("SHOW server_version")
                 .fetch_one(&app.pool)

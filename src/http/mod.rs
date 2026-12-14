@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
+mod management_access;
+
 #[derive(Clone)]
 pub struct HttpState {
     pub app: Arc<App>,
@@ -228,6 +230,12 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/credentials", get(credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
         .route("/api/admin/overview", get(overview))
+        .route(
+            "/api/admin/management-access",
+            get(management_access::status)
+                .put(management_access::update)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/admin/identity", put(identity))
         .route("/api/admin/tls", post(install_tls))
         .route("/api/admin/users", get(users).post(create_user))
@@ -239,6 +247,10 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/admin/queue", get(queue))
         .route("/api/admin/queue/{id}/retry", post(retry_queue))
         .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            management_access::browser_access,
+        ))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(300),
@@ -316,7 +328,10 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
 
 async fn request_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let maximum = if matches!(path, "/api/login" | "/api/setup") {
+    let maximum = if matches!(
+        path,
+        "/api/login" | "/api/setup" | "/api/admin/management-access"
+    ) {
         16 * 1024
     } else if path.starts_with("/mapi/") {
         256 * 1024

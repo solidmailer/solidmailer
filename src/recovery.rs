@@ -89,6 +89,12 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    sqlx::raw_sql(
+        "DELETE FROM management_access_sessions;
+         UPDATE management_access SET version=gen_random_uuid() WHERE singleton;",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::raw_sql("DELETE FROM sync_states; DELETE FROM exchange_devices;")
         .execute(&mut *tx)
         .await?;

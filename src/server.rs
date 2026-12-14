@@ -230,6 +230,7 @@ async fn housekeeping(app: Arc<App>) {
         interval.tick().await;
         let result=async {
             sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM management_access_sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;
