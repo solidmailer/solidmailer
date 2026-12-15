@@ -99,6 +99,9 @@ pub fn error(error: anyhow::Error) -> Value {
         object.insert("type".into(), fault.kind.into());
         return Value::Object(object);
     }
+    if error.is::<crate::traffic::SendingLimit>() {
+        return json!({"type":"overQuota","description":"Hourly or daily sending limit reached"});
+    }
     let kind = match crate::core::classify_error(&error) {
         Some(CoreError::NotFound) => "notFound",
         Some(CoreError::Forbidden | CoreError::Unauthorized) => "forbidden",

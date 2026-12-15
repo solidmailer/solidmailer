@@ -105,7 +105,10 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
         }
         Err(error) => {
             let permanent=error.downcast_ref::<Permanent>().is_some() || error.downcast_ref::<mail_send::Error>().is_some_and(|error|matches!(error,mail_send::Error::UnexpectedReply(response) if response.code/100==5));
-            let expired = chrono::Utc::now() - created > chrono::Duration::days(5);
+            let policy = app.traffic_policy().await?;
+            let age = chrono::Utc::now() - created;
+            let remaining = chrono::Duration::hours(i64::from(policy.expire_hours)) - age;
+            let expired = remaining.num_seconds() <= 0;
             let description = sanitize(&error.to_string());
             if permanent || expired {
                 // Retire the delivery independently of mailbox quota. A durable
@@ -123,9 +126,7 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
                 .await?;
                 tracing::warn!(queue_id=%id,"outbound delivery permanently failed; sender notification scheduled");
             } else {
-                let retry = (1800i64
-                    .saturating_mul(2i64.pow((attempts.saturating_sub(1) as u32).min(4))))
-                .min(6 * 3600);
+                let retry = policy.delay(attempts).min(remaining.num_seconds());
                 record_outcome(
                     app,
                     id,

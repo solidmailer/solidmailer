@@ -308,11 +308,13 @@ pub async fn connection(
                 let mut traced = trace.into_bytes();
                 traced.extend(raw);
                 let result = app
-                    .deliver(
+                    .deliver_traced(
                         envelope.as_deref().unwrap_or_default(),
                         &recipients,
                         traced,
                         sender.as_ref().map(|principal| &principal.user),
+                        false,
+                        identifier,
                     )
                     .await;
                 match result {
@@ -326,7 +328,15 @@ pub async fn connection(
                             Some(CoreError::Forbidden) => {
                                 "550 5.7.1 Message sender is not authorized\r\n"
                             }
+                            Some(CoreError::Quota) if error.is::<crate::storage::DiskReserve>() => {
+                                "452 4.3.1 Server storage temporarily unavailable\r\n"
+                            }
                             Some(CoreError::Quota) => "452 4.2.2 Mailbox quota exceeded\r\n",
+                            Some(CoreError::RateLimited)
+                                if error.is::<crate::traffic::SendingLimit>() =>
+                            {
+                                "452 4.7.0 Hourly or daily sending limit reached\r\n"
+                            }
                             Some(CoreError::Invalid(_)) => {
                                 "554 5.6.0 Message format or size is invalid\r\n"
                             }
@@ -338,6 +348,21 @@ pub async fn connection(
                                 "451 4.3.0 Temporary storage failure; retry later\r\n"
                             }
                         };
+                        crate::traffic::Event {
+                            trace: identifier,
+                            message_id: "",
+                            from: envelope.as_deref().unwrap_or_default(),
+                            recipients: &recipients,
+                            outgoing: sender.is_some(),
+                            status: if response.starts_with('5') {
+                                "rejected"
+                            } else {
+                                "deferred"
+                            },
+                            detail: response.trim(),
+                        }
+                        .report(&app)
+                        .await;
                         wire.write(response).await?;
                     }
                 }

@@ -658,7 +658,7 @@ impl App {
         let parsed = mail::metadata(&raw).map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        let blob = store_blob(&mut tx, &raw).await?;
+        let blob = self.write_blob(&mut tx, &raw).await?;
         let (id, uid, seq) = append_tx(
             &mut tx,
             owner,
@@ -698,6 +698,26 @@ impl App {
         raw: Vec<u8>,
         sender: Option<&User>,
         save_sent: bool,
+    ) -> Result<Vec<Uuid>> {
+        self.deliver_traced(
+            envelope_from,
+            recipients,
+            raw,
+            sender,
+            save_sent,
+            Uuid::new_v4(),
+        )
+        .await
+    }
+
+    pub(crate) async fn deliver_traced(
+        &self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw: Vec<u8>,
+        sender: Option<&User>,
+        save_sent: bool,
+        trace: Uuid,
     ) -> Result<Vec<Uuid>> {
         let raw = mail::canonicalize(raw).map_err(invalid)?;
         let normalized_from = if envelope_from.is_empty() && sender.is_none() {
@@ -752,9 +772,10 @@ impl App {
                 ensure!(permitted, CoreError::Forbidden);
             }
         }
-        let plan =
+        let mut plan =
             crate::delivery_store::resolve(&mut tx, recipients, sender.is_some(), envelope_from)
                 .await?;
+        plan.trace = trace;
         crate::delivery_store::lock(&mut tx, &[&plan], sender.map(|user| user.id)).await?;
         let outcome = crate::delivery_store::persist(
             self,

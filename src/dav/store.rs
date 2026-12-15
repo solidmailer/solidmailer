@@ -242,6 +242,9 @@ impl App {
             .as_ref()
             .map(|row| row.get::<i64, _>("size"))
             .unwrap_or(0);
+        if bytes.len() as i64 > old_size {
+            self.check_space(&mut tx, bytes.len() as u64).await?;
+        }
         check_quota(&mut tx, owner, bytes.len() as i64 - old_size).await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dav_nodes WHERE owner_id=$1")
             .bind(owner)

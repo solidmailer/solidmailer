@@ -31,6 +31,7 @@ pub struct Verification {
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
     tx: &mut Tx<'_>,
     owner: Uuid,
@@ -39,7 +40,10 @@ pub(crate) async fn enqueue(
     blob: Uuid,
     size: i64,
     kind: &str,
+    trace: Option<(Uuid, &str)>,
 ) -> Result<Uuid> {
+    crate::traffic::reserve(tx, owner, from, "", 1).await?;
+    let (trace, reference) = trace.unwrap_or_else(|| (Uuid::new_v4(), ""));
     let (pending,total,automatic):(i64,i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status='pending'),count(*),count(*) FILTER(WHERE automation=$2 AND created_at>now()-interval '1 hour') FROM queue WHERE owner_id=$1").bind(owner).bind(kind).fetch_one(&mut **tx).await?;
     ensure!(
         pending < 10000
@@ -60,7 +64,7 @@ pub(crate) async fn enqueue(
         crate::storage::check(tx, owner, size).await?;
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,automation) VALUES($1,$2,$3,$4,$5,$6)").bind(id).bind(owner).bind(blob).bind(from).bind(to).bind(kind).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,automation,trace_id,message_ref) VALUES($1,$2,$3,$4,$5,$6,$7,left($8,512))").bind(id).bind(owner).bind(blob).bind(from).bind(to).bind(kind).bind(trace).bind(reference).execute(&mut **tx).await?;
     Ok(id)
 }
 
@@ -201,8 +205,18 @@ impl App {
                             false,
                         )
                         .await?;
-                    let blob = core::store_blob(&mut tx, &raw).await?;
-                    enqueue(&mut tx, owner, "", &to, blob, raw.len() as i64, "verify").await?;
+                    let blob = self.write_blob(&mut tx, &raw).await?;
+                    enqueue(
+                        &mut tx,
+                        owner,
+                        "",
+                        &to,
+                        blob,
+                        raw.len() as i64,
+                        "verify",
+                        None,
+                    )
+                    .await?;
                 }
             }
         }

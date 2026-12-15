@@ -24,6 +24,7 @@ mod administration;
 mod console;
 mod directory;
 pub(crate) mod management_access;
+mod operations;
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -220,6 +221,7 @@ pub fn router(state: HttpState) -> Router {
     let router = router.merge(crate::exchange::routes(state.clone()));
     router
         .merge(console::routes())
+        .merge(operations::routes())
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))

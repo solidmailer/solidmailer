@@ -34,6 +34,7 @@ pub mod recovery;
 pub mod server;
 pub mod storage;
 pub mod tls;
+pub mod traffic;
 mod two_factor;
 pub mod update;
 mod web;

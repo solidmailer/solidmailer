@@ -128,6 +128,9 @@ impl App {
             );
         }
         let replaced_size:i64=sqlx::query_scalar("SELECT COALESCE(sum(octet_length(content)),0)::bigint FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR left(path,length($3))=$3)").bind(owner).bind(&target).bind(&target_prefix).fetch_one(&mut *tx).await?;
+        if !moving && source_size > replaced_size {
+            self.check_space(&mut tx, source_size as u64).await?;
+        }
         check_quota(
             &mut tx,
             owner,

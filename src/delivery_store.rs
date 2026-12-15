@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub trace: Uuid,
     pub local: BTreeMap<Uuid, Vec<String>>,
     pub remote: BTreeSet<String>,
     // Keep the original envelope separate from private delivery targets.
@@ -32,7 +33,10 @@ pub(crate) async fn resolve(
     authenticated: bool,
     from: &str,
 ) -> Result<Plan> {
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        trace: Uuid::new_v4(),
+        ..Default::default()
+    };
     let mut invalid = Vec::new();
     for recipient in recipients {
         let address = config::transport_email(recipient).map_err(core::invalid)?;
@@ -186,7 +190,29 @@ pub(crate) async fn persist(
             CoreError::Quota
         );
     }
-    let blob = core::store_blob(tx, raw).await?;
+    let local: Vec<_> = plan.local.values().flatten().cloned().collect();
+    if let Some(owner) = sender {
+        crate::traffic::reserve(
+            tx,
+            owner,
+            envelope_from,
+            &parsed.from,
+            local.len() + plan.remote.len(),
+        )
+        .await?;
+    }
+    crate::traffic::Event {
+        trace: plan.trace,
+        message_id: &parsed.message_id,
+        from: envelope_from,
+        recipients: &local,
+        outgoing: sender.is_some(),
+        status: "accepted",
+        detail: "Hosted address",
+    }
+    .record(tx)
+    .await?;
+    let blob = app.write_blob(tx, raw).await?;
     let mut outcome = Outcome {
         jobs: Vec::new(),
         notices: Vec::new(),
@@ -233,7 +259,7 @@ pub(crate) async fn persist(
     }
     for address in &plan.remote {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,submission_id) VALUES($1,$2,$3,$4,$5,$6)").bind(id).bind(sender).bind(blob).bind(envelope_from).bind(address).bind(submission).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,submission_id,trace_id,message_ref) VALUES($1,$2,$3,$4,$5,$6,$7,left($8,512))").bind(id).bind(sender).bind(blob).bind(envelope_from).bind(address).bind(submission).bind(plan.trace).bind(&parsed.message_id).execute(&mut **tx).await?;
         outcome.jobs.push(id);
     }
     Ok(outcome)
@@ -326,7 +352,7 @@ async fn deliver_local(
             // Prepend a loop marker. Keep the original DKIM headers and body intact.
             let mut forwarded = format!("X-solidMailer-Forwarded: {hostname}\r\n").into_bytes();
             forwarded.extend_from_slice(raw);
-            let fblob = core::store_blob(tx, &forwarded).await?;
+            let fblob = app.write_blob(tx, &forwarded).await?;
             for (to, (owner, domain, _)) in &plan.forwards {
                 if plan.remote.contains(to) {
                     continue;
@@ -351,6 +377,7 @@ async fn deliver_local(
                     fblob,
                     forwarded.len() as i64,
                     "forward",
+                    Some((plan.trace, &parsed.message_id)),
                 )
                 .await?;
                 out.jobs.push(job);
@@ -427,7 +454,7 @@ async fn deliver_local(
                         true,
                     )
                     .await?;
-                let blob = core::store_blob(&mut attempt, &reply).await?;
+                let blob = app.write_blob(&mut attempt, &reply).await?;
                 if let Some(id) = plan.reply_to {
                     let inbox = sqlx::query_scalar(
                         "SELECT id FROM mailboxes WHERE owner_id=$1 AND role='inbox'",
@@ -456,6 +483,7 @@ async fn deliver_local(
                     blob,
                     reply.len() as i64,
                     "vacation",
+                    None,
                 )
                 .await?;
                 Ok::<_, anyhow::Error>(None)

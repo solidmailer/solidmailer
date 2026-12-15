@@ -2,7 +2,7 @@
 //! delivered only to verified, external addresses and never replace TOTP.
 use crate::{
     auth,
-    core::{self, App, CoreError, invalid},
+    core::{App, CoreError, invalid},
     delivery_store, directory,
     management::lock_admin,
     model::User,
@@ -76,7 +76,7 @@ impl App {
             .await?;
         let (pending,recent):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status='pending'),count(*) FILTER(WHERE automation='server' AND created_at>now()-interval '1 hour') FROM queue").fetch_one(&mut **tx).await?;
         ensure!(pending < 100000 && recent < 100, CoreError::RateLimited);
-        let blob = core::store_blob(tx, &raw).await?;
+        let blob = self.write_blob(tx, &raw).await?;
         sqlx::query("INSERT INTO queue(id,blob_id,envelope_from,recipient,automation) VALUES($1,$2,'',$3,'server')").bind(Uuid::new_v4()).bind(blob).bind(to).execute(&mut **tx).await?;
         Ok(vec![])
     }

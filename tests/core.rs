@@ -15,6 +15,9 @@ mod native_http;
 #[path = "support/credential_sessions.rs"]
 mod credential_sessions;
 
+#[path = "support/traffic.rs"]
+mod traffic;
+
 #[path = "support/console.rs"]
 mod console;
 

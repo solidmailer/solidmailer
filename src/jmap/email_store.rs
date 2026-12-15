@@ -117,7 +117,7 @@ pub(super) async fn insert_held(
         ))
     })
     .await??;
-    let blob = core::store_blob(tx, &raw).await?;
+    let blob = app.write_blob(tx, &raw).await?;
     let first = *boxes.first().ok_or_else(|| invalid(&["mailboxIds"]))?;
     let (id, _, seq) = core::append_tx(
         tx,

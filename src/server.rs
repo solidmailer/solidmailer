@@ -254,6 +254,7 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.collect_blobs().await?;
+            app.trim_tracking().await?;
             app.server_alerts().await?;
             Ok::<_,anyhow::Error>(())
         }.await;

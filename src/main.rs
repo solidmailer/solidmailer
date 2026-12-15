@@ -68,6 +68,9 @@ enum Command {
     /// Configure the standalone webmail hostname and its optional browser password.
     #[command(subcommand)]
     Webmail(WebmailCommand),
+    /// Monitor delivery and configure queue retries and sending limits.
+    #[command(subcommand)]
+    Traffic(TrafficCommand),
     /// Create a private PostgreSQL and server-configuration backup.
     Backup {
         #[arg(long)]
@@ -275,6 +278,40 @@ enum TlsCommand {
 }
 
 #[derive(Subcommand)]
+enum TrafficCommand {
+    Status,
+    Stats,
+    /// Set recipient limits for a mailbox or a domain. Zero is unlimited.
+    Limit {
+        target: String,
+        #[arg(long)]
+        hourly: i32,
+        #[arg(long)]
+        daily: i32,
+    },
+    /// Configure retry and storage policy. Omitted values remain unchanged.
+    Configure {
+        #[arg(long)]
+        retry_minutes: Option<i32>,
+        #[arg(long)]
+        max_retry_minutes: Option<i32>,
+        #[arg(long)]
+        expire_hours: Option<i32>,
+        #[arg(long)]
+        tracking_days: Option<i32>,
+        #[arg(long)]
+        reserve_mib: Option<i32>,
+    },
+    Track {
+        #[arg(default_value = "")]
+        query: String,
+    },
+    Audit {
+        #[arg(default_value = "")]
+        query: String,
+    },
+}
+#[derive(Subcommand)]
 enum WebmailCommand {
     /// Display the current webmail address and browser password status.
     Status,
@@ -346,6 +383,7 @@ fn main() -> Result<()> {
             | Command::Tls(_)
             | Command::ManagementAccess(_)
             | Command::Webmail(_)
+            | Command::Traffic(_)
             | Command::Recover { .. }
     );
     if data_operation && rustix::process::geteuid().is_root() {
@@ -605,6 +643,71 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 app.set_admin_active_locally(&username, false).await?
             }
         },
+        Command::Traffic(command) => {
+            use solidmailer::traffic::{Limit, Policy, Search};
+            let actor = administrator(&app).await?;
+            let result = match command {
+                TrafficCommand::Stats => app.mail_stats(&actor).await?,
+                TrafficCommand::Status => app.traffic_settings(&actor).await?,
+                TrafficCommand::Limit {
+                    target,
+                    hourly,
+                    daily,
+                } => {
+                    app.set_send_limit(
+                        &actor,
+                        Limit {
+                            target,
+                            hourly,
+                            daily,
+                        },
+                    )
+                    .await?;
+                    app.traffic_settings(&actor).await?
+                }
+                TrafficCommand::Configure {
+                    retry_minutes,
+                    max_retry_minutes,
+                    expire_hours,
+                    tracking_days,
+                    reserve_mib,
+                } => {
+                    let old: Policy = serde_json::from_value(
+                        app.traffic_settings(&actor).await?["policy"].clone(),
+                    )?;
+                    let policy = Policy {
+                        retry_minutes: retry_minutes.unwrap_or(old.retry_minutes),
+                        max_retry_minutes: max_retry_minutes.unwrap_or(old.max_retry_minutes),
+                        expire_hours: expire_hours.unwrap_or(old.expire_hours),
+                        tracking_days: tracking_days.unwrap_or(old.tracking_days),
+                        reserve_mib: reserve_mib.unwrap_or(old.reserve_mib),
+                    };
+                    app.update_traffic_policy(&actor, policy).await?;
+                    json!(policy)
+                }
+                TrafficCommand::Track { query } => json!(
+                    app.track_mail(
+                        &actor,
+                        Search {
+                            query,
+                            ..Default::default()
+                        }
+                    )
+                    .await?
+                ),
+                TrafficCommand::Audit { query } => json!(
+                    app.audit_history(
+                        &actor,
+                        Search {
+                            query,
+                            ..Default::default()
+                        }
+                    )
+                    .await?
+                ),
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Command::Webmail(command) => {
             use solidmailer::management_access::WebmailUpdate;
             let current = app.webmail_access().await?;

@@ -41,7 +41,41 @@ pub async fn message_delta(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The server data volume has reached the configured reserve")]
+pub struct DiskReserve;
+
 impl App {
+    /// Keep a local headroom for recovery and queues. A remote PostgreSQL
+    /// host has its own volume and should be monitored independently.
+    pub(crate) async fn check_space(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        bytes: u64,
+    ) -> Result<()> {
+        let reserve: i32 =
+            sqlx::query_scalar("SELECT reserve_mib FROM traffic_policy WHERE singleton")
+                .fetch_one(&mut **tx)
+                .await?;
+        if reserve > 0 {
+            let usage = rustix::fs::statvfs(&self.config.data_dir)?;
+            let available = usage.f_bavail.saturating_mul(usage.f_frsize);
+            if available.saturating_sub(bytes) < (reserve as u64) * 1024 * 1024 {
+                return Err(anyhow::Error::new(CoreError::Quota).context(DiskReserve));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write_blob(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        raw: &[u8],
+    ) -> Result<Uuid> {
+        self.check_space(tx, raw.len() as u64).await?;
+        core::store_blob(tx, raw).await
+    }
+
     // The shared writers still generate native tombstones when the optional
     // Exchange endpoints are disabled. Keep that metadata bounded in every build.
     pub(crate) async fn collect_exchange_state(&self) -> Result<()> {
@@ -90,7 +124,7 @@ impl App {
         if exists {
             return Ok(());
         }
-        let blob = core::store_blob(&mut tx, &raw).await?;
+        let blob = self.write_blob(&mut tx, &raw).await?;
         let (id, _, seq) = core::append_tx(
             &mut tx,
             owner,
@@ -152,7 +186,7 @@ impl App {
             .bind(owner)
             .execute(&mut *tx)
             .await?;
-        let blob = core::store_blob(&mut tx, &raw).await?;
+        let blob = self.write_blob(&mut tx, &raw).await?;
         let quota = (self.config.max_message_bytes as i64) * 4;
         let uploads:Vec<(Uuid,i64)>=sqlx::query_as("SELECT a.blob_id,octet_length(b.raw)::bigint FROM uploads a JOIN blobs b ON b.id=a.blob_id WHERE a.owner_id=$1 AND a.blob_id<>$2 ORDER BY a.created_at,a.blob_id").bind(owner).bind(blob).fetch_all(&mut *tx).await?;
         let mut bytes = uploads.iter().map(|row| row.1).sum::<i64>();
@@ -201,7 +235,7 @@ impl App {
             raw.len() <= self.config.max_message_bytes,
             CoreError::Invalid("message size limit exceeded".into())
         );
-        let blob = core::store_blob(&mut tx, &raw).await?;
+        let blob = self.write_blob(&mut tx, &raw).await?;
         let parsed = crate::mail::metadata(&raw).map_err(core::invalid)?;
         let (id, uid, seq) = core::append_tx(
             &mut tx,
