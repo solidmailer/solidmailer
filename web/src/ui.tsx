@@ -48,11 +48,15 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     </svg>
   );
 }
-export function Brand() {
+export function Brand({ site }: { site?: { title?: string; logo?: string } } = {}) {
   return (
     <span className="brand">
-      <img src="/assets/mark.svg" alt="" />
-      solid<span>Mailer</span>
+      <img src={site?.logo || '/assets/mark.svg'} alt="" />
+      {site?.title || (
+        <>
+          solid<span>Mailer</span>
+        </>
+      )}
     </span>
   );
 }
@@ -251,4 +255,7 @@ export function ActionForm({
 }
 export function text(data: FormData, key: string): string {
   return String(data.get(key) || '').trim();
+}
+export function textLabel<T extends string>(value: T): T {
+  return value;
 }

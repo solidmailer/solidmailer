@@ -1,3 +1,4 @@
+import { serverTools, personalTools } from './workspace.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -195,7 +196,7 @@ try {
   );
   assert.equal(await page.evaluate(() => document.cookie), '');
   await page.getByRole('link', { name: 'Admin', exact: true }).click();
-  await page.getByRole('link', { name: 'Accounts', exact: true }).click();
+  await page.getByRole('link', { name: 'Mailboxes', exact: true }).click();
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
   const account = page.getByRole('dialog', { name: 'Create account', exact: true });
   await account.getByLabel('Email address', { exact: true }).fill('bob@example.test');
@@ -218,6 +219,7 @@ try {
   await expect(records.getByText('sm1._domainkey.example.test', { exact: true })).toBeVisible();
   await expect(records.locator('pre').filter({ hasText: 'v=DKIM1; k=rsa; p=' })).toBeVisible();
   await records.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await serverTools(page, artifacts);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByLabel('Username or delegated email')).toBeVisible();
   await page.goto(base);
@@ -225,6 +227,7 @@ try {
   await page.getByLabel('Password', { exact: true }).fill(fixture.adminPassword);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  await personalTools(page, fixture, artifacts);
   await page.getByRole('button', { name: 'New message', exact: true }).click();
   let compose = page.getByRole('dialog', { name: 'New message', exact: true });
   await compose.getByLabel('To', { exact: true }).fill('team@example.test');

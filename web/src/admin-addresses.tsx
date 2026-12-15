@@ -211,12 +211,13 @@ export function AliasForm({ data, user, domain, done, alias }: FormProps & { ali
   );
 }
 export function ForwardForm({
+  listMode,
   data,
   user,
   domain,
   done,
   route,
-}: FormProps & { route?: Forwarder }) {
+}: FormProps & { listMode?: boolean; route?: Forwarder }) {
   const standalone = route?.standalone ?? !user;
   const source = route?.address || user?.email;
   return (
@@ -232,6 +233,8 @@ export function ForwardForm({
           const destinations = text(form, 'destinations')
             .split(/[\s,;]+/)
             .filter(Boolean);
+          if (listMode && new Set(destinations.map((v) => v.toLowerCase())).size < 2)
+            throw new Error('Choose at least two recipients.');
           if (!destinations.length) throw new Error('Enter at least one destination.');
           await api(admin + 'forwarders', 'PUT', {
             address: source || address(form),

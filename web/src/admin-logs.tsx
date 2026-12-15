@@ -1,3 +1,4 @@
+import { textLabel } from './ui';
 import { useState } from 'react';
 import { api, date } from './api';
 import { ActionForm, Empty, Field, Loading, Notice, useLoad } from './ui';
@@ -20,7 +21,12 @@ interface Entry {
   fields: Record<string, unknown>;
   created_at: string;
 }
-const levels: Record<number, string> = { 10: 'Debug', 20: 'Info', 30: 'Warning', 40: 'Error' };
+const levels: Record<number, string> = {
+  10: textLabel('Debug'),
+  20: textLabel('Info'),
+  30: textLabel('Warning'),
+  40: textLabel('Error'),
+};
 export function AdminLogs({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [epoch, setEpoch] = useState(0);
   const [category, setCategory] = useState('');

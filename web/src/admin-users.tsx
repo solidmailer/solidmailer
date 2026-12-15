@@ -1,3 +1,4 @@
+import { textLabel } from './ui';
 import { useState } from 'react';
 import { api, bytes, date } from './api';
 import type { User } from './api';
@@ -32,13 +33,14 @@ type Editor = {
   destination?: string;
 };
 const names: Record<string, string> = {
-  users: 'Accounts',
-  aliases: 'Aliases',
-  forwarders: 'Forwarders',
-  routing: 'Routing',
-  delegates: 'Administrators',
+  users: textLabel('Accounts'),
+  aliases: textLabel('Aliases'),
+  forwarders: textLabel('Forwarders'),
+  routing: textLabel('Routing'),
+  delegates: textLabel('Administrators'),
 };
-const role = (user: User) => (user.managed_domains.length ? 'Domain administrator' : 'User');
+const role = (user: User) =>
+  user.managed_domains.length ? textLabel('Domain administrator') : textLabel('User');
 const member = (email: string, domain: string) => !domain || email.endsWith('@' + domain);
 function Usage({ user }: { user: User }) {
   return (
@@ -88,7 +90,8 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
   const domain = data.domains.find((d) => d.name === domainName);
   if (domainName && !domain) return <Notice error>This domain is unavailable.</Notice>;
   const user = data.users.find((u) => u.id === id);
-  const tab = section === 'add' ? 'users' : section;
+  const listMode = section === 'lists';
+  const tab = listMode ? 'forwarders' : section === 'add' ? 'users' : section;
   const term = search.trim().toLowerCase();
   const found = (str: string) => str.toLowerCase().includes(term);
   const users = data.users.filter(
@@ -97,12 +100,14 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
   const aliases = data.aliases.filter((a) =>
     user ? a.owner_id === id : member(a.address, filter) && found(a.address + ' ' + a.email),
   );
-  const routes = data.forwarders.filter((r) =>
-    user
-      ? !r.standalone && r.owner_id === id
-      : member(r.address, filter) &&
-        found(r.address + ' ' + r.targets.map((t) => t.destination).join(' ')),
-  );
+  const routes = data.forwarders
+    .filter((r) => !listMode || (r.standalone && r.targets.length > 1))
+    .filter((r) =>
+      user
+        ? !r.standalone && r.owner_id === id
+        : member(r.address, filter) &&
+          found(r.address + ' ' + r.targets.map((t) => t.destination).join(' ')),
+    );
   const base = '#admin/domains/' + domainName;
   function close() {
     edit(undefined);
@@ -116,7 +121,11 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
     notify('Changes saved.');
   }
   const addType = tab === 'aliases' ? 'alias' : tab === 'forwarders' ? 'forwarder' : 'mailbox';
-  const labels = { mailbox: 'Create account', alias: 'Add alias', forwarder: 'Add forwarder' };
+  const labels = {
+    mailbox: textLabel('Create account'),
+    alias: textLabel('Add alias'),
+    forwarder: listMode ? textLabel('Create mailing list') : textLabel('Add forwarder'),
+  };
   const chooseType =
     domain &&
     !user &&
@@ -126,18 +135,20 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
     !editor.route;
   const title = editor
     ? {
-        mailbox: user ? 'Edit ' + user.email : labels.mailbox,
-        alias: editor.alias ? 'Edit ' + editor.alias.address : labels.alias,
-        forwarder: editor.route ? 'Forwarding for ' + editor.route.address : labels.forwarder,
-        rename: 'Rename mailbox',
-        password: 'Reset account password',
-        delete: 'Delete mailbox',
-        filters: 'Server-side filters',
-        vacation: 'Autoresponder',
-        verify: 'Verify destination',
-        removeAlias: 'Remove alias',
-        testRoute: 'Test forwarding',
-        removeRoute: 'Remove forwarding',
+        mailbox: user ? textLabel('Edit ') + user.email : labels.mailbox,
+        alias: editor.alias ? textLabel('Edit ') + editor.alias.address : labels.alias,
+        forwarder: editor.route
+          ? textLabel('Forwarding for ') + editor.route.address
+          : labels.forwarder,
+        rename: textLabel('Rename mailbox'),
+        password: textLabel('Reset account password'),
+        delete: textLabel('Delete mailbox'),
+        filters: textLabel('Server-side filters'),
+        vacation: textLabel('Autoresponder'),
+        verify: textLabel('Verify destination'),
+        removeAlias: textLabel('Remove alias'),
+        testRoute: textLabel('Test forwarding'),
+        removeRoute: textLabel('Remove forwarding'),
       }[editor.type]
     : '';
   const props = { data, domain, user, server, done: saved };
@@ -167,8 +178,9 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
                 </td>
                 <td>{a.email}</td>
                 <td>
-                  {[a.receive && 'Receive', a.send_as && 'Send'].filter(Boolean).join(' · ') ||
-                    'Paused'}
+                  {[a.receive && textLabel('Receive'), a.send_as && textLabel('Send')]
+                    .filter(Boolean)
+                    .join(' · ') || 'Paused'}
                 </td>
                 <td>
                   {a.editable && (
@@ -361,7 +373,7 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
           )}
           <div className="section-heading">
             <div>
-              <h1>{domain?.name || names[tab]}</h1>
+              <h1>{domain?.name || (listMode ? textLabel('Mailing lists') : names[tab])}</h1>
               <p>
                 {domain
                   ? domain.mailboxes +
@@ -370,11 +382,13 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
                     ' of ' +
                     bytes(domain.quota_bytes) +
                     ' used'
-                  : tab === 'users'
-                    ? 'Manage mailboxes, storage and access.'
-                    : tab === 'aliases'
-                      ? 'Additional addresses for existing accounts.'
-                      : 'Route mail to internal and verified external addresses.'}
+                  : listMode
+                    ? 'Distribute one address to 2–10 verified recipients.'
+                    : tab === 'users'
+                      ? 'Manage mailboxes, storage and access.'
+                      : tab === 'aliases'
+                        ? 'Additional addresses for existing accounts.'
+                        : 'Route mail to internal and verified external addresses.'}
               </p>
             </div>
             {(['users', 'aliases', 'forwarders'].includes(tab) || domain) && (
@@ -550,7 +564,7 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
           ) : editor.type === 'alias' ? (
             <AliasForm {...props} alias={editor.alias} />
           ) : editor.type === 'forwarder' ? (
-            <ForwardForm {...props} route={editor.route} />
+            <ForwardForm listMode={listMode} {...props} route={editor.route} />
           ) : editor.type === 'verify' ? (
             <ActionForm
               submit="Verify"
@@ -564,7 +578,7 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
               }}
             >
               <Field
-                label={'Code sent to ' + editor.destination}
+                label={textLabel('Code sent to ') + editor.destination}
                 help="Confirmation codes expire after 24 hours."
               >
                 <input required name="code" autoComplete="off" />

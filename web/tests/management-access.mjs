@@ -25,7 +25,7 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
   }
   async function security(page) {
-    await page.getByRole('link', { name: 'Security', exact: true }).click();
+    await page.getByRole('link', { name: 'Authentication', exact: true }).click();
     await expect(
       page.getByRole('heading', { name: 'Management access', exact: true }),
     ).toBeVisible();
@@ -116,7 +116,7 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
       403,
     );
     // Let the panel's own API wrapper receive the same revoked-cookie response.
-    await original.page.getByRole('link', { name: 'Accounts', exact: true }).click();
+    await original.page.getByRole('link', { name: 'Mailboxes', exact: true }).click();
     await expect(
       original.page.getByRole('button', { name: 'Unlock management access', exact: true }),
     ).toBeVisible();

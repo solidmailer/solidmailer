@@ -1,3 +1,4 @@
+import { textLabel } from './ui';
 import { useState } from 'react';
 import { api, type User } from './api';
 import { AdminName, Code, RecoveryEmail } from './auth';
@@ -80,7 +81,7 @@ export function Administrators({ user, notify }: { user: User; notify: Notify })
                 recovery_email: text(data, 'recovery_email'),
               });
             }}
-            done={() => done('Administrator created.')}
+            done={() => done(textLabel('Administrator created.'))}
           >
             <AdminName />
             <Field label="Display name (optional)">
@@ -106,7 +107,11 @@ export function Administrators({ user, notify }: { user: User; notify: Notify })
       )}
       {selected && (
         <Modal
-          title={(selected.active ? 'Suspend ' : 'Enable ') + selected.username + '?'}
+          title={
+            (selected.active ? textLabel('Suspend ') : textLabel('Enable ')) +
+            selected.username +
+            '?'
+          }
           close={() => setSelected(undefined)}
         >
           <ActionForm
@@ -114,7 +119,7 @@ export function Administrators({ user, notify }: { user: User; notify: Notify })
             action={async () => {
               await api(path + '/' + selected.id, 'PUT', { active: !selected.active });
             }}
-            done={() => done('Administrator access updated.')}
+            done={() => done(textLabel('Administrator access updated.'))}
           >
             <p>
               {selected.active
@@ -163,7 +168,7 @@ export function Profile({
         <div>
           <h1>My profile</h1>
           <p>
-            {server ? 'Server administrator' : 'Domain administrator'} · {user.username}
+            {server ? 'Server administrator' : textLabel('Domain administrator')} · {user.username}
           </p>
         </div>
       </div>
@@ -184,7 +189,7 @@ export function Profile({
                   password,
                 });
                 if (password) location.reload();
-                else await refresh('Profile saved.');
+                else await refresh(textLabel('Profile saved.'));
               }}
             >
               <Field label="Display name">
@@ -235,7 +240,7 @@ export function Profile({
                         await api('/api/admin/recovery/verify', 'POST', {
                           code: text(data, 'code'),
                         });
-                        await refresh('Recovery address verified.');
+                        await refresh(textLabel('Recovery address verified.'));
                       }}
                     >
                       <Field label="Verification code">
@@ -268,7 +273,7 @@ export function Profile({
             <Icon name="shield" />
             <h2>Two-factor authentication</h2>
             <span className={'pill ' + (user.two_factor ? 'positive' : '')}>
-              {user.two_factor ? 'On' : 'Off'}
+              {user.two_factor ? 'On' : textLabel('Off')}
             </span>
           </div>
           <p>

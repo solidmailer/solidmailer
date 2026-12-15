@@ -73,6 +73,8 @@ fn mail_path(path: &str) -> bool {
             "/" | "/app.js"
                 | "/app.css"
                 | "/assets/mark.svg"
+                | "/assets/icon192.png"
+                | "/assets/icon512.png"
                 | "/api/status"
                 | "/api/branding"
                 | "/manifest.webmanifest"

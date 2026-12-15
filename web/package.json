@@ -1,15 +1,16 @@
 {
   "name": "@solidmailer/web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-or-later",
   "packageManager": "pnpm@12.29.0",
   "scripts": {
+    "messages": "node scripts/locales.mjs",
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build && vite build --mode webmail --outDir dist/webmail && node scripts/generate-notices.mjs",
     "test": "node tests/panel.mjs",
-    "test:api": "node --test tests/api-session.mjs",
+    "test:api": "node scripts/locales.mjs --check && node --test tests/api-session.mjs tests/locales.mjs",
     "format": "prettier --write src tests scripts *.json *.ts index.html",
     "format:check": "prettier --check src tests scripts *.json *.ts index.html"
   },

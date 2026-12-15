@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { address, bytes, date } from './api';
-import type { Email, Mailbox, User } from './api';
-import { Icon } from './ui';
+import { address, api, bytes, date, download, jmap, resourceBlob } from './api';
+import type { Get, Email, Mailbox, User } from './api';
+import type { ComposeKind } from './compose';
+import { Icon, Loading, Notice, useLoad } from './ui';
 import { MessageHtml } from './message-html';
 import { DownloadLink } from './download-link';
 
@@ -10,6 +11,8 @@ export function Reader({
   email,
   folders,
   reply,
+  open,
+  notify,
   edit,
   back,
   change,
@@ -18,12 +21,39 @@ export function Reader({
   user: User;
   email: Email;
   folders: Mailbox[];
-  reply: () => void;
+  reply: (kind: ComposeKind) => void;
+  open: (email: Email) => void;
+  notify: (msg: string, error?: boolean) => void;
   edit: () => void;
   back: () => void;
   change: (patch: Record<string, unknown>) => void;
   destroy: () => void;
 }) {
+  const [expanded, expand] = useState(false);
+  const conversation = useLoad(async () => {
+    if (!expanded) return [];
+    const ids =
+      (await jmap<Get<{ emailIds: string[] }>>(user.id, 'Thread/get', { ids: [email.threadId] }))
+        .list[0]?.emailIds || [];
+    return (
+      await jmap<Get<Email>>(user.id, 'Email/get', {
+        ids: ids.slice(-256),
+        properties: ['id', 'subject', 'from', 'receivedAt', 'keywords', 'preview'],
+      })
+    ).list;
+  }, [user.id, email.threadId, expanded]);
+  const junk = folders.find((f) => f.role === 'junk');
+  const isSpam = !!(junk && email.mailboxIds[junk.id]);
+  async function report() {
+    try {
+      await api('/api/mail/spam/' + email.id, 'POST', { spam: !isSpam });
+      const target = isSpam ? folders.find((f) => f.role === 'inbox') : junk;
+      if (target) change({ mailboxIds: { [target.id]: true } });
+      notify(isSpam ? 'Marked as safe.' : 'Reported as spam.');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not report.', true);
+    }
+  }
   const [plain, setPlain] = useState(false);
   // JMAP's HTML display list may contain plain-text fallback/header/footer
   // parts. Only actual HTML selects the rich view; other parts remain text.
@@ -52,11 +82,37 @@ export function Reader({
             Edit draft
           </button>
         ) : (
-          <button className="button" onClick={reply}>
+          <button className="button" onClick={() => reply('reply')}>
             <Icon name="arrow" size={17} />
             Reply
           </button>
         )}
+        <select
+          aria-label="More message actions"
+          className="reader-more"
+          value=""
+          onChange={(e) => {
+            const action = e.target.value;
+            if (action === 'print') window.print();
+            else if (action === 'unread') {
+              change({ 'keywords/$seen': null });
+              back();
+            } else if (action === 'report') void report();
+            else if (action) reply(action as ComposeKind);
+          }}
+        >
+          <option value="">More…</option>
+          {!email.keywords.$draft && (
+            <>
+              <option value="replyAll">Reply all</option>
+              <option value="forward">Forward</option>
+              <option value="eml">Forward as attachment</option>
+              <option value="report">{isSpam ? 'Not spam' : 'Report spam'}</option>
+            </>
+          )}
+          <option value="unread">Mark unread</option>
+          <option value="print">Print</option>
+        </select>
         {archive && (
           <button
             className="icon-button"
@@ -125,6 +181,13 @@ export function Reader({
             )}
           </div>
           <div className="message-links">
+            <button
+              className="text-button"
+              onClick={() => expand(!expanded)}
+              aria-expanded={expanded}
+            >
+              Conversation
+            </button>
             <DownloadLink
               key={`${user.id}:${email.blobId}`}
               owner={user.id}
@@ -141,6 +204,48 @@ export function Reader({
             )}
           </div>
         </header>
+        {expanded && (
+          <div className="conversation">
+            {conversation.loading ? (
+              <Loading />
+            ) : conversation.error ? (
+              <Notice error>{conversation.error}</Notice>
+            ) : (
+              conversation.data?.map((m) => (
+                <button
+                  className="text-button"
+                  key={m.id}
+                  disabled={m.id === email.id}
+                  onClick={() => open(m)}
+                >
+                  {m.from?.[0]?.email} · {date(m.receivedAt)} · {m.preview.slice(0, 60)}
+                </button>
+              ))
+            )}
+          </div>
+        )}
+        {email.attachments
+          .filter((p) => p.type === 'text/calendar' || p.name?.toLowerCase().endsWith('.ics'))
+          .map((p) => (
+            <button
+              key={p.partId}
+              className="button"
+              onClick={async () => {
+                try {
+                  await api(
+                    '/api/mail/import/calendar',
+                    'POST',
+                    await resourceBlob(download(user.id, p.blobId, p.name || 'event.ics', p.type)),
+                  );
+                  notify('Added to calendar.');
+                } catch (e) {
+                  notify(e instanceof Error ? e.message : 'Calendar import failed.', true);
+                }
+              }}
+            >
+              Add to calendar
+            </button>
+          ))}
         {rich && !plain ? (
           <MessageHtml key={email.id} owner={user.id} message={email} html={rich} />
         ) : (

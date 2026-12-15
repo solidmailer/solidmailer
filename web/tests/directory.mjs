@@ -64,7 +64,7 @@ export async function verifyDirectory(page, browser, base, fixture, artifacts) {
     await expect(tab.getByRole('link', { name: 'Manage domain', exact: true })).toBeVisible({
       timeout: 30000,
     });
-    await expect(tab.getByRole('link', { name: 'Security', exact: true })).toHaveCount(0);
+    await expect(tab.getByRole('link', { name: 'Authentication', exact: true })).toHaveCount(0);
     await expect(tab.getByText('Check Cloudflare', { exact: true })).toHaveCount(0);
     await tab.screenshot({ path: path.join(artifacts, 'domain-mobile.png'), fullPage: true });
   } finally {
@@ -72,6 +72,9 @@ export async function verifyDirectory(page, browser, base, fixture, artifacts) {
   }
   await button('Revoke access').click();
   await expect(button('Revoke access')).toHaveCount(0);
-  await link('Mailboxes').click();
+  await page
+    .getByRole('navigation', { name: 'Domain management' })
+    .getByRole('link', { name: 'Mailboxes', exact: true })
+    .click();
   await expect(sales).toBeVisible();
 }

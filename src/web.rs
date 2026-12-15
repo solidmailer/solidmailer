@@ -20,6 +20,42 @@ pub fn routes() -> Router<HttpState> {
         .route("/app.js", get(script))
         .route("/app.css", get(styles))
         .route(
+            "/assets/icon512.png",
+            get(|| async {
+                asset(
+                    "image/png",
+                    include_bytes!("../web/public/assets/icon512.png"),
+                )
+            }),
+        )
+        .route(
+            "/assets/icon192.png",
+            get(|| async {
+                asset(
+                    "image/png",
+                    include_bytes!("../web/public/assets/icon192.png"),
+                )
+            }),
+        )
+        .route(
+            "/manifest.webmanifest",
+            get(|| async {
+                asset(
+                    "application/manifest+json",
+                    include_bytes!("../web/public/manifest.webmanifest"),
+                )
+            }),
+        )
+        .route(
+            "/sw.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../web/public/sw.js"),
+                )
+            }),
+        )
+        .route(
             "/assets/mark.svg",
             get(|| async {
                 asset(

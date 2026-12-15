@@ -1,3 +1,9 @@
+import { textLabel } from './ui';
+import { Monitoring, Notifications, History, TrafficConfig } from './admin-monitor';
+import { Spam, Deliverability, Quarantine, Routing } from './admin-delivery';
+import { Backups, Certificates, Hosts, Migrations, Updates } from './admin-system';
+import { Title } from './admin-tools';
+import { Fragment } from 'react';
 import { useEffect, useState } from 'react';
 import { api, bytes, date } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from './ui';
@@ -48,19 +54,32 @@ interface QueueItem {
   created_at: string;
 }
 const navigation = [
-  ['overview', 'grid', 'Overview'],
-  ['users', 'users', 'Accounts'],
-  ['domains', 'globe', 'Domains'],
-  ['aliases', 'link', 'Aliases'],
-  ['forwarders', 'send', 'Forwarders'],
-  ['queue', 'send', 'Delivery queue'],
-  ['webmail', 'mail', 'Webmail'],
-  ['administrators', 'users', 'Server admins'],
-  ['security', 'shield', 'Security'],
-  ['profile', 'lock', 'My profile'],
-  ['protocols', 'link', 'Protocols'],
-  ['logs', 'archive', 'Logs'],
-  ['updates', 'refresh', 'Updates'],
+  ['overview', 'grid', textLabel('Overview'), ''],
+  ['notifications', 'inbox', textLabel('Notifications'), ''],
+  ['domains', 'globe', textLabel('Domains'), textLabel('Mail management')],
+  ['users', 'users', textLabel('Mailboxes'), textLabel('Mail management')],
+  ['aliases', 'link', textLabel('Aliases'), textLabel('Mail management')],
+  ['forwarders', 'send', textLabel('Forwarders'), textLabel('Mail management')],
+  ['lists', 'users', textLabel('Mailing lists'), textLabel('Mail management')],
+  ['tracking', 'search', textLabel('Tracking'), textLabel('Delivery')],
+  ['queue', 'send', textLabel('Queue'), textLabel('Delivery')],
+  ['deliverability', 'check', textLabel('Deliverability'), textLabel('Delivery')],
+  ['spam', 'shield', textLabel('Spam'), textLabel('Security')],
+  ['quarantine', 'lock', textLabel('Quarantine'), textLabel('Security')],
+  ['security', 'shield', textLabel('Authentication'), textLabel('Security')],
+  ['certificates', 'lock', textLabel('Certificates'), textLabel('Security')],
+  ['administrators', 'users', textLabel('Server admins'), textLabel('Security')],
+  ['webmail', 'mail', textLabel('Webmail'), textLabel('Services')],
+  ['protocols', 'link', textLabel('Protocols'), textLabel('Services')],
+  ['integrations', 'globe', textLabel('Integrations'), textLabel('Services')],
+  ['monitor', 'grid', textLabel('Monitoring'), textLabel('System')],
+  ['backups', 'archive', textLabel('Backups'), textLabel('System')],
+  ['migrations', 'arrow', textLabel('Migrations'), textLabel('System')],
+  ['logs', 'archive', textLabel('Logs'), textLabel('System')],
+  ['audit', 'search', textLabel('Audit history'), textLabel('System')],
+  ['updates', 'refresh', textLabel('Updates'), textLabel('System')],
+  ['settings', 'settings', textLabel('Server settings'), textLabel('System')],
+  ['profile', 'users', textLabel('My profile'), textLabel('Account')],
 ];
 export function Admin({
   route,
@@ -81,7 +100,7 @@ export function Admin({
   const visible = server
     ? navigation
     : navigation.filter(([id]) =>
-        ['domains', 'users', 'aliases', 'forwarders', 'profile'].includes(id),
+        ['domains', 'users', 'aliases', 'forwarders', 'lists', 'profile'].includes(id),
       );
   const section = visible.some(([id]) => id === rawSection)
     ? rawSection
@@ -105,17 +124,54 @@ export function Admin({
         <span className="eyebrow">{server ? 'YOUR SERVER' : 'YOUR DOMAINS'}</span>
         <h2>Administration</h2>
         <nav aria-label="Administration">
-          {visible.map(([id, icon, name]) => (
-            <a key={id} href={`#admin/${id}`} className={section === id ? 'active' : ''}>
-              <Icon name={icon} size={18} />
-              {name}
-            </a>
+          {visible.map(([id, icon, name, group], index) => (
+            <Fragment key={id}>
+              {group && visible[index - 1]?.[3] !== group && (
+                <span className="nav-heading">{group}</span>
+              )}
+              <a key={id} href={`#admin/${id}`} className={section === id ? 'active' : ''}>
+                <Icon name={icon} size={18} />
+                {name}
+              </a>
+            </Fragment>
           ))}
         </nav>
       </aside>
-      <div className="section-content">
+      <div className="section-content" key={section}>
         {data.error && <Notice error>{data.error}</Notice>}
-        {section === 'profile' ? (
+        {section === 'notifications' ? (
+          <Notifications notify={notify} />
+        ) : section === 'tracking' || section === 'audit' ? (
+          <History key={section} audit={section === 'audit'} notify={notify} />
+        ) : section === 'deliverability' ? (
+          <Deliverability notify={notify} />
+        ) : section === 'spam' ? (
+          <Spam notify={notify} />
+        ) : section === 'quarantine' ? (
+          <Quarantine notify={notify} />
+        ) : section === 'certificates' ? (
+          <Certificates notify={notify} />
+        ) : section === 'monitor' ? (
+          <Monitoring notify={notify} />
+        ) : section === 'backups' ? (
+          <Backups notify={notify} />
+        ) : section === 'migrations' ? (
+          <Migrations notify={notify} />
+        ) : section === 'settings' ? (
+          <>
+            <Title>Server settings</Title>
+            <Hosts notify={notify} consoleOnly />
+            <Routing notify={notify} />
+            <TrafficConfig notify={notify} />
+            <a href="#admin/security">Server identity &amp; TLS</a>
+          </>
+        ) : section === 'integrations' ? (
+          <>
+            <Title>Integrations</Title>
+            <CloudflareConnection notify={notify} />
+            <a href="#admin/notifications">External notifications &amp; monitoring</a>
+          </>
+        ) : section === 'profile' ? (
           <Profile user={user} updated={updated} notify={notify} />
         ) : section === 'administrators' ? (
           <Administrators user={user} notify={notify} />
@@ -125,7 +181,7 @@ export function Admin({
             hostname={data.data?.settings.hostname || hostname}
             notify={notify}
           />
-        ) : ['domains', 'aliases', 'forwarders', 'users'].includes(section) ? (
+        ) : ['domains', 'aliases', 'forwarders', 'lists', 'users'].includes(section) ? (
           <AdminDirectory
             key={route}
             server={server}
@@ -141,15 +197,18 @@ export function Admin({
           <AdminProtocols />
         ) : section === 'webmail' ? (
           data.data && (
-            <WebmailSettings
-              server={data.data.settings.hostname}
-              tls={data.data.settings.tls_status}
-              mode={data.data.settings.tls_mode}
-              saved={() => {
-                setEpoch((value) => value + 1);
-                notify('Webmail settings saved.');
-              }}
-            />
+            <>
+              <WebmailSettings
+                server={data.data.settings.hostname}
+                tls={data.data.settings.tls_status}
+                mode={data.data.settings.tls_mode}
+                saved={() => {
+                  setEpoch((value) => value + 1);
+                  notify('Webmail settings saved.');
+                }}
+              />
+              <Hosts notify={notify} />
+            </>
           )
         ) : section === 'security' ? (
           data.data && (
@@ -165,33 +224,7 @@ export function Admin({
             />
           )
         ) : section === 'updates' ? (
-          <>
-            <div className="section-heading">
-              <div>
-                <h1>Updates</h1>
-                <p>Keep your server on a reviewed release.</p>
-              </div>
-            </div>
-            <section className="card">
-              <Icon name="refresh" size={28} />
-              <h2>solidMailer {data.data?.version}</h2>
-              <p>
-                The server CLI installs signed releases from the official GitHub repository, creates
-                a backup and checks the new service.
-              </p>
-              <p>Run this command on your server to update:</p>
-              <pre className="command">sudo solidmailer update</pre>
-              <a
-                className="button"
-                href="https://github.com/solidmailer/solidmailer/releases"
-                target="_blank"
-                rel="noreferrer"
-              >
-                View GitHub releases
-                <Icon name="chevron" size={16} />
-              </a>
-            </section>
-          </>
+          <Updates notify={notify} version={data.data?.version} />
         ) : data.loading && !data.data ? (
           <Loading />
         ) : (
@@ -204,15 +237,19 @@ export function Admin({
 function Checklist({ data }: { data: Overview }) {
   const c = data.checklist;
   const steps: [string, boolean, string][] = [
-    ['Install a trusted certificate', data.settings.tls_status === 'ready', 'security'],
-    ['Add a mail domain', c.domains > 0, 'domains'],
+    [textLabel('Install a trusted certificate'), data.settings.tls_status === 'ready', 'security'],
+    [textLabel('Add a mail domain'), c.domains > 0, 'domains'],
     [
-      'Create a mailbox',
+      textLabel('Create a mailbox'),
       c.mailboxes > 0,
       c.first_domain ? 'domains/' + c.first_domain + '/add' : 'domains',
     ],
-    ['Route postmaster and abuse', c.service_addresses, c.domains ? 'aliases' : 'domains'],
-    ['Check DNS for all domains', c.dns, 'domains'],
+    [
+      textLabel('Route postmaster and abuse'),
+      c.service_addresses,
+      c.domains ? 'aliases' : 'domains',
+    ],
+    [textLabel('Check DNS for all domains'), c.dns, 'domains'],
   ];
   const count = steps.filter(([, done]) => done).length;
   return (
@@ -257,17 +294,14 @@ function OverviewPanel({
           <h1>A clear view of your mail.</h1>
           <p>{data.settings.hostname}</p>
         </div>
-        <span className="pill positive">
-          <span className="status-dot" />
-          Connected
-        </span>
+        <Notifications notify={notify} badge />
       </div>
       <div className="stats-grid">
         {[
-          ['users', 'Accounts', data.users],
-          ['mail', 'Messages', data.messages],
-          ['send', 'Queued', data.queued],
-          ['archive', 'Mail stored', bytes(data.mail_bytes)],
+          ['users', textLabel('Accounts'), data.users],
+          ['mail', textLabel('Messages'), data.messages],
+          ['send', textLabel('Queued'), data.queued],
+          ['archive', textLabel('Mail stored'), bytes(data.mail_bytes)],
         ].map(([icon, label, value]) => (
           <section className="stat card" key={label}>
             <Icon name={String(icon)} />
@@ -277,6 +311,7 @@ function OverviewPanel({
         ))}
       </div>
       <Checklist data={data} />
+      <Monitoring notify={notify} compact />
       <div className="overview-grid">
         <section className="card">
           <div className="card-heading">

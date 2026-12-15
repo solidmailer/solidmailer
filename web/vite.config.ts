@@ -1,8 +1,9 @@
+import { localePlugin } from './scripts/locales.mjs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [localePlugin(), react()],
   build: {
     sourcemap: false,
     assetsInlineLimit: 0,

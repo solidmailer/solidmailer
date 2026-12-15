@@ -1,3 +1,5 @@
+import { Personal } from './personal';
+import { clean } from './rich-editor';
 import { useState } from 'react';
 import { api, bytes, checkSet, date, jmap } from './api';
 import type { Get, Identity, SetResult, User } from './api';
@@ -11,11 +13,13 @@ export function AccountSettings({
   user,
   notify,
   signedOut,
+  switched,
   updated,
 }: {
   user: User;
   notify: (message: string, error?: boolean) => void;
   signedOut: () => void;
+  switched: (user: User) => void;
   updated: (user: User) => void;
 }) {
   const [epoch, setEpoch] = useState(0);
@@ -39,6 +43,7 @@ export function AccountSettings({
           </p>
         </div>
       </div>
+      <Personal switched={switched} user={user} notify={notify} />
       {data.error && <Notice error>{data.error}</Notice>}
       <div className="settings-grid">
         <section className="card">
@@ -188,6 +193,7 @@ export function AccountSettings({
                       update: {
                         [identity.id]: {
                           name: text(form, 'name'),
+                          htmlSignature: clean(String(form.get('html') || '')),
                           textSignature: String(form.get('signature') || ''),
                           bcc: bcc.length ? bcc : null,
                         },
@@ -211,6 +217,17 @@ export function AccountSettings({
                     maxLength={32768}
                   />
                 </Field>
+                <details>
+                  <summary>HTML signature</summary>
+                  <Field label="HTML">
+                    <textarea
+                      name="html"
+                      rows={3}
+                      defaultValue={identity.htmlSignature}
+                      maxLength={32768}
+                    />
+                  </Field>
+                </details>
                 <Field label="Default Bcc" help="Separate email addresses with commas.">
                   <input
                     name="bcc"

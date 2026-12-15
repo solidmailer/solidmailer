@@ -9,6 +9,10 @@ import { Admin } from './admin';
 import { AccountSettings } from './settings';
 import { Brand, Icon, Loading, Notice } from './ui';
 import './style.css';
+import './workspace.css';
+import { Organizer } from './organizer';
+import { installPreferences } from './preferences';
+installPreferences();
 
 interface Status {
   configured: boolean;
@@ -28,6 +32,7 @@ function currentRoute() {
   return route;
 }
 function App() {
+  const [brand, setBrand] = useState<{ title?: string; logo?: string; background?: string }>();
   const [status, setStatus] = useState<Status>();
   const [user, setUser] = useState<User | null>();
   const [error, setError] = useState('');
@@ -101,6 +106,15 @@ function App() {
     window.addEventListener('hashchange', hash);
     window.addEventListener('solidmailer:unauthorized', expired);
     window.addEventListener('solidmailer:management-required', managementExpired);
+    if (webmailOnly)
+      void api<{ title: string }>('/api/branding')
+        .then((b) => {
+          if (b.title) document.title = b.title;
+          setBrand(b);
+        })
+        .catch(() => {});
+    if (!managementPortal && location.pathname === '/' && 'serviceWorker' in navigator)
+      void navigator.serviceWorker.register('/sw.js').catch(() => {});
     void load();
     const timer = setInterval(() => {
       if (!account.current) return;
@@ -150,6 +164,7 @@ function App() {
       ) : !status.configured || !user ? (
         <Authentication
           setup={!webmailOnly && !status.configured}
+          brand={brand}
           portal={managementPortal}
           ready={(account) => {
             changeAccount(account);
@@ -170,10 +185,26 @@ function App() {
               <img src="/assets/mark.svg" alt="solidMailer" />
             </a>
             <nav aria-label="Workspace">
-              <a href="/#mail" className={!administration && page !== 'settings' ? 'active' : ''}>
+              <a href="/#mail" className={!administration && page === 'mail' ? 'active' : ''}>
                 <Icon name="mail" size={23} />
                 <span>Mail</span>
               </a>
+              {!administration && (
+                <>
+                  <a href="#calendar" className={page === 'calendar' ? 'active' : ''}>
+                    <Icon name="calendar" size={22} />
+                    <span>Calendar</span>
+                  </a>
+                  <a href="#contacts" className={page === 'contacts' ? 'active' : ''}>
+                    <Icon name="users" size={22} />
+                    <span>Contacts</span>
+                  </a>
+                  <a href="#files" className={page === 'files' ? 'active' : ''}>
+                    <Icon name="file" size={22} />
+                    <span>Files</span>
+                  </a>
+                </>
+              )}
               {operator && (
                 <a href="/admin/#admin/overview" className={administration ? 'active' : ''}>
                   <Icon name="grid" size={23} />
@@ -183,13 +214,18 @@ function App() {
             </nav>
             <div className="rail-bottom">
               <a
-                className="avatar"
+                className={page === 'settings' ? 'avatar active' : 'avatar'}
                 href={profilePage}
                 title={user.username || user.email}
                 aria-label={managementPortal ? 'Administrator profile' : 'Account settings'}
               >
                 {(user.display_name || user.username || user.email).slice(0, 1).toUpperCase()}
               </a>
+              {!administration && (
+                <a href={profilePage} className="rail-settings">
+                  Settings
+                </a>
+              )}
               <button
                 className="icon-button"
                 aria-label="Sign out"
@@ -209,7 +245,7 @@ function App() {
           </aside>
           <div className="workspace-main">
             <header className="app-header">
-              <Brand />
+              <Brand site={brand} />
               <span className="server-label">
                 <span className="status-dot" />
                 {webmailOnly ? location.hostname : status.hostname}
@@ -244,11 +280,17 @@ function App() {
                   hostname={status.hostname}
                   notify={notify}
                 />
+              ) : page === 'contacts' || page === 'calendar' || page === 'files' ? (
+                <Organizer key={page} kind={page} user={user} notify={notify} />
               ) : page === 'settings' ? (
                 <AccountSettings
                   user={user}
                   notify={notify}
                   updated={refreshAccount}
+                  switched={(next) => {
+                    changeAccount(next);
+                    location.hash = 'mail';
+                  }}
                   signedOut={() => changeAccount(null, false)}
                 />
               ) : (

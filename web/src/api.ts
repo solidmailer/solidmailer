@@ -135,27 +135,27 @@ function ensureResponseSession(version: number, response: Response): void {
   }
 }
 export function fault(value?: Fault): string {
-  if (!value) return 'The server returned an incomplete response.';
+  if (!value) return /*i18n*/ 'The server returned an incomplete response.';
   const messages: Record<string, string> = {
-    overQuota: 'The account has reached its storage or item limit.',
-    serverUnavailable: 'The server is busy. Please try again shortly.',
-    serverFail: 'The server could not complete this operation.',
-    stateMismatch: 'This item changed on another device. Refresh and try again.',
-    forbidden: 'Your account does not have permission for this action.',
-    forbiddenFrom: 'Choose a sender address assigned to your account.',
-    forbiddenMailFrom: 'The return address must belong to the selected sender.',
-    invalidRecipients: 'One or more recipients are invalid or unavailable.',
-    noRecipients: 'Add at least one recipient.',
-    tooManyRecipients: 'A message can have up to 100 recipients.',
-    tooLarge: 'This message exceeds the server’s size limit.',
-    requestTooLarge: 'This operation exceeds the server’s resource limit.',
-    invalidProperties: 'Some fields are invalid',
-    notFound: 'The item was removed or is unavailable.',
-    mailboxHasEmail: 'Move the messages out of this folder before deleting it.',
-    mailboxHasChild: 'Remove or move this folder’s subfolders first.',
+    overQuota: /*i18n*/ 'The account has reached its storage or item limit.',
+    serverUnavailable: /*i18n*/ 'The server is busy. Please try again shortly.',
+    serverFail: /*i18n*/ 'The server could not complete this operation.',
+    stateMismatch: /*i18n*/ 'This item changed on another device. Refresh and try again.',
+    forbidden: /*i18n*/ 'Your account does not have permission for this action.',
+    forbiddenFrom: /*i18n*/ 'Choose a sender address assigned to your account.',
+    forbiddenMailFrom: /*i18n*/ 'The return address must belong to the selected sender.',
+    invalidRecipients: /*i18n*/ 'One or more recipients are invalid or unavailable.',
+    noRecipients: /*i18n*/ 'Add at least one recipient.',
+    tooManyRecipients: /*i18n*/ 'A message can have up to 100 recipients.',
+    tooLarge: /*i18n*/ 'This message exceeds the server’s size limit.',
+    requestTooLarge: /*i18n*/ 'This operation exceeds the server’s resource limit.',
+    invalidProperties: /*i18n*/ 'Some fields are invalid',
+    notFound: /*i18n*/ 'The item was removed or is unavailable.',
+    mailboxHasEmail: /*i18n*/ 'Move the messages out of this folder before deleting it.',
+    mailboxHasChild: /*i18n*/ 'Remove or move this folder’s subfolders first.',
   };
   return (
-    (messages[value.type] || 'The operation could not be completed.') +
+    (messages[value.type] || /*i18n*/ 'The operation could not be completed.') +
     (value.properties?.length ? ` (${value.properties.join(', ')}).` : '')
   );
 }
@@ -164,14 +164,15 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   // acquire the new cookie, or start another call while that cookie changes.
   const boundary =
     method !== 'GET' &&
-    [
-      '/api/login',
-      '/api/setup',
-      '/api/logout',
-      '/api/password',
-      '/api/admin/login',
-      '/api/admin/logout',
-    ].includes(path);
+    (path.startsWith('/api/mail/accounts/') ||
+      [
+        '/api/login',
+        '/api/setup',
+        '/api/logout',
+        '/api/password',
+        '/api/admin/login',
+        '/api/admin/logout',
+      ].includes(path));
   if (authentication !== undefined)
     throw new RequestError('Please wait for the account change to finish.');
   if (boundary) invalidateSession();
@@ -185,14 +186,20 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
       credentials: 'same-origin',
       redirect: 'error',
       signal: controller.signal,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers:
+        body === undefined
+          ? undefined
+          : {
+              'Content-Type':
+                body instanceof Blob ? body.type || 'application/octet-stream' : 'application/json',
+            },
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
     });
     ensureResponseSession(version, response);
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       ensureSession(version);
-      if (response.status === 401)
+      if (response.status === 401 && !(path === '/api/login' && (body as { add?: boolean })?.add))
         window.dispatchEvent(new CustomEvent('solidmailer:unauthorized', { detail: version }));
       if (data.error === 'webmail_access_required')
         window.dispatchEvent(new CustomEvent('solidmailer:webmail-required', { detail: version }));
@@ -214,10 +221,10 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
         data.message ||
           (
             {
-              401: 'Please sign in again.',
-              403: 'Permission denied.',
-              413: 'The request is too large.',
-              503: 'The server is busy. Please try again shortly.',
+              401: /*i18n*/ 'Please sign in again.',
+              403: /*i18n*/ 'Permission denied.',
+              413: /*i18n*/ 'The request is too large.',
+              503: /*i18n*/ 'The server is busy. Please try again shortly.',
             } as Record<number, string>
           )[response.status] ||
           'The server could not complete this request.',
@@ -521,6 +528,26 @@ export async function downloadFile(
     const next = waitingDownloads.shift();
     if (next) next();
     else downloading = false;
+  }
+}
+export async function resourceBlob(path: string, name?: string) {
+  const version = sessionVersion(),
+    controller = new AbortController();
+  sessionRequests.add(controller);
+  try {
+    const response = await fetch(path, {
+      credentials: 'same-origin',
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    ensureResponseSession(version, response);
+    if (!response.ok) throw new RequestError('The file is unavailable.', response.status);
+    const blob = await response.blob();
+    ensureSession(version);
+    if (name) saveDownload(blob, name);
+    return blob;
+  } finally {
+    sessionRequests.delete(controller);
   }
 }
 export async function upload(owner: string, file: File): Promise<{ blobId: string; size: number }> {

@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
-import { batch, checkSet, date, fault, jmap, mailboxes } from './api';
+import { textLabel } from './ui';
+import { useEffect, useRef, useState } from 'react';
+import { api, batch, checkSet, date, fault, jmap, mailboxes } from './api';
 import type { Email, Fault, Get, Mailbox, Query, SetResult, User } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Modal, Notice, text, useLoad } from './ui';
+import type { ComposeKind, Scheduled } from './compose';
+import { preference, storePreference } from './preferences';
 import { Compose } from './compose';
 import { Reader } from './reader';
 
@@ -14,12 +17,12 @@ const icons: Record<string, string> = {
   junk: 'shield',
 };
 const names: Record<string, string> = {
-  inbox: 'Inbox',
-  drafts: 'Drafts',
-  sent: 'Sent',
-  archive: 'Archive',
-  trash: 'Trash',
-  junk: 'Junk',
+  inbox: textLabel('Inbox'),
+  drafts: textLabel('Drafts'),
+  sent: textLabel('Sent'),
+  archive: textLabel('Archive'),
+  trash: textLabel('Trash'),
+  junk: textLabel('Junk'),
 };
 const summary = [
   'id',
@@ -50,7 +53,24 @@ export function Mail({
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
-  const [compose, setCompose] = useState<'new' | 'reply' | 'edit'>();
+  const [compose, setCompose] = useState<ComposeKind>();
+  const [checked, check] = useState<string[]>([]);
+  const [advanced, searchOptions] = useState(false);
+  const [filters, filterBy] = useState<Record<string, string | boolean>>({});
+  const [threads, collapse] = useState(preference('threads') === 'yes');
+  const [outbox, showOutbox] = useState(false);
+  const [pending, undo] = useState<Scheduled>();
+  const [shortcuts, keys] = useState(false);
+  const schedule = useLoad(
+    () => (outbox ? api<Scheduled[]>('/api/mail/scheduled') : Promise.resolve([])),
+    [user.id, outbox, epoch],
+  );
+  const inbox = useRef<number | undefined>(undefined);
+  const searchBox = useRef<HTMLInputElement>(null);
+  const dragging = useRef<string[]>([]);
+  const [changing, working] = useState(false);
+  const cross = !!filters.all;
+  const filtered = Object.keys(filters).length > 0;
   const [folderAction, setFolderAction] = useState<'new' | 'rename'>();
   const folders = useLoad(() => mailboxes(user.id), [user.id, epoch], [user.id]);
   const active =
@@ -59,7 +79,10 @@ export function Mail({
   const emails = useLoad(
     async () => {
       if (!active) return { list: [] as Email[], total: 0 };
-      const filter: Record<string, unknown> = { inMailbox: active.id };
+      const { all, ...criteria } = filters;
+      const filter: Record<string, unknown> = all
+        ? { ...criteria }
+        : { ...criteria, inMailbox: active.id };
       if (query) filter.text = query;
       const responses = await batch([
         [
@@ -67,6 +90,7 @@ export function Mail({
           {
             accountId: user.id,
             filter,
+            collapseThreads: threads,
             sort: [{ property: 'receivedAt', isAscending: false }],
             position: page * 50,
             limit: 50,
@@ -93,8 +117,8 @@ export function Mail({
         total: (responses[0][1] as unknown as Query).total || 0,
       };
     },
-    [user.id, active?.id, epoch, query, page],
-    [user.id, active?.id, query, page],
+    [user.id, active?.id, epoch, query, page, filters, threads],
+    [user.id, active?.id, query, page, filters, threads],
   );
   const message = useLoad(
     async () => {
@@ -138,9 +162,128 @@ export function Mail({
   }, [user.id]);
   function choose(id: string) {
     setFolder(id);
+    filterBy({});
+    setQuery('');
+    setSearch('');
     setSelected('');
     setPage(0);
   }
+  useEffect(() => check([]), [active?.id, page, filters, query, threads]);
+  useEffect(() => {
+    if (!pending) return;
+    const timer = setTimeout(
+      () => undo(undefined),
+      Math.min(30000, Math.max(0, Date.parse(pending.due) - Date.now())),
+    );
+    return () => clearTimeout(timer);
+  }, [pending]);
+  const unseen = folders.data?.find((f) => f.role === 'inbox')?.unreadEmails;
+  useEffect(() => {
+    if (unseen === undefined) return;
+    if (
+      inbox.current !== undefined &&
+      unseen > inbox.current &&
+      document.hidden &&
+      preference('notify') === 'yes' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      const options = {
+        body: textLabel('You have new mail.'),
+        icon: '/assets/icon192.png',
+        tag: 'solidmailer',
+      };
+      if ('serviceWorker' in navigator)
+        void navigator.serviceWorker
+          .getRegistration()
+          .then((r) => r?.showNotification('solidMailer', options))
+          .catch(() => {});
+      else
+        try {
+          new Notification('solidMailer', options);
+        } catch {}
+    }
+    inbox.current = unseen;
+  }, [unseen]);
+  async function cancel(item: Scheduled) {
+    try {
+      await api('/api/mail/scheduled/' + item.id, 'DELETE');
+      undo(undefined);
+      refresh();
+      notify('Send canceled. Saved in Drafts.');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not cancel.', true);
+    }
+  }
+  async function bulk(ids: string[], patch: Record<string, unknown>) {
+    if (!ids.length || changing) return;
+    working(true);
+    try {
+      checkSet(
+        await jmap<SetResult>(user.id, 'Email/set', {
+          update: Object.fromEntries(ids.map((id) => [id, patch])),
+        }),
+      );
+      check([]);
+      if (ids.includes(selected)) setSelected('');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Update failed.', true);
+    } finally {
+      working(false);
+      refresh();
+    }
+  }
+  useEffect(() => {
+    function handle(e: KeyboardEvent) {
+      if (
+        document.querySelector('dialog[open]') ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        (e.target instanceof HTMLElement &&
+          e.target.closest('input,textarea,select,[contenteditable]'))
+      )
+        return;
+      const list = emails.data?.list || [];
+      const pos = list.findIndex((m) => m.id === selected);
+      const next = list[pos + (e.key === 'j' ? 1 : -1)];
+      switch (e.key) {
+        case '?':
+          keys(true);
+          break;
+        case 'c':
+          setCompose('new');
+          break;
+        case '/':
+          searchBox.current?.focus();
+          break;
+        case 'j':
+        case 'k':
+          if (next) open(next);
+          break;
+        case 'r':
+          if (message.data && !message.data.keywords.$draft) setCompose('reply');
+          break;
+        case 'e': {
+          const archive = folders.data?.find((m) => m.role === 'archive');
+          if (archive)
+            void bulk(checked.length ? checked : selected ? [selected] : [], {
+              mailboxIds: { [archive.id]: true },
+            });
+          break;
+        }
+        case 'Escape':
+          check([]);
+          setSelected('');
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    }
+    window.addEventListener('keydown', handle);
+    return () => window.removeEventListener('keydown', handle);
+  });
   async function mutate(patch: Record<string, unknown>, id = selected) {
     try {
       checkSet(await jmap<SetResult>(user.id, 'Email/set', { update: { [id]: patch } }));
@@ -160,7 +303,7 @@ export function Mail({
     const right = rank(b);
     return (left < 0 ? 99 : left) - (right < 0 ? 99 : right) || a.name.localeCompare(b.name);
   });
-  const title = active ? names[active.role || ''] || active.name : 'Mail';
+  const title = cross ? 'All folders' : active ? names[active.role || ''] || active.name : 'Mail';
   return (
     <section className={`mail-layout ${selected ? 'mail-open' : ''}`}>
       <aside className="folder-pane">
@@ -177,6 +320,14 @@ export function Mail({
             <button
               key={item.id}
               className={`folder ${active?.id === item.id ? 'active' : ''}`}
+              onDragOver={(e) => {
+                if (dragging.current.length) e.preventDefault();
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                void bulk(dragging.current, { mailboxIds: { [item.id]: true } });
+                dragging.current = [];
+              }}
               onClick={() => choose(item.id)}
             >
               <Icon name={icons[item.role || ''] || 'archive'} size={18} />
@@ -229,9 +380,27 @@ export function Mail({
             <h1>{title}</h1>
             <span>{emails.data?.total ?? '…'} messages</span>
           </div>
-          <button className="icon-button" onClick={refresh} aria-label="Refresh mail">
-            <Icon name="refresh" size={18} />
-          </button>
+          <div className="inline-actions compact">
+            <button
+              className="icon-button"
+              aria-label="Scheduled messages"
+              title="Scheduled messages"
+              onClick={() => showOutbox(true)}
+            >
+              <Icon name="calendar" size={17} />
+            </button>
+            <button
+              className={filtered ? 'icon-button active' : 'icon-button'}
+              aria-label="Advanced search"
+              title="Advanced search"
+              onClick={() => searchOptions(true)}
+            >
+              <Icon name="settings" size={17} />
+            </button>
+            <button className="icon-button" onClick={refresh} aria-label="Refresh mail">
+              <Icon name="refresh" size={18} />
+            </button>
+          </div>
         </header>
         <div className="mobile-only mobile-mail-controls">
           <select
@@ -261,8 +430,9 @@ export function Mail({
         >
           <Icon name="search" size={17} />
           <input
+            ref={searchBox}
             aria-label="Search messages"
-            placeholder="Search this folder"
+            placeholder={cross ? 'Search all folders' : 'Search this folder'}
             value={search}
             onChange={(event) => {
               setSearch(event.target.value);
@@ -276,6 +446,96 @@ export function Mail({
             Search
           </button>
         </form>
+        <div className="inline-actions message-tools">
+          <input
+            type="checkbox"
+            aria-label="Select page"
+            checked={!!checked.length && checked.length === emails.data?.list.length}
+            onChange={(e) =>
+              check(e.target.checked ? emails.data?.list.map((m) => m.id) || [] : [])
+            }
+          />
+          {checked.length ? (
+            <>
+              <small>{checked.length}</small>
+              <button
+                disabled={changing}
+                className="text-button"
+                onClick={() => void bulk(checked, { 'keywords/$seen': true })}
+              >
+                Read
+              </button>
+              <button
+                disabled={changing}
+                className="text-button"
+                onClick={() => void bulk(checked, { 'keywords/$seen': null })}
+              >
+                Unread
+              </button>
+              {ordered
+                .filter((f) => f.role === 'archive' || f.role === 'trash')
+                .map((f) => (
+                  <button
+                    key={f.id}
+                    className="icon-button"
+                    aria-label={f.role === 'archive' ? 'Archive selected' : 'Delete selected'}
+                    disabled={changing}
+                    onClick={() => void bulk(checked, { mailboxIds: { [f.id]: true } })}
+                  >
+                    <Icon size={16} name={f.role!} />
+                  </button>
+                ))}
+              <select
+                aria-label="Move selected"
+                disabled={changing}
+                value=""
+                onChange={(e) => {
+                  if (e.target.value)
+                    void bulk(checked, { mailboxIds: { [e.target.value]: true } });
+                }}
+              >
+                <option value="">Move</option>
+                {ordered.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <>
+              <button
+                className="text-button"
+                aria-pressed={threads}
+                onClick={() => {
+                  storePreference('threads', threads ? 'no' : 'yes');
+                  collapse(!threads);
+                  setPage(0);
+                }}
+              >
+                {threads ? 'Conversations on' : 'Conversations'}
+              </button>
+              {filtered && (
+                <button
+                  className="text-button"
+                  onClick={() => {
+                    filterBy({});
+                    setPage(0);
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+              <button
+                className="text-button"
+                aria-label="Keyboard shortcuts"
+                onClick={() => keys(true)}
+              >
+                ?
+              </button>
+            </>
+          )}
+        </div>
         {(folders.error || emails.error) && <Notice error>{folders.error || emails.error}</Notice>}
         <div className="messages-scroll">
           {emails.loading && !emails.data ? (
@@ -286,30 +546,51 @@ export function Mail({
             </Empty>
           ) : (
             emails.data.list.map((email) => (
-              <button
-                className={`message-row ${selected === email.id ? 'selected' : ''} ${email.keywords.$seen ? '' : 'unread'}`}
-                key={email.id}
-                onClick={() => open(email)}
-              >
-                <div className="message-row-top">
-                  <strong>
-                    {email.from?.[0]?.name || email.from?.[0]?.email || 'Unknown sender'}
-                  </strong>
-                  <time title={date(email.receivedAt)}>
-                    {new Date(email.receivedAt).toLocaleDateString(undefined, {
-                      month: 'short',
-                      day: 'numeric',
-                    })}
-                  </time>
-                </div>
-                <div className="message-row-subject">
-                  {email.keywords.$draft && <span className="draft-label">Draft</span>}
-                  <span>{email.subject || '(No subject)'}</span>
-                  {email.hasAttachment && <Icon name="paperclip" size={14} />}
-                  {email.keywords.$flagged && <Icon name="star" size={14} />}
-                </div>
-                <p>{email.preview}</p>
-              </button>
+              <div key={email.id} className="selectable-message">
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${email.subject}`}
+                  checked={checked.includes(email.id)}
+                  onChange={(e) =>
+                    check(
+                      e.target.checked
+                        ? [...checked, email.id]
+                        : checked.filter((id) => id !== email.id),
+                    )
+                  }
+                />
+                <button
+                  draggable
+                  onDragStart={(e) => {
+                    dragging.current = checked.includes(email.id) ? checked : [email.id];
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('application/x-solidmailer-message', 'move');
+                  }}
+                  onDragEnd={() => (dragging.current = [])}
+                  className={`message-row ${selected === email.id ? 'selected' : ''} ${email.keywords.$seen ? '' : 'unread'}`}
+                  key={email.id}
+                  onClick={() => open(email)}
+                >
+                  <div className="message-row-top">
+                    <strong>
+                      {email.from?.[0]?.name || email.from?.[0]?.email || 'Unknown sender'}
+                    </strong>
+                    <time title={date(email.receivedAt)}>
+                      {new Date(email.receivedAt).toLocaleDateString(undefined, {
+                        month: 'short',
+                        day: 'numeric',
+                      })}
+                    </time>
+                  </div>
+                  <div className="message-row-subject">
+                    {email.keywords.$draft && <span className="draft-label">Draft</span>}
+                    <span>{email.subject || '(No subject)'}</span>
+                    {email.hasAttachment && <Icon name="paperclip" size={14} />}
+                    {email.keywords.$flagged && <Icon name="star" size={14} />}
+                  </div>
+                  <p>{email.preview}</p>
+                </button>
+              </div>
             ))
           )}
         </div>
@@ -352,7 +633,9 @@ export function Mail({
             user={user}
             email={message.data}
             folders={ordered}
-            reply={() => setCompose('reply')}
+            reply={setCompose}
+            open={open}
+            notify={notify}
             edit={() => setCompose('edit')}
             back={() => setSelected('')}
             change={(patch) => void mutate(patch)}
@@ -381,7 +664,9 @@ export function Mail({
           key={user.id}
           user={user}
           folders={ordered}
-          reply={compose === 'reply' ? message.data : undefined}
+          kind={compose}
+          scheduled={undo}
+          reply={compose !== 'new' && compose !== 'edit' ? message.data : undefined}
           initial={compose === 'edit' ? message.data : undefined}
           close={() => setCompose(undefined)}
           sent={(text) => {
@@ -389,6 +674,99 @@ export function Mail({
             refresh();
           }}
         />
+      )}
+      {pending && (
+        <div className="undo-send">
+          <span>{date(pending.due)}</span>
+          <button className="button" onClick={() => void cancel(pending)}>
+            Undo send
+          </button>
+        </div>
+      )}
+      {outbox && (
+        <Modal title="Scheduled messages" close={() => showOutbox(false)}>
+          {schedule.error ? (
+            <Notice error>{schedule.error}</Notice>
+          ) : schedule.loading ? (
+            <Loading />
+          ) : schedule.data?.length ? (
+            schedule.data.map((s) => (
+              <div key={s.id} className="resource-row">
+                <strong>{s.subject || '(No subject)'}</strong>
+                <span>{s.failure || date(s.due)}</span>
+                <button className="button" onClick={() => void cancel(s)}>
+                  Cancel send
+                </button>
+              </div>
+            ))
+          ) : (
+            <Empty title="No scheduled messages" />
+          )}
+        </Modal>
+      )}
+      {shortcuts && (
+        <Modal title="Keyboard shortcuts" close={() => keys(false)}>
+          <p>C — Compose · R — Reply · E — Archive</p>
+          <p>J / K — Next / previous · / — Search · Esc — Clear selection</p>
+        </Modal>
+      )}
+      {advanced && (
+        <Modal title="Advanced search" close={() => searchOptions(false)}>
+          <ActionForm
+            submit="Search"
+            action={async (form) => {
+              const criteria: Record<string, string | boolean> = {};
+              for (const k of ['from', 'to', 'subject'])
+                if (text(form, k)) criteria[k] = text(form, k);
+              for (const k of ['after', 'before'])
+                if (text(form, k)) criteria[k] = text(form, k) + 'T00:00:00Z';
+              if (form.has('all')) criteria.all = true;
+              if (form.has('hasAttachment')) criteria.hasAttachment = true;
+              filterBy(criteria);
+              setPage(0);
+              setSelected('');
+              setQuery(search.trim());
+              searchOptions(false);
+            }}
+          >
+            <Field label="Sender">
+              <input name="from" defaultValue={String(filters.from || '')} />
+            </Field>
+            <Field label="Recipient">
+              <input name="to" defaultValue={String(filters.to || '')} />
+            </Field>
+            <Field label="Subject">
+              <input name="subject" defaultValue={String(filters.subject || '')} />
+            </Field>
+            <div className="pair">
+              <Field label="Since (UTC)">
+                <input
+                  type="date"
+                  name="after"
+                  defaultValue={String(filters.after || '').slice(0, 10)}
+                />
+              </Field>
+              <Field label="Before (UTC)">
+                <input
+                  type="date"
+                  name="before"
+                  defaultValue={String(filters.before || '').slice(0, 10)}
+                />
+              </Field>
+            </div>
+            <label className="check">
+              <input
+                type="checkbox"
+                name="hasAttachment"
+                defaultChecked={!!filters.hasAttachment}
+              />{' '}
+              Has attachments
+            </label>
+            <label className="check">
+              <input type="checkbox" name="all" defaultChecked={cross || !filtered} /> All folders
+            </label>
+          </ActionForm>
+        </Modal>
       )}
       {folderAction && (
         <Modal

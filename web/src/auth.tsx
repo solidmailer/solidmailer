@@ -1,3 +1,4 @@
+import { textLabel } from './ui';
 import { useState } from 'react';
 import { WebmailFields, webmailSettings } from './webmail';
 const webmailOnly = import.meta.env.MODE === 'webmail';
@@ -78,7 +79,15 @@ export function Code() {
     </Field>
   );
 }
-function Login({ portal: admin, ready }: { portal: boolean; ready: Ready }) {
+export function Login({
+  portal: admin,
+  ready,
+  add = false,
+}: {
+  portal: boolean;
+  ready: Ready;
+  add?: boolean;
+}) {
   const portal = !webmailOnly && admin;
   const [factor, setFactor] = useState(false);
   const [reset, setReset] = useState<'off' | 'request' | 'reset'>('off');
@@ -129,11 +138,19 @@ function Login({ portal: admin, ready }: { portal: boolean; ready: Ready }) {
                 return;
               }
               ready(result);
-            } else
-              ready(
-                (await api<{ user: User }>('/api/login', 'POST', { email: username, password }))
-                  .user,
-              );
+            } else {
+              const result = await api<{ user: User; challenge?: string }>('/api/login', 'POST', {
+                email: username,
+                password,
+                code: text(data, 'code'),
+                add,
+              });
+              if (result.challenge) {
+                setFactor(true);
+                return;
+              }
+              ready(result.user);
+            }
           } catch (error) {
             if (error instanceof RequestError && error.status === 401)
               throw new Error(
@@ -233,18 +250,23 @@ function SetupWizard() {
   const host =
     location.hostname.includes('.') && !/^[\d.]+$/.test(location.hostname) ? location.hostname : '';
   const [server, setServer] = useState(host);
-  const steps = ['Identity', 'Administrator', 'Security', 'Mail domain'];
+  const steps = [
+    textLabel('Identity'),
+    textLabel('Administrator'),
+    textLabel('Security'),
+    textLabel('Mail domain'),
+  ];
   const titles = [
-    'Name your server',
-    'Create an administrator',
-    'Set up security',
-    'Start receiving mail',
+    textLabel('Name your server'),
+    textLabel('Create an administrator'),
+    textLabel('Set up security'),
+    textLabel('Start receiving mail'),
   ];
   const hints = [
-    'One hostname can serve many unrelated mail domains.',
-    'Your administrator can manage the server without a mailbox.',
-    'You can enable two-factor authentication in My profile after setup.',
-    'This step is optional. Add domains and mailboxes here or later in Administration.',
+    textLabel('One hostname can serve many unrelated mail domains.'),
+    textLabel('Your administrator can manage the server without a mailbox.'),
+    textLabel('You can enable two-factor authentication in My profile after setup.'),
+    textLabel('This step is optional. Add domains and mailboxes here or later in Administration.'),
   ];
   return (
     <>
@@ -476,17 +498,30 @@ function SetupWizard() {
 
 export function Authentication({
   setup,
+  brand,
   portal,
   ready,
 }: {
   setup: boolean;
+  brand?: { title?: string; logo?: string; background?: string };
   portal: boolean;
   ready: Ready;
 }) {
   return (
     <main className="auth-page">
-      <section className="auth-story">
-        <Brand />
+      <section
+        className="auth-story"
+        style={
+          brand?.background
+            ? {
+                backgroundImage: `linear-gradient(#10372dc4,#10372d90),url("${brand.background}")`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+              }
+            : undefined
+        }
+      >
+        <Brand site={brand} />
         <div>
           <span className="eyebrow">YOUR MAIL. YOUR SERVER.</span>
           <h1>
@@ -500,6 +535,7 @@ export function Authentication({
       </section>
       <section className="auth-content">
         <div className={'auth-card ' + (setup ? 'setup-card' : '')}>
+          {brand?.title && <h1 className="brand-mobile">{brand.title}</h1>}
           <span className="label-badge">
             <Icon name={setup ? 'shield' : 'lock'} size={15} />
             {setup ? 'First-run setup' : portal ? 'Administrator access' : 'Webmail'}
