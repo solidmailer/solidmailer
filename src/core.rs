@@ -2,7 +2,7 @@ use crate::{
     auth,
     config::{self, Config},
     db, mail,
-    model::{DavNode, Mailbox, Message, Settings, Setup, User},
+    model::{DavNode, Mailbox, Message, Settings, User},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -76,7 +76,7 @@ pub struct App {
     pub(crate) auth_rate: crate::limits::Authentication,
     pub peer_connections: crate::limits::Connections,
     pub response_bytes: Arc<Semaphore>,
-    dummy_password: String,
+    pub(crate) dummy_password: String,
     pub(crate) credential_key: crate::credentials::Key,
     pub(crate) external_api_slots: Semaphore,
     pub(crate) dns_check_slots: Semaphore,
@@ -86,6 +86,7 @@ pub struct App {
 impl App {
     pub async fn open(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
+        crate::tls::ensure_crypto_provider();
         ensure!(
             config.max_message_bytes <= crate::limits::message_size_limit(),
             CoreError::Invalid("max_message_bytes exceeds the server memory budget".into())
@@ -106,7 +107,7 @@ impl App {
         .fetch_optional(&pool)
         .await?;
         let integration_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM external_integrations)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM external_integrations UNION ALL SELECT 1 FROM console_factors)")
                 .fetch_one(&pool)
                 .await?;
         let credential_key = if let Some((owner, credential, encrypted)) = verifier {
@@ -219,102 +220,6 @@ impl App {
         }
         tx.commit().await?;
         Ok(())
-    }
-
-    pub async fn complete_setup(&self, secret: &str, request: Setup) -> Result<User> {
-        let row = sqlx::query("SELECT configured, bootstrap_hash FROM settings WHERE singleton")
-            .fetch_one(&self.pool)
-            .await?;
-        ensure!(!row.get::<bool, _>("configured"), CoreError::Conflict);
-        ensure!(
-            row.get::<Option<String>, _>("bootstrap_hash")
-                .is_some_and(|hash| auth::verify_token(secret, &hash)),
-            CoreError::Unauthorized
-        );
-        let hostname = config::domain(&request.hostname).map_err(invalid)?;
-        let domain = config::domain(&request.domain).map_err(invalid)?;
-        let email = config::email(&request.admin_email).map_err(invalid)?;
-        ensure!(
-            email.ends_with(&format!("@{domain}")),
-            CoreError::Invalid("administrator address must belong to the default domain".into())
-        );
-        ensure!(
-            matches!(request.tls_mode.as_str(), "automatic" | "manual"),
-            CoreError::Invalid("invalid TLS mode".into())
-        );
-        ensure!(
-            request.tls_mode != "automatic" || request.accept_acme_terms,
-            CoreError::Invalid(
-                "accept the certificate authority terms to enable automatic TLS".into()
-            )
-        );
-        let acme_email = config::email(&request.acme_email).map_err(invalid)?;
-        ensure!(
-            request.admin_name.len() <= 256,
-            CoreError::Invalid("display name is too long".into())
-        );
-        let _slot = self.auth_slots.acquire().await?;
-        let password = auth::hash_password(request.password)
-            .await
-            .map_err(invalid)?;
-        let (private, public) = generate_dkim().await?;
-        let mut tx = self.pool.begin().await?;
-        let locked = sqlx::query(
-            "SELECT configured, bootstrap_hash FROM settings WHERE singleton FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        ensure!(
-            !locked.get::<bool, _>("configured")
-                && locked
-                    .get::<Option<String>, _>("bootstrap_hash")
-                    .is_some_and(|hash| auth::verify_token(secret, &hash)),
-            CoreError::Conflict
-        );
-        sqlx::query("INSERT INTO domains (name, dkim_selector, dkim_private_key, dkim_public_key) VALUES ($1,'sm1',$2,$3)")
-            .bind(&domain).bind(private).bind(public).execute(&mut *tx).await?;
-        let id = Uuid::new_v4();
-        create_user_tx(
-            &mut tx,
-            id,
-            &email,
-            &request.admin_name,
-            &domain,
-            &password,
-            "admin",
-            1024 * 1024 * 1024,
-        )
-        .await?;
-        for alias in [format!("postmaster@{domain}"), format!("abuse@{domain}")] {
-            if alias != email {
-                sqlx::query("INSERT INTO aliases (address,owner_id) VALUES ($1,$2)")
-                    .bind(&alias)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                change(
-                    &mut tx,
-                    id,
-                    "Identity",
-                    &crate::model::identity_id(id, &alias),
-                    "created",
-                )
-                .await?;
-            }
-        }
-        sqlx::query("UPDATE settings SET configured=true,hostname=$1,primary_domain=$2,acme_email=$3,tls_mode=$4,tls_status=$5,bootstrap_hash=NULL,updated_at=now() WHERE singleton")
-            .bind(hostname).bind(domain).bind(acme_email).bind(&request.tls_mode)
-            .bind(if request.tls_mode == "automatic" { "pending" } else { "manual" }).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO audit_log(actor_id,action) VALUES ($1,'setup.completed')")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        let _ = std::fs::remove_file(self.config.data_dir.join("bootstrap-token"));
-        self.configured.notify_one();
-        db::user(&self.pool, id)
-            .await?
-            .context("New administrator is unavailable")
     }
 
     pub async fn authenticate(&self, address: &str, password: &str) -> Result<Option<User>> {
@@ -505,9 +410,7 @@ impl App {
             .1
             .to_string();
         ensure!(
-            matches!(role, "admin" | "user")
-                && (1..=107374182400000).contains(&quota)
-                && name.len() <= 256,
+            role == "user" && (1..=107374182400000).contains(&quota) && name.len() <= 256,
             CoreError::Invalid("invalid account options".into())
         );
         let _slot = self.auth_slots.acquire().await?;
@@ -515,10 +418,14 @@ impl App {
         let mut tx = self.pool.begin().await?;
         let scope = crate::directory::Scope::load(&mut tx, actor, true).await?;
         scope.domain(&domain)?;
-        ensure!(scope.global || role == "user", CoreError::Forbidden);
+
         crate::directory::vacant(&mut tx, &address).await?;
         let id = Uuid::new_v4();
         create_user_tx(&mut tx, id, &address, name, &domain, &hash, role, quota).await?;
+        let claim: bool = sqlx::query_scalar("UPDATE domains SET assign_service_addresses=false WHERE name=$1 AND assign_service_addresses RETURNING true").bind(&domain).fetch_optional(&mut *tx).await?.unwrap_or(false);
+        if claim {
+            crate::onboarding::service_addresses(&mut tx, &domain, id).await?;
+        }
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES ($1,'user.created',$2)")
             .bind(actor.id)
             .bind(&address)
@@ -578,51 +485,6 @@ impl App {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn add_domain(&self, actor: &User, name: &str) -> Result<()> {
-        self.require_admin(actor).await?;
-        let _slot = self.auth_slots.acquire().await?;
-        let name = config::domain(name).map_err(invalid)?;
-        let (private, public) = generate_dkim().await?;
-        let mut tx = self.pool.begin().await?;
-        crate::management::lock_admin(&mut tx, actor).await?;
-        let result=sqlx::query("INSERT INTO domains(name,dkim_selector,dkim_private_key,dkim_public_key) VALUES ($1,'sm1',$2,$3) ON CONFLICT DO NOTHING")
-            .bind(&name).bind(private).bind(public).execute(&mut *tx).await?;
-        ensure!(result.rows_affected() == 1, CoreError::Conflict);
-        ensure!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aliases WHERE owner_id=$1")
-                .bind(actor.id)
-                .fetch_one(&mut *tx)
-                .await?
-                <= 253,
-            CoreError::Quota
-        );
-        let mut seq = 0;
-        for local in ["postmaster", "abuse"] {
-            let address = format!("{local}@{name}");
-            sqlx::query("INSERT INTO aliases(address,owner_id) VALUES($1,$2)")
-                .bind(&address)
-                .bind(actor.id)
-                .execute(&mut *tx)
-                .await?;
-            seq = change(
-                &mut tx,
-                actor.id,
-                "Identity",
-                &crate::model::identity_id(actor.id, &address),
-                "created",
-            )
-            .await?;
-        }
-        sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'domain.created',$2)")
-            .bind(actor.id)
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        self.notify(actor.id, seq, "Identity");
         Ok(())
     }
 
@@ -1512,7 +1374,7 @@ pub(crate) async fn append_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_user_tx(
+pub(crate) async fn create_user_tx(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     email: &str,
@@ -1560,7 +1422,7 @@ async fn create_user_tx(
     Ok(())
 }
 
-async fn generate_dkim() -> Result<(String, String)> {
+pub(crate) async fn generate_dkim() -> Result<(String, String)> {
     tokio::task::spawn_blocking(|| -> Result<_> {
         let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)?;
         Ok((

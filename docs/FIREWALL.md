@@ -49,6 +49,7 @@ Firewalls allow outbound traffic by default when there are no outbound rules.
 [Hetzner Cloud Firewall documentation](https://docs.hetzner.com/cloud/firewalls/overview/)
 
 The installer prints a first-run URL at `https://YOUR_VPS_IP:8443/setup`.
-After setup, use `https://YOUR_VPS_IP:8443/` for webmail and management.
+After setup, use `https://YOUR_VPS_IP:8443/` for webmail and
+`https://YOUR_VPS_IP:8443/admin/` for administration.
 For the setup token and certificate fingerprint checks, follow the
 [installation guide](INSTALL.md).

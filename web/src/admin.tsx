@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react';
 import { api, bytes, date } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from './ui';
+import { Alerts, TimeZone } from './auth';
+import { Administrators, Profile } from './admin-profile';
+import type { User } from './api';
 import { AdminDirectory } from './admin-users';
 import { AdminDomains } from './admin-domains';
 import { ManagementAccess } from './admin-access';
@@ -10,12 +13,20 @@ import { AdminProtocols } from './admin-protocols';
 interface Settings {
   hostname: string;
   primary_domain: string;
-  acme_email: string;
+  timezone: string;
+  notification_email: string;
   tls_mode: string;
   tls_status: string;
   tls_error: string | null;
 }
 interface Overview {
+  checklist: {
+    domains: number;
+    mailboxes: number;
+    dns: boolean;
+    service_addresses: boolean;
+    first_domain?: string;
+  };
   settings: Settings;
   certificate: { names: string[]; issuer: string; not_after: number };
   users: number;
@@ -42,18 +53,24 @@ const navigation = [
   ['aliases', 'link', 'Aliases'],
   ['forwarders', 'send', 'Forwarders'],
   ['queue', 'send', 'Delivery queue'],
+  ['administrators', 'users', 'Server admins'],
   ['security', 'shield', 'Security'],
+  ['profile', 'lock', 'My profile'],
   ['protocols', 'link', 'Protocols'],
   ['logs', 'archive', 'Logs'],
   ['updates', 'refresh', 'Updates'],
 ];
 export function Admin({
   route,
+  user,
+  updated,
   server,
   hostname,
   notify,
 }: {
   route: string;
+  user: User;
+  updated: (value: User) => void;
   server: boolean;
   hostname: string;
   notify: (message: string, error?: boolean) => void;
@@ -61,7 +78,9 @@ export function Admin({
   const [, rawSection, domain, tab] = route.split('/');
   const visible = server
     ? navigation
-    : navigation.filter(([id]) => ['domains', 'users', 'aliases', 'forwarders'].includes(id));
+    : navigation.filter(([id]) =>
+        ['domains', 'users', 'aliases', 'forwarders', 'profile'].includes(id),
+      );
   const section = visible.some(([id]) => id === rawSection)
     ? rawSection
     : server
@@ -70,7 +89,8 @@ export function Admin({
   const [epoch, setEpoch] = useState(0);
   const data = useLoad(
     async () => (server ? api<Overview>('/api/admin/overview') : undefined),
-    [epoch, server],
+    [epoch, server, section],
+    [server],
   );
   useEffect(() => {
     if (!server || section !== 'overview') return;
@@ -93,7 +113,11 @@ export function Admin({
       </aside>
       <div className="section-content">
         {data.error && <Notice error>{data.error}</Notice>}
-        {section === 'domains' && !domain ? (
+        {section === 'profile' ? (
+          <Profile user={user} updated={updated} notify={notify} />
+        ) : section === 'administrators' ? (
+          <Administrators user={user} notify={notify} />
+        ) : section === 'domains' && !domain ? (
           <AdminDomains
             server={server}
             hostname={data.data?.settings.hostname || hostname}
@@ -116,8 +140,10 @@ export function Admin({
         ) : section === 'security' ? (
           data.data && (
             <Security
+              key={data.data.settings.tls_mode}
               settings={data.data.settings}
               certificate={data.data.certificate}
+              notify={notify}
               saved={() => {
                 setEpoch(epoch + 1);
                 notify('Security settings saved.');
@@ -161,6 +187,47 @@ export function Admin({
     </section>
   );
 }
+function Checklist({ data }: { data: Overview }) {
+  const c = data.checklist;
+  const steps: [string, boolean, string][] = [
+    ['Install a trusted certificate', data.settings.tls_status === 'ready', 'security'],
+    ['Add a mail domain', c.domains > 0, 'domains'],
+    [
+      'Create a mailbox',
+      c.mailboxes > 0,
+      c.first_domain ? 'domains/' + c.first_domain + '/add' : 'domains',
+    ],
+    ['Route postmaster and abuse', c.service_addresses, c.domains ? 'aliases' : 'domains'],
+    ['Check DNS for all domains', c.dns, 'domains'],
+  ];
+  const count = steps.filter(([, done]) => done).length;
+  return (
+    <section className="card setup-checklist">
+      <div className="card-heading">
+        <Icon name="check" />
+        <h2>Setup checklist</h2>
+        <span className="pill">
+          {count} of {steps.length}
+        </span>
+      </div>
+      <div className="checklist-items">
+        {steps.map(([name, done, target]) => (
+          <a key={name} href={'#admin/' + target} className={done ? 'done' : ''}>
+            <span aria-label={done ? 'Completed' : 'Pending'}>
+              {done && <Icon name="check" size={14} />}
+            </span>
+            {name}
+            <Icon name="chevron" size={15} />
+          </a>
+        ))}
+      </div>
+      <p className="hint">
+        DNS checks stay current for 24 hours.{' '}
+        <a href="#admin/profile">Set up optional recovery and two-factor authentication</a>
+      </p>
+    </section>
+  );
+}
 function OverviewPanel({
   data,
   notify,
@@ -195,6 +262,7 @@ function OverviewPanel({
           </section>
         ))}
       </div>
+      <Checklist data={data} />
       <div className="overview-grid">
         <section className="card">
           <div className="card-heading">
@@ -209,7 +277,11 @@ function OverviewPanel({
             <dd>{data.settings.hostname}</dd>
             <dt>Mode</dt>
             <dd>
-              {data.settings.tls_mode === 'automatic' ? 'Automatic renewal' : 'Manual certificate'}
+              {data.settings.tls_mode === 'automatic'
+                ? 'Automatic renewal'
+                : data.settings.tls_mode === 'later'
+                  ? 'Deferred'
+                  : 'Manual certificate'}
             </dd>
             <dt>Expires</dt>
             <dd>{date(new Date(data.certificate.not_after * 1000).toISOString())}</dd>
@@ -229,9 +301,11 @@ function OverviewPanel({
           </div>
           <dl className="details">
             <dt>Mail domain</dt>
-            <dd>{data.settings.primary_domain}</dd>
-            <dt>Certificate contact</dt>
-            <dd>{data.settings.acme_email}</dd>
+            <dd>{data.settings.primary_domain || 'None yet'}</dd>
+            <dt>Time zone</dt>
+            <dd>{data.settings.timezone}</dd>
+            <dt>Alerts</dt>
+            <dd>{data.settings.notification_email || 'Off'}</dd>
             <dt>Version</dt>
             <dd>{data.version}</dd>
           </dl>
@@ -248,13 +322,16 @@ function OverviewPanel({
 function Security({
   settings,
   certificate,
+  notify,
   saved,
 }: {
   settings: Settings;
   certificate: Overview['certificate'];
   saved: () => void;
+  notify: (message: string, error?: boolean) => void;
 }) {
-  const [automatic, setAutomatic] = useState(settings.tls_mode === 'automatic');
+  const [mode, setMode] = useState(settings.tls_mode);
+  const automatic = mode === 'automatic';
   return (
     <>
       <div className="section-heading">
@@ -272,8 +349,9 @@ function Security({
             action={async (data) => {
               await api('/api/admin/identity', 'PUT', {
                 hostname: text(data, 'hostname'),
-                acme_email: text(data, 'email'),
-                tls_mode: automatic ? 'automatic' : 'manual',
+                timezone: text(data, 'timezone'),
+                notification_email: text(data, 'notification_email'),
+                tls_mode: mode,
                 accept_acme_terms: data.get('terms') === 'on',
               });
             }}
@@ -282,16 +360,13 @@ function Security({
             <Field label="Server hostname">
               <input name="hostname" defaultValue={settings.hostname} required />
             </Field>
-            <Field label="Certificate contact email">
-              <input name="email" type="email" defaultValue={settings.acme_email} required />
-            </Field>
+            <TimeZone value={settings.timezone} />
+            <Alerts value={settings.notification_email} />
             <Field label="Certificate mode">
-              <select
-                value={automatic ? 'automatic' : 'manual'}
-                onChange={(event) => setAutomatic(event.target.value === 'automatic')}
-              >
+              <select value={mode} onChange={(event) => setMode(event.target.value)}>
                 <option value="automatic">Automatic · Let’s Encrypt</option>
                 <option value="manual">Manual</option>
+                <option value="later">Configure later</option>
               </select>
             </Field>
             {automatic && (
@@ -301,7 +376,13 @@ function Security({
                   port 80.
                 </p>
                 <label className="checkbox">
-                  <input name="terms" type="checkbox" required />I accept the{' '}
+                  <input
+                    name="terms"
+                    type="checkbox"
+                    required
+                    defaultChecked={settings.tls_mode === 'automatic'}
+                  />
+                  I accept the{' '}
                   <a href="https://letsencrypt.org/repository/" target="_blank" rel="noreferrer">
                     Let’s Encrypt terms
                   </a>
@@ -310,6 +391,21 @@ function Security({
               </>
             )}
           </ActionForm>
+          {settings.notification_email && (
+            <button
+              className="text-button"
+              onClick={async () => {
+                try {
+                  await api('/api/admin/alerts/test', 'POST');
+                  notify('Test notification queued for ' + settings.notification_email);
+                } catch (error) {
+                  notify(error instanceof Error ? error.message : 'Could not send test.', true);
+                }
+              }}
+            >
+              Send test to {settings.notification_email}
+            </button>
+          )}
         </section>
         <section className="card">
           <h2>Current certificate</h2>

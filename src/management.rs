@@ -2,7 +2,6 @@ use crate::directory::{AliasOptions, Scope};
 use crate::{
     auth, config,
     core::{App, CoreError},
-    db,
     model::User,
 };
 use anyhow::{Result, ensure};
@@ -17,7 +16,7 @@ pub async fn lock_admin(tx: &mut Transaction<'_, Postgres>, actor: &User) -> Res
         .await?;
     ensure!(
         sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND active AND role='admin')"
+            "SELECT EXISTS(SELECT 1 FROM server_admins WHERE id=$1 AND active)"
         )
         .bind(actor.id)
         .fetch_one(&mut **tx)
@@ -40,7 +39,9 @@ pub struct UserUpdate {
 #[serde(deny_unknown_fields)]
 pub struct IdentityUpdate {
     pub hostname: String,
-    pub acme_email: String,
+    pub timezone: String,
+    #[serde(default)]
+    pub notification_email: String,
     pub tls_mode: String,
     #[serde(default)]
     pub accept_acme_terms: bool,
@@ -59,14 +60,20 @@ pub struct DomainInfo {
     pub quota_bytes: i64,
     pub aliases: i64,
     pub forwarders: i64,
+    pub service_addresses: bool,
+    pub dns_verified: bool,
 }
 
 impl App {
     pub async fn require_admin(&self, actor: &User) -> Result<()> {
         ensure!(
-            db::user(&self.pool, actor.id)
-                .await?
-                .is_some_and(|user| user.is_admin()),
+            actor.is_admin()
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM server_admins WHERE id=$1 AND active)"
+                )
+                .bind(actor.id)
+                .fetch_one(&self.pool)
+                .await?,
             CoreError::Forbidden
         );
         Ok(())
@@ -80,36 +87,13 @@ impl App {
     pub async fn update_user(&self, actor: &User, id: Uuid, update: UserUpdate) -> Result<()> {
         ensure!(
             update.display_name.len() <= 256
-                && matches!(update.role.as_str(), "admin" | "user")
+                && update.role == "user"
                 && (1..=107374182400000).contains(&update.quota_bytes),
             CoreError::Invalid("invalid account options".into())
         );
         let mut tx = self.pool.begin().await?;
         let scope = Scope::load(&mut tx, actor, true).await?;
         scope.account(&mut tx, id).await?;
-        ensure!(scope.global || update.role == "user", CoreError::Forbidden);
-        let previous: Option<(String, bool)> =
-            sqlx::query_as("SELECT role,active FROM users WHERE id=$1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let (role, active) = previous.ok_or(CoreError::NotFound)?;
-        if role == "admin" && active && (!update.active || update.role != "admin") {
-            let count: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM users WHERE active AND role='admin'")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            ensure!(
-                count > 1,
-                CoreError::Invalid("at least one active administrator is required".into())
-            );
-        }
-        if update.role == "admin" {
-            sqlx::query("DELETE FROM domain_admins WHERE owner_id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
         sqlx::query(
             "UPDATE users SET display_name=$1,role=$2,active=$3,quota_bytes=$4 WHERE id=$5",
         )
@@ -155,6 +139,9 @@ impl App {
         let scope = Scope::load(&mut tx, actor, false).await?;
         let result=sqlx::query_as(
             "SELECT d.name,d.active,d.dkim_selector,d.dkim_public_key,d.plus_addressing,d.catch_all,
+                COALESCE(d.dns_passed_at>now()-interval '1 day',false) AS dns_verified,
+                (EXISTS(SELECT 1 FROM sm_recipient('postmaster@'||d.name) WHERE kind IN ('alias','mailbox'))
+                AND EXISTS(SELECT 1 FROM sm_recipient('abuse@'||d.name) WHERE kind IN ('alias','mailbox'))) AS service_addresses,
                 (SELECT count(*) FROM aliases a WHERE split_part(a.address,'@',2)=d.name) aliases,
                 (SELECT count(*) FROM forward_routes r WHERE split_part(r.address,'@',2)=d.name) forwarders,
                 s.* FROM domains d CROSS JOIN LATERAL
@@ -193,21 +180,21 @@ impl App {
     pub async fn update_identity(&self, actor: &User, update: IdentityUpdate) -> Result<()> {
         self.require_admin(actor).await?;
         let hostname = config::domain(&update.hostname).map_err(crate::core::invalid)?;
-        let email = config::email(&update.acme_email).map_err(crate::core::invalid)?;
-        ensure!(
-            matches!(update.tls_mode.as_str(), "automatic" | "manual"),
-            CoreError::Invalid("invalid TLS mode".into())
-        );
-        ensure!(
-            update.tls_mode != "automatic" || update.accept_acme_terms,
-            CoreError::Invalid(
-                "accept the certificate authority terms to enable automatic TLS".into()
-            )
-        );
+        let contact = crate::onboarding::validate_settings(
+            &update.timezone,
+            &update.notification_email,
+            &update.tls_mode,
+            update.accept_acme_terms,
+        )?;
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
-        sqlx::query("UPDATE settings SET hostname=$1,acme_email=$2,tls_mode=$3,tls_status=$4,tls_error=NULL,updated_at=now() WHERE singleton")
-            .bind(hostname).bind(email).bind(&update.tls_mode).bind(if update.tls_mode=="automatic"{"pending"}else{"manual"}).execute(&mut *tx).await?;
+        sqlx::query("UPDATE domains SET dns_revision=gen_random_uuid(),dns_passed_at=NULL WHERE (SELECT hostname<>$1 FROM settings WHERE singleton)").bind(&hostname).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM server_alerts WHERE (SELECT notification_email<>$1 FROM settings WHERE singleton)").bind(&contact).execute(&mut *tx).await?;
+        sqlx::query("UPDATE settings SET hostname=$1,timezone=$2,notification_email=$3,tls_mode=$4,
+            tls_status=CASE WHEN hostname=$1 AND tls_mode=$4 AND tls_status='ready' THEN 'ready'
+                WHEN $4='automatic' THEN 'pending' WHEN $4='later' THEN 'deferred' ELSE 'manual' END,
+            tls_error=NULL,updated_at=now() WHERE singleton")
+            .bind(hostname).bind(update.timezone).bind(contact).bind(&update.tls_mode).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO audit_log(actor_id,action) VALUES($1,'identity.updated')")
             .bind(actor.id)
             .execute(&mut *tx)

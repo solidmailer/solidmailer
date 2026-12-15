@@ -201,11 +201,13 @@ export function ActionForm({
   action,
   children,
   submit = 'Save',
+  currentStepOnly = false,
   done,
 }: {
   action: (data: FormData) => Promise<void>;
   children: ReactNode;
   submit?: string;
+  currentStepOnly?: boolean;
   done?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -213,6 +215,15 @@ export function ActionForm({
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
+    if (currentStepOnly) {
+      // Keep other steps mounted so Back preserves input. Hidden fields cannot
+      // display a native validation error until the user returns to that step.
+      for (const field of event.currentTarget.querySelectorAll<
+        HTMLInputElement | HTMLSelectElement
+      >('input,select')) {
+        if (!field.closest('[hidden]') && !field.reportValidity()) return;
+      }
+    }
     const data = new FormData(event.currentTarget);
     setBusy(true);
     setError('');
@@ -226,7 +237,7 @@ export function ActionForm({
     }
   }
   return (
-    <form onSubmit={send} className="form">
+    <form noValidate={currentStepOnly} onSubmit={send} className="form">
       <fieldset disabled={busy}>{children}</fieldset>
       {error && <Notice error>{error}</Notice>}
       <div className="form-actions">

@@ -49,9 +49,16 @@ pub struct CertificateInfo {
     pub issuer: String,
 }
 
+// Standalone outbound delivery and CLI work may run before any TLS listener.
+pub(crate) fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 impl TlsManager {
     pub async fn open(config: &Config) -> Result<Arc<Self>> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        ensure_crypto_provider();
         let directory = config.data_dir.join("tls");
         fs::create_dir_all(directory.join("versions"))?;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
@@ -137,7 +144,7 @@ impl TlsManager {
         Ok(())
     }
 
-    pub async fn obtain(&self, hostname: &str, email: &str) -> Result<(String, String)> {
+    pub async fn obtain(&self, hostname: &str) -> Result<(String, String)> {
         ensure!(
             self.config.acme_bind.is_some(),
             "automatic TLS requires an HTTP-01 listener"
@@ -147,11 +154,10 @@ impl TlsManager {
             let credentials: AccountCredentials = serde_json::from_slice(&fs::read(&path)?)?;
             Account::builder()?.from_credentials(credentials).await?
         } else {
-            let contact = format!("mailto:{email}");
             let (account, credentials) = Account::builder()?
                 .create(
                     &NewAccount {
-                        contact: &[contact.as_str()],
+                        contact: &[],
                         terms_of_service_agreed: true,
                         only_return_existing: false,
                     },
@@ -249,11 +255,9 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             let Some(mut coordination) = try_order_lock(&app).await? else {
                 return Ok(false);
             };
-            let issued = tokio::time::timeout(
-                Duration::from_secs(300),
-                tls.obtain(&settings.hostname, &settings.acme_email),
-            )
-            .await;
+            let issued =
+                tokio::time::timeout(Duration::from_secs(300), tls.obtain(&settings.hostname))
+                    .await;
             // A timeout cancels obtain before its normal challenge cleanup.
             tls.challenges.write().await.clear();
             let issued = issued
@@ -298,18 +302,11 @@ pub async fn finalize_order(
     expected: &crate::model::Settings,
     issued: Result<(String, String)>,
 ) -> Result<bool> {
-    let current: (String, String, String) = sqlx::query_as(
-        "SELECT hostname,acme_email,tls_mode FROM settings WHERE singleton FOR UPDATE",
-    )
-    .fetch_one(&mut **transaction)
-    .await?;
-    if current
-        != (
-            expected.hostname.clone(),
-            expected.acme_email.clone(),
-            "automatic".to_string(),
-        )
-    {
+    let current: (String, String) =
+        sqlx::query_as("SELECT hostname,tls_mode FROM settings WHERE singleton FOR UPDATE")
+            .fetch_one(&mut **transaction)
+            .await?;
+    if current != (expected.hostname.clone(), "automatic".to_string()) {
         return Ok(false);
     }
     let result = match issued {

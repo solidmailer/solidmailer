@@ -112,7 +112,13 @@ pub(super) async fn record_request(
     let method = request.method().to_string();
     let authentication = matches!(
         request.uri().path(),
-        "/api/login" | "/api/logout" | "/api/setup"
+        "/api/login"
+            | "/api/logout"
+            | "/api/setup"
+            | "/api/admin/login"
+            | "/api/admin/logout"
+            | "/api/admin/factor"
+            | "/api/admin/recovery"
     );
     let skip = request.uri().path().starts_with("/api/admin/logs")
         || request.uri().path() == "/healthz"

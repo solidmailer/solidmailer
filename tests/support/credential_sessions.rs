@@ -281,7 +281,7 @@ async fn revoked_credentials_close_existing_mail_sessions_without_committing_pop
     // credentials may survive the account's password reset.
     let mut human = Client::connect(servers.ports[0], &connector).await;
     human
-        .imap_login(&admin.email, &Fixture::setup().password)
+        .imap_login(&admin.email, &Fixture::setup().mailbox_password)
         .await;
     app.set_password(
         &admin,
@@ -314,7 +314,7 @@ async fn revoked_credentials_close_existing_mail_sessions_without_committing_pop
 
     let user = app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "idle@example.test",
             "Idle user",
             "initial idle test password".into(),
@@ -369,7 +369,7 @@ async fn revoked_credentials_close_existing_mail_sessions_without_committing_pop
     );
     idle.idle_start().await;
     app.update_user(
-        &admin,
+        &fixture.operator().await,
         user.id,
         UserUpdate {
             display_name: "Idle user".into(),

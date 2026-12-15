@@ -21,6 +21,7 @@ use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
 mod administration;
+mod console;
 mod directory;
 mod management_access;
 
@@ -119,6 +120,10 @@ impl FromRequestParts<HttpState> for Actor {
             .ok_or(CoreError::Forbidden)?
             .peer
             .ip();
+        if parts.uri.path().starts_with("/api/admin/") {
+            return console::actor(state, &parts.headers, parts.uri.path() == "/api/admin/me")
+                .await;
+        }
         let actor = authenticate(state, &parts.headers, peer).await?;
         if actor.app_password && parts.uri.path().starts_with("/api/") {
             return Err(CoreError::Forbidden.into());
@@ -214,6 +219,7 @@ pub fn router(state: HttpState) -> Router {
     #[cfg(feature = "exchange")]
     let router = router.merge(crate::exchange::routes(state.clone()));
     router
+        .merge(console::routes())
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))
@@ -544,11 +550,11 @@ async fn setup(State(state): State<HttpState>, request: Request) -> Result<Respo
     let Json(input) = Json::<SetupRequest>::from_request(request, &state)
         .await
         .map_err(|_| CoreError::Invalid("invalid setup request".into()))?;
-    let user = state
+    let (user, token) = state
         .app
-        .complete_setup(&input.claim_token, input.setup)
+        .setup_console(&input.claim_token, input.setup, true)
         .await?;
-    session_response(&state, user).await
+    console::signed_in(&state, user, token).await
 }
 
 #[derive(Deserialize)]
@@ -690,8 +696,11 @@ async fn overview(State(state): State<HttpState>, actor: Actor) -> Result<Json<V
     let bytes: i64 = sqlx::query_scalar("SELECT COALESCE(sum(size),0)::bigint FROM messages")
         .fetch_one(&state.app.pool)
         .await?;
+    let domains = state.app.domains(&actor.user).await?;
+    let checklist = json!({"domains":domains.len(),"mailboxes":users,"service_addresses":!domains.is_empty()&&domains.iter().all(|d|d.service_addresses),
+        "dns":!domains.is_empty()&&domains.iter().all(|d|d.dns_verified),"first_domain":domains.first().map(|d|&d.name)});
     Ok(Json(
-        json!({"settings":state.app.settings().await?,"certificate":state.tls.info()?,"users":users,"messages":messages,"queued":pending,"mail_bytes":bytes,"version":crate::VERSION}),
+        json!({"checklist":checklist,"settings":state.app.settings().await?,"certificate":state.tls.info()?,"users":users,"messages":messages,"queued":pending,"mail_bytes":bytes,"version":crate::VERSION}),
     ))
 }
 async fn identity(
@@ -780,13 +789,17 @@ async fn domains(State(state): State<HttpState>, actor: Actor) -> Result<Json<Va
 #[derive(Deserialize)]
 struct Name {
     name: String,
+    deliver_to: Option<Uuid>,
 }
 async fn add_domain(
     State(state): State<HttpState>,
     actor: Actor,
     Json(input): Json<Name>,
 ) -> Result<StatusCode, ApiError> {
-    state.app.add_domain(&actor.user, &input.name).await?;
+    state
+        .app
+        .add_domain_with_target(&actor.user, &input.name, input.deliver_to)
+        .await?;
     Ok(StatusCode::CREATED)
 }
 async fn aliases(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {

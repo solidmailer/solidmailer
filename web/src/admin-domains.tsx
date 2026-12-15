@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api } from './api';
+import { api, type User } from './api';
 import { bytes } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Modal, Notice, text, useLoad } from './ui';
 import { DnsIdentity } from './admin-integrations';
@@ -16,6 +16,7 @@ export interface Domain {
   used_bytes: number;
   catch_all: string | null;
   plus_addressing: boolean;
+  service_addresses: boolean;
 }
 export function AdminDomains({
   server,
@@ -28,6 +29,8 @@ export function AdminDomains({
 }) {
   const [epoch, setEpoch] = useState(0);
   const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<Domain>();
+  const targets = useLoad(async () => (adding ? api<User[]>('/api/admin/users') : []), [adding]);
   const [dns, setDns] = useState<Domain>();
   const [check, setCheck] = useState<{ domain: string; cloudflare: boolean }>();
   const [identity, setIdentity] = useState(false);
@@ -54,6 +57,15 @@ export function AdminDomains({
       {domains.error && <Notice error>{domains.error}</Notice>}
       {domains.loading ? (
         <Loading />
+      ) : domains.data?.length === 0 ? (
+        <section className="card">
+          <Empty icon="globe" title="No mail domains yet" />
+          <p className="muted">
+            {server
+              ? 'Choose Add domain to start hosting mail. Your administrator username stays the same when you add or remove a domain.'
+              : 'A server administrator can grant you access to a domain.'}
+          </p>
+        </section>
       ) : (
         <div className="domain-grid">
           {domains.data?.map((domain) => (
@@ -84,6 +96,13 @@ export function AdminDomains({
                   {domain.plus_addressing ? 'on' : 'off'}
                 </span>
               </div>
+              {!domain.service_addresses && (
+                <p className="hint">
+                  {domain.mailboxes
+                    ? 'Review postmaster and abuse routing in Aliases.'
+                    : 'The first mailbox will receive unassigned postmaster and abuse mail.'}
+                </p>
+              )}
               <div className="domain-buttons">
                 <a className="button primary" href={'#admin/domains/' + domain.name}>
                   Manage domain
@@ -113,12 +132,42 @@ export function AdminDomains({
                     >
                       Check Cloudflare
                     </button>
+                    {!domain.mailboxes && !domain.aliases && !domain.forwarders && (
+                      <button className="text-button" onClick={() => setRemoving(domain)}>
+                        Remove empty domain
+                      </button>
+                    )}
                   </>
                 )}{' '}
               </div>
             </section>
           ))}
         </div>
+      )}
+      {removing && (
+        <Modal title="Remove empty domain" close={() => setRemoving(undefined)}>
+          <p>
+            Server administrators will retain access. The domain’s signing key and delegated
+            permissions will be removed.
+          </p>
+          <ActionForm
+            submit="Remove domain"
+            action={async (form) => {
+              await api('/api/admin/domains/' + removing.name, 'DELETE', {
+                confirm: text(form, 'confirm'),
+              });
+            }}
+            done={() => {
+              setRemoving(undefined);
+              setEpoch(epoch + 1);
+              notify('Domain removed.');
+            }}
+          >
+            <Field label={'Type ' + removing.name + ' to confirm'}>
+              <input required name="confirm" autoComplete="off" />
+            </Field>
+          </ActionForm>
+        </Modal>
       )}
       {identity && (
         <Modal title="DNS settings" close={() => setIdentity(false)}>
@@ -141,12 +190,13 @@ export function AdminDomains({
       )}
       {adding && (
         <Modal title="Add mail domain" close={() => setAdding(false)}>
-          <p className="muted">
-            solidMailer will generate a signing key and create default addresses for this domain.
-          </p>
+          <p className="muted">solidMailer will generate a DKIM signing key for this domain.</p>
           <ActionForm
             action={async (data) => {
-              await api('/api/admin/domains', 'POST', { name: text(data, 'name') });
+              await api('/api/admin/domains', 'POST', {
+                name: text(data, 'name'),
+                deliver_to: text(data, 'deliver_to') || null,
+              });
             }}
             done={() => {
               notify('Domain added. Publish its DNS records before using it for public mail.');
@@ -156,6 +206,22 @@ export function AdminDomains({
           >
             <Field label="Domain name">
               <input name="name" placeholder="example.com" required autoFocus />
+            </Field>
+            {targets.error && <Notice error>{targets.error}</Notice>}
+            <Field
+              label="Deliver postmaster and abuse to"
+              help="Change these destinations later under Aliases."
+            >
+              <select name="deliver_to">
+                <option value="">First mailbox created on this domain</option>
+                {targets.data
+                  ?.filter((u) => u.active)
+                  .map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.email}
+                    </option>
+                  ))}
+              </select>
             </Field>
           </ActionForm>
         </Modal>

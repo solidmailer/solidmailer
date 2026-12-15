@@ -17,6 +17,38 @@ use uuid::Uuid;
 
 pub(crate) struct Key(Aes256Gcm, zeroize::Zeroizing<[u8; 32]>);
 impl Key {
+    fn factor_aad(id: Uuid) -> Vec<u8> {
+        [b"solidmailer.console.totp.v1".as_slice(), id.as_bytes()].concat()
+    }
+    pub fn seal_factor(&self, id: Uuid, seed: &[u8; 20]) -> Result<Vec<u8>> {
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let encrypted = self
+            .0
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: seed,
+                    aad: &Self::factor_aad(id),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("Cannot protect authenticator key"))?;
+        Ok([nonce.as_slice(), encrypted.as_slice()].concat())
+    }
+    pub fn open_factor(&self, id: Uuid, stored: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        ensure!(stored.len() == 48, "Invalid encrypted authenticator key");
+        let seed = self
+            .0
+            .decrypt(
+                &Nonce::from(<[u8; 12]>::try_from(&stored[..12])?),
+                Payload {
+                    msg: &stored[12..],
+                    aad: &Self::factor_aad(id),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("Authenticator key does not match the database"))?;
+        Ok(zeroize::Zeroizing::new(seed))
+    }
     pub fn seal_integration(&self, secret: &[u8]) -> Result<Vec<u8>> {
         ensure!(
             !secret.is_empty() && secret.len() <= 4096,

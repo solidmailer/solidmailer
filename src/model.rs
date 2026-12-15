@@ -33,7 +33,8 @@ pub struct Settings {
     pub configured: bool,
     pub hostname: String,
     pub primary_domain: String,
-    pub acme_email: String,
+    pub timezone: String,
+    pub notification_email: String,
     pub tls_mode: String,
     pub tls_status: String,
     pub tls_error: Option<String>,
@@ -82,15 +83,33 @@ pub struct DavNode {
     pub change_seq: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Setup {
     pub hostname: String,
-    pub domain: String,
-    pub admin_email: String,
+    #[serde(default = "utc")]
+    pub timezone: String,
+    pub admin_username: String,
+    #[serde(default)]
     pub admin_name: String,
     pub password: String,
+    #[serde(default)]
+    pub recovery_email: String,
+    #[serde(default)]
+    pub notification_email: String,
     pub tls_mode: String,
-    pub acme_email: String,
     #[serde(default)]
     pub accept_acme_terms: bool,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub mailbox_email: String,
+    #[serde(default)]
+    pub mailbox_name: String,
+    #[serde(default)]
+    pub mailbox_password: String,
+}
+
+pub fn utc() -> String {
+    "UTC".into()
 }

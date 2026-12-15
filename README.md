@@ -14,6 +14,11 @@ dedicated service account and a versioned installation under
 `/opt/solidmailer`, with configuration in `/etc/solidmailer`, private runtime data
 in `/var/lib/solidmailer`, and PostgreSQL for durable messages and account state.
 
+**Development branch** · The independent administrator and setup changes are
+unreleased and require a fresh database. The published v0.1.0 installer still
+provides the previous setup. See [server administration](docs/ADMINISTRATION.md)
+for sign-in, optional two-factor authentication and recovery.
+
 Manage addresses from **Admin → Domains → Add email**. See [mailboxes and
 routing](docs/MAILBOXES.md) for aliases, forwarding, Sieve, vacation replies
 and delegation. The [administration guide](docs/ADMINISTRATION.md) covers
@@ -21,7 +26,8 @@ DNS checks, Cloudflare, log retention and protocol settings.
 
 The [installation guide](docs/INSTALL.md) covers a fresh VPS, DNS and updates.
 Open `https://YOUR_VPS_IP:8443/setup` after installation. Use
-`https://YOUR_VPS_IP:8443/` for webmail and management after setup.
+`https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/`
+for webmail after setup.
 The installer detects the Linux distribution and CPU architecture, provisions
 dependencies, verifies signed release assets and installs a systemd or OpenRC
 service. Identity, domains, the first administrator, DKIM records and automatic TLS

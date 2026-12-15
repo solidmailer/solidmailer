@@ -4,6 +4,82 @@ For mailbox and domain operations, see [mailboxes and routing](MAILBOXES.md).
 Older `/#admin/...` bookmarks open the canonical `/admin/#admin/...` portal in
 versions that include the new management tools.
 
+## Administrator accounts in the development build
+
+After [first-run setup](INSTALL.md), use `/admin/` for the administration panel.
+The sign-in page and its session are separate from webmail at `/`. Signing out
+of one leaves the other signed in. Browser sessions last up to 12 hours.
+
+| Access | Sign in with | Scope |
+| --- | --- | --- |
+| Server administrator | Username and password | Every domain and server setting, with no mailbox required |
+| Domain administrator | Delegated mailbox address and password | Assigned domains and ordinary mailboxes within those domains |
+| Webmail | Full mailbox address and password | That mailbox, its sender identities and personal settings |
+
+Use **Server admins** to create or suspend independent operators. Suspensions
+end active panel sessions. You cannot suspend yourself. Use **My profile** to
+edit your display name, recovery address or password. A password change ends
+all administration sessions for that username. Mailbox application passwords
+cannot sign in to the panel. Domain grants are managed in **Domains → Manage
+domain → Administrators**. Removing a grant ends delegated panel sessions.
+
+### Optional two-factor authentication
+
+Choose **My profile → Set up authenticator** and confirm your current password.
+Scan the QR code or enter its key into a TOTP authenticator. Enter the current
+six-digit code within ten minutes to finish. Enrollment is optional and applies
+to administration only. Use a fresh code on the next sign-in. Webmail, SMTP,
+IMAP, POP3, JMAP and DAV use their existing mailbox credentials. A shared
+[management password](MANAGEMENT-ACCESS.md) can also gate the portal separately.
+
+The server generates the QR code locally. Each authenticator key is encrypted
+with the installation's credential key. Preserve it in your [backup](BACKUPS.md).
+To disable two-factor authentication, confirm your password and a fresh code.
+
+### Recovery and local access
+
+To use email recovery, save an address hosted outside this server and choose
+**Send verification code**. Enter the emailed code in **My profile**. Change
+any affected recovery address before hosting that domain locally. **Forgot
+password?** works for server administrators with a verified address. Each code
+expires after 15 minutes and works once. Password recovery leaves an enrolled
+authenticator in place. Email delivery requires a working outbound mail path.
+Before you add a domain, server mail uses `postmaster@` followed by the server
+hostname and has no DKIM signature. External providers may filter it.
+
+Local operators can use the installed CLI even without outbound mail.
+
+```sh
+sudo solidmailer admin list
+sudo solidmailer admin add sam --name Sam --recovery-email sam@outside.example
+sudo solidmailer admin disable sam
+sudo solidmailer admin enable sam
+sudo solidmailer admin reset-factor sam
+sudo solidmailer admin reset-factor delegate@example.org
+sudo solidmailer admin recover sam
+```
+
+`reset-factor` removes the selected authenticator and revokes console sessions.
+`recover` replaces a server administrator’s password, enables the account,
+clears the recovery address and authenticator and revokes existing sessions.
+Verify an address and enroll again if needed. Password commands prompt locally
+or accept `--password-stdin` for automation. `solidmailer recover` without
+`admin` is a different command for completing an offline database restore.
+
+### Setup checklist and notifications
+
+The overview links to TLS, domains, mailboxes, the two service addresses and
+public DNS checks. A successful DNS check counts for 24 hours. Changing the
+server hostname or DNS addresses clears the previous result. Run **Check DNS**
+for each domain after publishing changes.
+
+**Security → Identity & renewal** controls the server time zone and optional
+alert email. Save an address and use **Send test** to check delivery. A local
+mailbox or external address can receive alerts for certificate failures, recent
+failed deliveries, or a data volume or mailbox at 90% usage. Each category is
+limited to one alert per day. Times in notifications use the configured zone.
+Alerts and recovery both rely on the server’s own mail delivery path.
+
 ## Domains and public DNS
 
 Choose **Administration → Domains → DNS settings** and enter this VPS's public

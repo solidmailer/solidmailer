@@ -123,7 +123,14 @@ impl App {
             id
         } else if input.standalone {
             directory::vacant(&mut tx, &address).await?;
-            actor.id
+            if s.global {
+                sqlx::query_scalar("SELECT id FROM users WHERE active AND (domain=$1 OR id IN
+                    (SELECT account FROM sm_recipient('postmaster@'||$1) WHERE kind IN ('mailbox','alias')))
+                    ORDER BY (id IN (SELECT account FROM sm_recipient('postmaster@'||$1))) DESC,created_at,id LIMIT 1")
+                    .bind(domain).fetch_optional(&mut *tx).await?.ok_or_else(||core::invalid("Create the first mailbox or assign postmaster before adding a forwarder"))?
+            } else {
+                actor.id
+            }
         } else {
             sqlx::query_scalar("SELECT id FROM users WHERE email=$1")
                 .bind(&address)

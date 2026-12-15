@@ -1,4 +1,23 @@
-# Mailboxes and routing in solidMailer 0.1.0
+# Mailboxes and routing
+
+## Add a domain in the development build
+
+Sign in at `/admin/`. Choose **Domains → Add domain** and select an existing
+active mailbox for `postmaster` and `abuse`, or let the first mailbox in the
+new domain receive them. Adjust the aliases later in **Aliases**. A mailbox
+named `postmaster` or `abuse` receives mail for its own address directly.
+A standalone forwarder needs a responsible mailbox for quota and notices.
+
+To remove an empty domain, clear mailboxes, forwarders, aliases and outstanding
+deliveries first. Choose **Remove empty domain** and type the domain name.
+This also removes its DKIM key and delegated permissions. Independent server
+administrators retain access.
+
+```sh
+sudo solidmailer domain add example.org
+sudo solidmailer domain add second.example --deliver-to alex@example.org
+sudo solidmailer domain remove unused.example --confirm unused.example
+```
 
 ## Add an address
 
@@ -21,8 +40,8 @@ Temporary uploads have a separate allowance.
 
 ## Manage a mailbox
 
-Choose **Accounts → Manage** to change the display name, quota, password,
-role or active status. Uncheck **Account can sign in and receive mail** to
+Choose **Accounts → Manage** to change the display name, quota, password
+or active status. Uncheck **Account can sign in and receive mail** to
 suspend it. Suspended and explicitly disabled addresses stay reserved even
 when a catch-all is enabled.
 
@@ -30,7 +49,7 @@ when a catch-all is enabled.
 Sign in again using the new full address. Create fresh application passwords.
 You can keep the old address as an alias. Renames stay within one domain.
 
-**Delete mailbox** requires suspension, removal of administrator roles, and
+**Delete mailbox** requires suspension, removal of domain grants, and
 typing the exact address. First move any catch-all or dependent forwarders and
 resolve outstanding deliveries or notices. Check your backup. Deletion removes
 the mailbox, aliases and account data permanently. Other accounts retain their

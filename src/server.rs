@@ -230,6 +230,7 @@ async fn housekeeping(app: Arc<App>) {
     loop {
         interval.tick().await;
         let result=async {
+            sqlx::raw_sql("DELETE FROM console_sessions WHERE expires_at<=now(); DELETE FROM console_factors WHERE pending_until<=now(); DELETE FROM console_recovery WHERE expires_at<=now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM management_access_sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
@@ -240,6 +241,7 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.collect_blobs().await?;
+            app.server_alerts().await?;
             Ok::<_,anyhow::Error>(())
         }.await;
         if let Err(error) = result {

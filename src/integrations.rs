@@ -413,6 +413,7 @@ pub(crate) async fn validate_key(
     connection: &mut sqlx::PgConnection,
     key: Option<&crate::credentials::Key>,
 ) -> Result<()> {
+    crate::two_factor::validate_key(connection, key).await?;
     let exists: bool =
         sqlx::query_scalar("SELECT to_regclass('external_integrations') IS NOT NULL")
             .fetch_one(&mut *connection)

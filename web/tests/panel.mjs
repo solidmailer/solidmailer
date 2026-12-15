@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, expect } from '@playwright/test';
+import { domainless } from './onboarding.mjs';
 import { verifySessionRaces } from './session.mjs';
 import { verifyManagementAccess } from './management-access.mjs';
 import { verifyAdministration } from './administration.mjs';
@@ -21,6 +22,14 @@ const context = await browser.newContext({
   acceptDownloads: true,
 });
 const page = await context.newPage();
+if (fixture.domainless) {
+  try {
+    await domainless(page, base, fixture, artifacts);
+  } finally {
+    await browser.close();
+  }
+  process.exit(0);
+}
 const errors = [];
 const external = [];
 const pendingJmap = new Set();
@@ -142,24 +151,33 @@ await page.route('**/*', (route) => {
   return route.continue();
 });
 try {
-  await page.goto(base);
-  await expect(page.getByRole('heading', { name: 'Make it your mail server.' })).toBeVisible();
+  await page.goto(base + '/setup');
+  await expect(page.getByRole('heading', { name: 'Name your server' })).toBeVisible();
   await page.getByLabel(/^Setup token/).fill(fixture.token);
   await page.getByLabel(/^Server hostname/).fill('mail.example.test');
-  await page.getByLabel('Mail domain', { exact: true }).fill('example.test');
+  await page.getByLabel(/^Server time zone/).selectOption('UTC');
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
-  await page.getByLabel('Administrator name', { exact: true }).fill('Browser Administrator');
-  await page.getByLabel('Administrator email', { exact: true }).fill('admin@example.test');
-  await page.getByLabel(/^Password/).fill(fixture.adminPassword);
-  await page.getByLabel('Confirm password', { exact: true }).fill(fixture.adminPassword);
+  await page.getByLabel('Display name (optional)', { exact: true }).fill('Browser Administrator');
+  await page.getByLabel(/^Administrator username/).fill('operator');
+  await page.getByLabel(/^Password/).fill(fixture.operatorPassword);
+  await page.getByLabel('Confirm password', { exact: true }).fill(fixture.operatorPassword);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   await page.getByLabel('TLS certificates', { exact: true }).selectOption('manual');
-  await page.getByLabel('Certificate contact email', { exact: true }).fill('admin@example.test');
+  await expect(page.getByLabel('Certificate contact email')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await page.getByLabel('Add a mail domain now').check();
+  await page.getByLabel(/^Mail domain/).fill('example.test');
+  await page.getByLabel('Create the first mailbox').check();
+  await page.getByLabel(/^Mailbox address/).fill('admin');
+  await page.getByLabel(/^Mailbox display name/).fill('Browser Administrator');
+  await page.getByLabel(/^Mailbox password/).fill(fixture.adminPassword);
   await page.getByRole('button', { name: 'Create my server', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible({
+  await expect(page.getByRole('heading', { name: 'Setup checklist' })).toBeVisible({
     timeout: 30000,
   });
-  await expect(page.getByText('mail.example.test', { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(base + '/admin/#admin/overview');
+  assert.equal(await page.evaluate(async () => (await fetch('/api/me')).status), 401);
+  await page.screenshot({ path: path.join(artifacts, 'setup-overview.png'), fullPage: true });
   const cookies = await context.cookies();
   assert(
     cookies.some((cookie) => cookie.httpOnly && cookie.secure && cookie.sameSite === 'Strict'),
@@ -189,7 +207,13 @@ try {
   await expect(records.getByText('sm1._domainkey.example.test', { exact: true })).toBeVisible();
   await expect(records.locator('pre').filter({ hasText: 'v=DKIM1; k=rsa; p=' })).toBeVisible();
   await records.getByRole('button', { name: 'Close dialog', exact: true }).click();
-  await page.getByRole('link', { name: 'Mail', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByLabel('Username or delegated email')).toBeVisible();
+  await page.goto(base);
+  await page.getByLabel('Email address', { exact: true }).fill('admin@example.test');
+  await page.getByLabel('Password', { exact: true }).fill(fixture.adminPassword);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'New message', exact: true }).click();
   let compose = page.getByRole('dialog', { name: 'New message', exact: true });
   await compose.getByLabel('To', { exact: true }).fill('team@example.test');

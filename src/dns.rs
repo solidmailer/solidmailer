@@ -161,6 +161,9 @@ impl App {
         .bind(input.ipv6.map(|v| v.to_string()))
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE domains SET dns_revision=gen_random_uuid(),dns_passed_at=NULL")
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(input)
     }
@@ -223,6 +226,14 @@ impl App {
             .dns_check_slots
             .try_acquire()
             .map_err(|_| CoreError::RateLimited)?;
+        let normalized = config::domain(domain).map_err(crate::core::invalid)?;
+        let domain = normalized.as_str();
+        let revision: uuid::Uuid =
+            sqlx::query_scalar("SELECT dns_revision FROM domains WHERE name=$1")
+                .bind(domain)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(CoreError::NotFound)?;
         let desired = self.desired_dns(actor, domain).await?;
         let hostname = self.settings().await?.hostname;
         let mut builder = TokioResolver::builder_tokio()?;
@@ -357,6 +368,8 @@ impl App {
             });
         }
         let passed = checks.iter().all(|c| c.status == "pass");
+        sqlx::query("UPDATE domains SET dns_passed_at=CASE WHEN $3 THEN now() END WHERE name=$1 AND dns_revision=$2")
+            .bind(domain).bind(revision).bind(passed).execute(&self.pool).await?;
         Ok(Report {
             domain: domain.into(),
             checked_at: chrono::Utc::now(),

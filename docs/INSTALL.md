@@ -14,7 +14,10 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-Download the installer from the release page and run it with root privileges.
+The commands below install the **published v0.1.0 release**. Its setup creates an
+administrator mailbox in the first mail domain. The independent administrator
+workflow below is in development and requires a fresh database. A release
+containing these changes has not been published.
 
 ```sh
 curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.1.0/install.sh
@@ -41,23 +44,41 @@ warning. Compare its SHA-256 fingerprint with the one printed by the installer
 before proceeding and entering the setup token.
 
 The installer prints a one-time claim token. Run `sudo solidmailer setup-token`
-on the VPS to retrieve it again before setup. In the panel, enter the mail
-hostname, mail domain and first administrator. Setup creates the administrator's
-mailbox, `postmaster` and `abuse` addresses, and a DKIM key for the mail domain.
-Choose automatic certificates when the hostname resolves publicly to this VPS
-and TCP 80 is reachable for Let's Encrypt. The panel reports issuance progress.
-For a manual certificate, import the certificate chain and matching key from the
-admin panel or with `solidmailer tls`. The IP management URL
-`https://YOUR_VPS_IP:8443/` stays available after setup. A certificate issued for
-the mail hostname causes a name warning when accessed by IP. Use
-`https://mail.example.com:8443/` with the matching hostname for a trusted
-management connection.
+on the VPS to retrieve it again before setup.
+
+### Development build · fresh installation
+
+1. **Identity** — Enter the token, a fully qualified server hostname such as
+   `mx.infrastructure.net` and a time zone. Multiple unrelated domains can use
+   this same hostname.
+2. **Administrator** — Choose a username such as `operator` and a password of
+   at least 12 characters. Display name and external recovery email are optional.
+   This account manages the server and has no inbox.
+3. **Security** — Choose automatic Let’s Encrypt, manual certificate import or
+   **Configure later**. Automatic issuance needs a public address for the
+   hostname, inbound TCP 80 and acceptance of the terms. No certificate contact
+   address is required. Manual and deferred setup keep the temporary certificate
+   until you install another one. Optionally enter an independent alert address.
+4. **Mail domain** — Finish with no mail domain, add a domain alone, or also
+   create a mailbox with its own address and password. Each domain receives a
+   DKIM key. By default the first mailbox receives `postmaster` and `abuse`.
+
+After setup the panel opens **Overview** with a checklist. Use **Security**
+to import your certificate and key, change the hostname or set up automatic
+renewal. Use **My profile** to verify a recovery address and optionally enroll
+an authenticator. See [administration and recovery](ADMINISTRATION.md).
+
+Open `https://YOUR_VPS_IP:8443/admin/` for administration. A certificate for
+the server hostname causes a name warning when accessed by IP. Use
+`https://mx.infrastructure.net:8443/admin/` with the matching hostname for a
+trusted connection. Webmail at `/` uses a separate mailbox sign-in.
 
 Use the DNS records shown under **Administration → Domains** for MX, SPF, DKIM
 and DMARC. Set reverse DNS for the VPS IP with its hosting provider. Check that
 the provider permits inbound and outbound TCP 25 before using direct delivery.
 Use DNS-only records for mail hostnames at providers that offer an HTTP proxy.
-Run `sudo solidmailer doctor` to check the published records and TLS.
+Run `sudo solidmailer doctor` to check the hostname, TLS status and the first
+mail domain’s records. The hostname check also works before you add a domain.
 
 | Function | Default TCP ports |
 | --- | --- |

@@ -15,6 +15,9 @@ mod native_http;
 #[path = "support/credential_sessions.rs"]
 mod credential_sessions;
 
+#[path = "support/console.rs"]
+mod console;
+
 #[path = "support/direct_management.rs"]
 mod direct_management;
 
@@ -36,6 +39,14 @@ struct Fixture {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL, Node.js and the Playwright Chromium browser"]
 async fn web_panel_works_in_a_real_browser() {
+    browser_test(false).await;
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Chromium"]
+async fn web_panel_mobile_domainless_setup() {
+    browser_test(true).await;
+}
+async fn browser_test(domainless: bool) {
     use solidmailer::{
         http::{HttpState, Transport},
         net::Wire,
@@ -101,7 +112,7 @@ async fn web_panel_works_in_a_real_browser() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let input = serde_json::json!({"token":token.trim(),"adminPassword":"correct browser admin password","userPassword":"correct browser user password"});
+    let input = serde_json::json!({"domainless":domainless,"token":token.trim(),"operatorPassword":"correct browser operator password","adminPassword":"correct browser admin password","userPassword":"correct browser user password"});
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
@@ -120,6 +131,10 @@ async fn web_panel_works_in_a_real_browser() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    if domainless {
+        fixture.close().await;
+        return;
+    }
     assert_eq!(
         download_attempts.load(std::sync::atomic::Ordering::Relaxed),
         3,
@@ -164,11 +179,16 @@ impl Fixture {
         Setup {
             hostname: "mail.example.test".into(),
             domain: "example.test".into(),
-            admin_email: "admin@example.test".into(),
+            admin_username: "operator".into(),
+            mailbox_email: "admin@example.test".into(),
+            mailbox_name: "Administrator".into(),
+            recovery_email: String::new(),
+            mailbox_password: "correct admin test password".into(),
             admin_name: "Administrator".into(),
-            password: "correct admin test password".into(),
+            password: "correct operator password".into(),
             tls_mode: "manual".into(),
-            acme_email: "postmaster@example.test".into(),
+            timezone: "UTC".into(),
+            notification_email: String::new(),
             accept_acme_terms: false,
         }
     }
@@ -178,7 +198,56 @@ impl Fixture {
         self.app
             .complete_setup(secret.trim(), Self::setup())
             .await
+            .unwrap();
+        let id = sqlx::query_scalar("SELECT id FROM users WHERE email='admin@example.test'")
+            .fetch_one(&self.app.pool)
+            .await
+            .unwrap();
+        solidmailer::db::user(&self.app.pool, id)
+            .await
             .unwrap()
+            .unwrap()
+    }
+    async fn operator(&self) -> User {
+        self.app.first_admin().await.unwrap()
+    }
+    async fn console_token(&self) -> String {
+        self.app
+            .console_login(
+                "operator",
+                Self::setup().password,
+                "",
+                [127, 0, 0, 1].into(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+    }
+    async fn second_operator(&self) -> User {
+        self.app
+            .add_admin(
+                &self.operator().await,
+                solidmailer::console::NewAdmin {
+                    username: "other".into(),
+                    display_name: "Other".into(),
+                    password: "correct second password".into(),
+                    recovery_email: "".into(),
+                },
+            )
+            .await
+            .unwrap();
+        self.app
+            .console_login(
+                "other",
+                "correct second password".into(),
+                "",
+                [127, 0, 0, 1].into(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0
     }
     async fn close(self) {
         self.app.pool.close().await;
@@ -2285,11 +2354,11 @@ async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_
     fixture
         .app
         .update_user(
-            &admin,
+            &fixture.operator().await,
             admin.id,
             solidmailer::management::UserUpdate {
                 display_name: "Updated directory name".into(),
-                role: "admin".into(),
+                role: "user".into(),
                 active: true,
                 quota_bytes: admin.quota_bytes,
             },
@@ -2299,7 +2368,7 @@ async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_
     let removed = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "removed@example.test",
             "Temporary",
             "correct temporary test password".into(),
@@ -2327,7 +2396,7 @@ async fn nspi_directory_ids_survive_updates_and_restart_without_reusing_removed_
         .unwrap();
     let replacement = reopened
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "removed@example.test",
             "Replacement",
             "correct replacement test password".into(),
@@ -2478,7 +2547,8 @@ async fn upload_compatibility_boundary_excludes_live_readers_and_invalidates_old
         .execute(&fixture.app.pool).await.unwrap();
     // Model the last additive generation-4 schema with an already-live reader.
     // Its database lease and reconnect guard are the same cooperative protocol.
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=36")
+    sqlx::raw_sql("ALTER TABLE settings ADD COLUMN acme_email text NOT NULL DEFAULT '', DROP CONSTRAINT tls_choice,ADD CONSTRAINT settings_tls_mode_check CHECK(tls_mode IN ('automatic','manual')); ALTER TABLE users DROP CONSTRAINT mailbox_role; ALTER TABLE audit_log ADD CONSTRAINT audit_log_actor_id_fkey FOREIGN KEY(actor_id) REFERENCES users(id) ON DELETE SET NULL NOT VALID;").execute(&fixture.app.pool).await.unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (36,41)")
         .execute(&fixture.app.pool)
         .await
         .unwrap();
@@ -2572,13 +2642,17 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     let admin = fixture.admin().await;
     fixture
         .app
-        .add_alias(&admin, "native-alias@example.test", admin.id)
+        .add_alias(
+            &fixture.operator().await,
+            "native-alias@example.test",
+            admin.id,
+        )
         .await
         .unwrap();
     fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Áaron 📨",
             "correct alice password".into(),
@@ -2723,7 +2797,7 @@ async fn exchange_clients_mode(connections: u32, mode: &str) {
     .kill_on_drop(true)
     .spawn()
     .unwrap();
-    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().password,"management_token":fixture.app.create_session(admin.id).await.unwrap(),"sync_mid_counter":sync_seed.as_ref().map(|seed| seed.3)});
+    let input = serde_json::json!({"owner":admin.id,"email":admin.email,"password":password,"credential":credential,"primary_password":Fixture::setup().mailbox_password,"management_token":fixture.app.create_session(admin.id).await.unwrap(),"sync_mid_counter":sync_seed.as_ref().map(|seed| seed.3)});
     let other_writes = if mode == "replica-ids" {
         // A second owner does not share the allocator's account fence. These
         // ordinary writes must still stay outside every reserved global range.
@@ -2993,7 +3067,7 @@ async fn resource_counts_enforce_atomic_admission_and_membership_ownership() {
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -3094,7 +3168,7 @@ async fn mapi_embedded_identities_are_owned_bounded_and_removed_with_their_root(
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -3241,7 +3315,7 @@ async fn resource_change_compaction_preserves_states_and_rejects_expired_cursors
         base64::engine::general_purpose::STANDARD.encode(format!(
             "{}:{}",
             admin.email,
-            Fixture::setup().password
+            Fixture::setup().mailbox_password
         ))
     );
     let body = serde_json::json!({"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["Email/changes",{"accountId":admin.id,"sinceState":solidmailer::jmap::types::state(admin.id,"Email",original)},"c"]]});
@@ -3317,11 +3391,11 @@ async fn setup_claim_is_single_use_and_race_safe() {
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn users_cannot_read_or_modify_each_others_messages() {
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -3333,7 +3407,7 @@ async fn users_cannot_read_or_modify_each_others_messages() {
     let bob = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "bob@example.test",
             "Bob",
             "correct bob password".into(),
@@ -3459,11 +3533,11 @@ async fn external_recipient_case_is_preserved_and_hosted_sender_authorization_is
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn quota_failure_rolls_back_every_recipient_and_blob() {
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -3475,7 +3549,7 @@ async fn quota_failure_rolls_back_every_recipient_and_blob() {
     let bob = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "bob@example.test",
             "Bob",
             "correct bob password".into(),
@@ -3684,7 +3758,7 @@ async fn http_enforces_tls_origins_roles_and_private_credentials() {
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -3693,7 +3767,7 @@ async fn http_enforces_tls_origins_roles_and_private_credentials() {
         )
         .await
         .unwrap();
-    let admin_token = fixture.app.create_session(admin.id).await.unwrap();
+    let admin_token = fixture.console_token().await;
     let token = fixture.app.create_session(alice.id).await.unwrap();
     let tls = solidmailer::tls::TlsManager::open(&fixture.app.config)
         .await
@@ -3866,7 +3940,11 @@ async fn http_enforces_tls_origins_roles_and_private_credentials() {
     assert_eq!(listed.1["cache-control"], "no-store");
     fixture
         .app
-        .set_password(&admin, alice.id, "replacement alice password".into())
+        .set_password(
+            &fixture.operator().await,
+            alice.id,
+            "replacement alice password".into(),
+        )
         .await
         .unwrap();
     assert!(
@@ -3913,9 +3991,10 @@ async fn http_enforces_tls_origins_roles_and_private_credentials() {
 async fn concurrent_address_creation_cannot_assign_one_address_to_two_accounts() {
     let fixture = Fixture::new().await;
     let admin = fixture.admin().await;
+    let operator = fixture.operator().await;
     let (account, alias) = tokio::join!(
         fixture.app.create_user(
-            &admin,
+            &operator,
             "raced@example.test",
             "Race",
             "correct raced password".into(),
@@ -3924,7 +4003,7 @@ async fn concurrent_address_creation_cannot_assign_one_address_to_two_accounts()
         ),
         fixture
             .app
-            .add_alias(&admin, "raced@example.test", admin.id)
+            .add_alias(&operator, "raced@example.test", admin.id)
     );
     assert_ne!(account.is_ok(), alias.is_ok());
     let allocated:i64=sqlx::query_scalar("SELECT count(*) FROM (SELECT email FROM users WHERE email='raced@example.test' UNION ALL SELECT address FROM aliases WHERE address='raced@example.test') addresses").fetch_one(&fixture.app.pool).await.unwrap();
@@ -3935,38 +4014,21 @@ async fn concurrent_address_creation_cannot_assign_one_address_to_two_accounts()
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn concurrent_role_updates_keep_an_active_administrator() {
-    use solidmailer::management::UserUpdate;
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
-    let other = fixture
-        .app
-        .create_user(
-            &admin,
-            "other@example.test",
-            "Other",
-            "correct other password".into(),
-            "admin",
-            1048576,
-        )
-        .await
-        .unwrap();
-    let update = || UserUpdate {
-        display_name: "User".into(),
-        role: "user".into(),
-        active: true,
-        quota_bytes: 1048576,
-    };
+    fixture.admin().await;
+    let admin = fixture.operator().await;
+    let other = fixture.second_operator().await;
     let (a, b) = tokio::join!(
-        fixture.app.update_user(&admin, admin.id, update()),
-        fixture.app.update_user(&other, other.id, update())
+        fixture.app.set_admin_active(&admin, other.id, false),
+        fixture.app.set_admin_active(&other, admin.id, false)
     );
     assert_ne!(a.is_ok(), b.is_ok());
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE active AND role='admin'")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM server_admins WHERE active")
         .fetch_one(&fixture.app.pool)
         .await
         .unwrap();
     assert_eq!(count, 1);
-    let former = if a.is_ok() { admin } else { other };
+    let former = if a.is_ok() { other } else { admin };
     assert!(
         fixture
             .app
@@ -3989,7 +4051,7 @@ async fn concurrent_role_updates_keep_an_active_administrator() {
 async fn live_backups_keep_identity_tls_and_resolved_configuration_together() {
     use std::{io::Read, time::Duration};
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
     let tls = solidmailer::tls::TlsManager::open(&fixture.app.config)
         .await
         .unwrap();
@@ -4037,12 +4099,14 @@ async fn live_backups_keep_identity_tls_and_resolved_configuration_together() {
     let updated = rcgen::generate_simple_self_signed(vec!["new.example.test".into()]).unwrap();
     let cert = updated.cert.pem();
     let key = updated.signing_key.serialize_pem();
+    let operator = fixture.operator().await;
     let change = tokio::spawn(async move {
         app.update_identity(
-            &admin,
+            &operator,
             solidmailer::management::IdentityUpdate {
                 hostname: "new.example.test".into(),
-                acme_email: "postmaster@example.test".into(),
+                timezone: "UTC".into(),
+                notification_email: String::new(),
                 tls_mode: "manual".into(),
                 accept_acme_terms: false,
             },
@@ -4530,17 +4594,20 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
             .await
             .unwrap()
     );
-    let queue = restored_app.queue(&recovered_user).await.unwrap();
+    let queue = restored_app
+        .queue(&restored_app.first_admin().await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(queue.iter().filter(|row| row["held"] == true).count(), 2);
     restored_app
-        .retry_queue(&recovered_user, pending)
+        .retry_queue(&restored_app.first_admin().await.unwrap(), pending)
         .await
         .unwrap();
     let held: (bool,bool) = sqlx::query_as("SELECT (SELECT recovery_hold FROM queue WHERE id=$1),(SELECT recovery_hold FROM queue WHERE id=$2)")
         .bind(pending).bind(failed).fetch_one(&restored_app.pool).await.unwrap();
     assert_eq!(held, (false, true));
     restored_app
-        .retry_queue(&recovered_user, failed)
+        .retry_queue(&restored_app.first_admin().await.unwrap(), failed)
         .await
         .unwrap();
     let restored_inbox = restored_app.mailbox_named(admin.id, "INBOX").await.unwrap();
@@ -4742,7 +4809,7 @@ async fn uploaded_and_queued_blobs_keep_owner_acls_and_cannot_bypass_quota() {
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -5115,7 +5182,7 @@ async fn dkim_signatures_verify_independently_and_align_with_the_visible_sender(
     let admin = fixture.admin().await;
     fixture
         .app
-        .add_domain(&admin, "secondary.test")
+        .add_domain_with_target(&fixture.operator().await, "secondary.test", Some(admin.id))
         .await
         .unwrap();
     assert_eq!(
@@ -5323,7 +5390,7 @@ async fn dav_conditional_writes_are_atomic_and_maintain_unique_collection_uids()
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -5384,11 +5451,11 @@ async fn dav_conditional_writes_are_atomic_and_maintain_unique_collection_uids()
 async fn mail_and_dav_share_one_atomic_account_quota() {
     use solidmailer::dav::store::Conditions;
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),
@@ -5464,19 +5531,9 @@ async fn mail_and_dav_share_one_atomic_account_quota() {
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn administrator_revocation_cancels_an_already_started_account_creation() {
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
-    fixture
-        .app
-        .create_user(
-            &admin,
-            "other@example.test",
-            "Other",
-            "correct other password".into(),
-            "admin",
-            1024 * 1024,
-        )
-        .await
-        .unwrap();
+    fixture.admin().await;
+    let admin = fixture.operator().await;
+    fixture.second_operator().await;
     let mut role_change = fixture.app.pool.begin().await.unwrap();
     sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
         .execute(&mut *role_change)
@@ -5490,7 +5547,7 @@ async fn administrator_revocation_cancels_an_already_started_account_creation() 
             "forbidden@example.test",
             "Unauthorized",
             "a sufficiently long password".into(),
-            "admin",
+            "user",
             1024 * 1024,
         )
         .await
@@ -5502,7 +5559,7 @@ async fn administrator_revocation_cancels_an_already_started_account_creation() 
             if blocked{break}tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }).await.unwrap();
-    sqlx::query("UPDATE users SET role='user' WHERE id=$1")
+    sqlx::query("UPDATE server_admins SET active=false WHERE id=$1")
         .bind(admin.id)
         .execute(&mut *role_change)
         .await
@@ -5669,7 +5726,7 @@ async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
     fixture
         .app
         .set_management_access(
-            Some(&admin),
+            Some(&fixture.operator().await),
             solidmailer::management_access::Update {
                 enabled: true,
                 username: "operator".into(),
@@ -5683,6 +5740,7 @@ async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
         .create_app_password(admin.id, "Recovery epoch test")
         .await
         .unwrap();
+    let console_token = fixture.console_token().await;
     let config = fixture.app.config.clone();
     // A restart or administrator can remove PostgreSQL's advisory leases
     // without dropping the old in-memory App. Never affect other test DBs.
@@ -5733,6 +5791,13 @@ async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
     assert_eq!(
         remaining, 0,
         "offline recovery retained management access cookies"
+    );
+    assert!(
+        reopened
+            .console_session(&console_token)
+            .await
+            .unwrap()
+            .is_none()
     );
     let gate = reopened.management_access().await.unwrap();
     assert!(gate.enabled);
@@ -5925,7 +5990,7 @@ async fn jmap_works_with_an_independent_https_json_client() {
     let alice = fixture
         .app
         .create_user(
-            &admin,
+            &fixture.operator().await,
             "alice@example.test",
             "Alice",
             "correct alice password".into(),

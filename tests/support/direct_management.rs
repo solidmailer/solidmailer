@@ -92,9 +92,9 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
         .header("Origin", &management)
         .json(&json!({
             "claim_token": claim.trim(), "hostname": setup.hostname, "domain": setup.domain,
-            "admin_email": setup.admin_email, "admin_name": setup.admin_name,
+            "admin_username": setup.admin_username, "admin_name": setup.admin_name,
             "password": setup.password, "tls_mode": setup.tls_mode,
-            "acme_email": setup.acme_email, "accept_acme_terms": setup.accept_acme_terms
+            "mailbox_email": setup.mailbox_email, "mailbox_password": setup.mailbox_password, "accept_acme_terms": setup.accept_acme_terms
         }))
         .send()
         .await
@@ -111,7 +111,7 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
     let administrator: Value = response.json().await.unwrap();
     assert_eq!(
         client
-            .get(format!("{management}/api/me"))
+            .get(format!("{management}/api/admin/me"))
             .header("Cookie", &cookie)
             .send()
             .await
@@ -119,7 +119,7 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
             .json::<Value>()
             .await
             .unwrap()["id"],
-        administrator["user"]["id"]
+        administrator["id"]
     );
     let replacement = rcgen::generate_simple_self_signed(vec!["mail.example.test".into()]).unwrap();
     assert_eq!(
@@ -143,7 +143,7 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
     );
     assert_eq!(
         client
-            .post(format!("{management}/api/logout"))
+            .post(format!("{management}/api/admin/logout"))
             .header("Origin", &management)
             .header("Cookie", &cookie)
             .send()
@@ -153,9 +153,9 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
         204
     );
     let response = client
-        .post(format!("{management}/api/login"))
+        .post(format!("{management}/api/admin/login"))
         .header("Origin", &management)
-        .json(&json!({"email": setup.admin_email, "password": setup.password}))
+        .json(&json!({"username": setup.admin_username, "password": setup.password}))
         .send()
         .await
         .unwrap();
@@ -175,7 +175,8 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
         .json()
         .await
         .unwrap();
-    assert_eq!(users[0]["id"], administrator["user"]["id"]);
+    assert_ne!(users[0]["id"], administrator["id"]);
+    assert_eq!(users[0]["email"], setup.mailbox_email);
     assert_eq!(
         client
             .get(format!("https://{}/api/status", addresses[1]))
@@ -235,6 +236,16 @@ async fn ip_management_listener_supports_setup_login_and_certificate_replacement
             client
                 .get(format!("{base}/.well-known/jmap"))
                 .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/.well-known/jmap"))
+                .basic_auth(&setup.mailbox_email, Some(&setup.mailbox_password))
                 .send()
                 .await
                 .unwrap()

@@ -15,9 +15,11 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     page.on('pageerror', (error) => errors.push(error.message));
     return { context, page };
   }
-  async function login(page, email = 'admin@example.test', password = fixture.adminPassword) {
-    await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
-    await page.getByLabel('Email address', { exact: true }).fill(email);
+  async function login(page, email = 'operator', password = fixture.operatorPassword) {
+    const portal = new URL(page.url()).pathname === '/admin/';
+    await page
+      .getByLabel(portal ? 'Username or delegated email' : 'Email address', { exact: true })
+      .fill(email);
     await page.getByLabel('Password', { exact: true }).fill(password);
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
@@ -51,6 +53,7 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     const initial = original.page.waitForResponse(`${base}/api/me`);
     await original.page.goto(base);
     assert.equal((await initial).headers()['www-authenticate'], 'Bearer realm="solidMailer"');
+    await original.page.goto(base + '/admin/');
     await login(original.page);
     // Older bookmarks must pass through the canonical, gateable portal too.
     await original.page.goto(`${base}/#admin/security`);
@@ -123,6 +126,13 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     );
     assert.equal(
       await unlocked.page.evaluate(async () => (await fetch('/.well-known/jmap')).status),
+      401,
+    );
+    const mailbox = await unlocked.context.newPage();
+    await mailbox.goto(base);
+    await login(mailbox, 'admin@example.test', fixture.adminPassword);
+    assert.equal(
+      await mailbox.evaluate(async () => (await fetch('/.well-known/jmap')).status),
       200,
     );
     assert.deepEqual(leakedCredentials, [], 'outer Basic credentials escaped their portal scope');
@@ -132,7 +142,7 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     });
     await card.getByRole('checkbox').uncheck();
     await save(card);
-    await blocked.page.goto(`${base}/admin/`);
+    await blocked.page.goto(base);
     await login(blocked.page, 'bob@example.test', fixture.userPassword);
     assert.equal(
       await blocked.page.evaluate(async () => (await fetch('/api/admin/users')).status),

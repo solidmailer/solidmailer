@@ -27,7 +27,7 @@ impl Scope {
         })
         .execute(&mut **tx)
         .await?;
-        let (global,domains):(bool,Vec<String>)=sqlx::query_as("SELECT role='admin', ARRAY(SELECT domain FROM domain_admins WHERE owner_id=u.id) FROM users u WHERE u.id=$1 AND active").bind(actor.id).fetch_optional(&mut **tx).await?.ok_or(CoreError::Forbidden)?;
+        let (global,domains):(bool,Vec<String>)=sqlx::query_as("SELECT is_server, ARRAY(SELECT domain FROM domain_admins WHERE owner_id=u.id) FROM console_accounts u WHERE u.id=$1").bind(actor.id).fetch_optional(&mut **tx).await?.ok_or(CoreError::Forbidden)?;
         ensure!(global || !domains.is_empty(), CoreError::Forbidden);
         Ok(Self { global, domains })
     }
@@ -288,6 +288,8 @@ impl App {
         ] {
             sqlx::query(stmt).bind(id).execute(&mut *tx).await?;
         }
+        sqlx::query("UPDATE domains SET assign_service_addresses=true WHERE name=$1 AND NOT EXISTS(SELECT 1 FROM users WHERE domain=$1)")
+            .bind(host(&address)).execute(&mut *tx).await?;
         audit(&mut tx, actor, "user.deleted", &address).await?;
         tx.commit().await?;
         Ok(())
@@ -396,7 +398,7 @@ async fn identity(tx: &mut Tx<'_>, id: Uuid, address: &str, operation: &str) -> 
     )
     .await
 }
-async fn alias_capacity(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+pub(crate) async fn alias_capacity(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     ensure!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aliases WHERE owner_id=$1")
             .bind(id)
@@ -409,7 +411,15 @@ async fn alias_capacity(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
 }
 impl App {
     pub async fn require_operator(&self, actor: &User) -> Result<()> {
-        ensure!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users u WHERE id=$1 AND active AND (role='admin' OR EXISTS(SELECT 1 FROM domain_admins WHERE owner_id=u.id)))").bind(actor.id).fetch_one(&self.pool).await?,CoreError::Forbidden);
+        ensure!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM console_accounts WHERE id=$1)"
+            )
+            .bind(actor.id)
+            .fetch_one(&self.pool)
+            .await?,
+            CoreError::Forbidden
+        );
         Ok(())
     }
 }

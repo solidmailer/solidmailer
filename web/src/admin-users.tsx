@@ -38,12 +38,7 @@ const names: Record<string, string> = {
   routing: 'Routing',
   delegates: 'Administrators',
 };
-const role = (user: User) =>
-  user.role === 'admin'
-    ? 'Server administrator'
-    : user.managed_domains.length
-      ? 'Domain administrator'
-      : 'User';
+const role = (user: User) => (user.managed_domains.length ? 'Domain administrator' : 'User');
 const member = (email: string, domain: string) => !domain || email.endsWith('@' + domain);
 function Usage({ user }: { user: User }) {
   return (
@@ -80,6 +75,16 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
   const data = result.data;
   if (result.error) return <Notice error>{result.error}</Notice>;
   if (!data) return <Loading />;
+  if (!data.domains.length)
+    return (
+      <section className="card">
+        <h1>Set up a mail domain</h1>
+        <p>Add a domain before creating mailboxes, aliases or forwarding addresses.</p>
+        <a className="button primary" href="#admin/domains">
+          Open Domains
+        </a>
+      </section>
+    );
   const domain = data.domains.find((d) => d.name === domainName);
   if (domainName && !domain) return <Notice error>This domain is unavailable.</Notice>;
   const user = data.users.find((u) => u.id === id);
@@ -339,7 +344,7 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
             </p>
             <button
               className="text-button danger-text"
-              disabled={user.active || user.role === 'admin' || !!user.managed_domains.length}
+              disabled={user.active || !!user.managed_domains.length}
               onClick={() => edit({ type: 'delete' })}
             >
               Delete mailbox

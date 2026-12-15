@@ -13,17 +13,15 @@ export async function verifyAdministration(browser, base, fixture, artifacts) {
   page.on('pageerror', (error) => errors.push(error.message));
   try {
     await page.goto(`${base}/admin/`);
-    await page.getByLabel('Email address', { exact: true }).fill('admin@example.test');
-    await page.getByLabel('Password', { exact: true }).fill(fixture.adminPassword);
+    await page.getByLabel('Username or delegated email', { exact: true }).fill('operator');
+    await page.getByLabel('Password', { exact: true }).fill(fixture.operatorPassword);
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(
       page.getByRole('heading', { name: 'Connect external APIs', exact: true }),
     ).toBeVisible();
     await expect(page.getByRole('link', { name: 'Account', exact: true })).toHaveCount(0);
-    await page.getByRole('link', { name: 'Account settings', exact: true }).click();
-    await expect(
-      page.getByRole('heading', { name: 'Make yourself at home.', exact: true }),
-    ).toBeVisible();
+    await page.getByRole('link', { name: 'Administrator profile', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'My profile', exact: true })).toBeVisible();
     await page.getByRole('link', { name: 'Admin', exact: true }).click();
     await page.getByRole('link', { name: 'Protocols', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'IMAP (TLS)', exact: true })).toBeVisible();

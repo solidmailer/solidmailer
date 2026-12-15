@@ -184,7 +184,7 @@ python3 -I - "$sm_tmp" "$sm_target" "$sm_version" <<'PY'
 import json,re,pathlib,sys
 root=pathlib.Path(sys.argv[1]); data=(root/"manifest.json").read_bytes(); assert len(data)<=65536
 m=json.loads(data); assert set(m)=={"format","repository","version","database_schema","assets"}
-assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"]==5
+assert m["format"]==1 and m["repository"]=="solidmailer/solidmailer" and m["database_schema"] in (5,6)
 v=m["version"]; assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",v)
 assert sys.argv[3] in ("latest",v),"Requested version and signed manifest disagree"
 assert 1<=len(m["assets"])<=4
@@ -524,7 +524,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
 PY
 )
     printf 'First-run setup: https://%s:8443/setup\n' "$sm_address"
-    printf 'Webmail and management: https://%s:8443/\n' "$sm_address"
+    printf 'Administration: https://%s:8443/admin/\n' "$sm_address"
+    printf 'Webmail: https://%s:8443/\n' "$sm_address"
     printf 'Allow inbound TCP 8443 in your VPS and provider firewalls.\n'
     printf 'Initial HTTPS certificate fingerprint (compare before entering the token):\n'
     openssl x509 -in /var/lib/solidmailer/tls/current/certificate.pem -noout -sha256 -fingerprint

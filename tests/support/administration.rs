@@ -6,7 +6,8 @@ use solidmailer::http::{HttpState, router};
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn administration_routes_require_admin_and_report_actual_protocol_configuration() {
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
+    let admin = fixture.operator().await;
     let alice = fixture
         .app
         .create_user(
@@ -19,7 +20,7 @@ async fn administration_routes_require_admin_and_report_actual_protocol_configur
         )
         .await
         .unwrap();
-    let administrator = fixture.app.create_session(admin.id).await.unwrap();
+    let administrator = fixture.console_token().await;
     let ordinary = fixture.app.create_session(alice.id).await.unwrap();
     let router = router(HttpState {
         app: fixture.app.clone(),
@@ -245,7 +246,8 @@ async fn administration_routes_require_admin_and_report_actual_protocol_configur
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn log_retention_severity_and_budgets_are_enforced() {
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
+    let admin = fixture.operator().await;
     let mut settings = fixture.app.log_settings(&admin).await.unwrap();
     settings.max_rows = 100;
     fixture

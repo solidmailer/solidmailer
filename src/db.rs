@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 use uuid::Uuid;
-pub const DATABASE_SCHEMA: u32 = 5;
+pub const DATABASE_SCHEMA: u32 = 6;
 
 pub(crate) async fn maintenance(config: &Config) -> Result<PgConnection> {
     let mut connection = unfenced(config).await?;
@@ -96,7 +96,7 @@ pub(crate) async fn connect_on(config: &Config, migration: &mut PgConnection) ->
 }
 
 pub async fn settings(pool: &PgPool) -> Result<Settings> {
-    Ok(sqlx::query_as::<_, Settings>("SELECT configured, hostname, primary_domain, acme_email, tls_mode, tls_status, tls_error FROM settings WHERE singleton = true")
+    Ok(sqlx::query_as::<_, Settings>("SELECT configured, hostname, primary_domain, timezone, notification_email, tls_mode, tls_status, tls_error FROM settings WHERE singleton = true")
         .fetch_one(pool).await?)
 }
 

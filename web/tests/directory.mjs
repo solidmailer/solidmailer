@@ -58,7 +58,7 @@ export async function verifyDirectory(page, browser, base, fixture, artifacts) {
   try {
     const tab = await tenant.newPage();
     await tab.goto(base + '/admin/');
-    await tab.getByLabel('Email address', { exact: true }).fill('sales@example.test');
+    await tab.getByLabel('Username or delegated email', { exact: true }).fill('sales@example.test');
     await tab.getByLabel('Password', { exact: true }).fill(fixture.userPassword);
     await tab.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(tab.getByRole('link', { name: 'Manage domain', exact: true })).toBeVisible({

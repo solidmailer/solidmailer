@@ -46,6 +46,9 @@ enum Command {
     Status,
     /// Inspect DNS records, TLS and database status.
     Doctor,
+    /// Manage independent server administrators and local access recovery.
+    #[command(subcommand)]
+    Admin(AdminCommand),
     #[command(subcommand)]
     User(UserCommand),
     #[command(subcommand)]
@@ -88,19 +91,46 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum AdminCommand {
+    List,
+    Add {
+        username: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "")]
+        recovery_email: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Enable {
+        username: String,
+    },
+    Disable {
+        username: String,
+    },
+    /// Replace the password, enable the account, clear recovery email and TOTP and revoke sessions.
+    Recover {
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Clear a lost authenticator and revoke console sessions for a username or delegated mailbox.
+    ResetFactor {
+        login: String,
+    },
+}
+#[derive(Subcommand)]
 enum UserCommand {
     /// Choose the primary address or a permitted alias for new webmail messages.
     Sender {
         email: String,
         address: String,
     },
-    /// Update an account display name, server role or quota in bytes.
+    /// Update an account display name or quota in bytes.
     Edit {
         email: String,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        role: Option<String>,
         #[arg(long)]
         quota: Option<i64>,
     },
@@ -128,8 +158,6 @@ enum UserCommand {
         email: String,
         #[arg(long, default_value = "")]
         name: String,
-        #[arg(long, default_value = "user")]
-        role: String,
         #[arg(long, default_value_t = 1073741824i64)]
         quota: i64,
         #[arg(long)]
@@ -167,6 +195,15 @@ enum DomainCommand {
     List,
     Add {
         name: String,
+        /// Send postmaster and abuse here. Defaults to the first mailbox created on this domain.
+        #[arg(long)]
+        deliver_to: Option<String>,
+    },
+    /// Remove an empty domain. Repeat its name with --confirm.
+    Remove {
+        name: String,
+        #[arg(long)]
+        confirm: String,
     },
 }
 #[derive(Subcommand)]
@@ -279,6 +316,7 @@ fn main() -> Result<()> {
         Command::SetupToken
             | Command::Status
             | Command::Doctor
+            | Command::Admin(_)
             | Command::User(_)
             | Command::Domain(_)
             | Command::Alias(_)
@@ -304,7 +342,11 @@ fn main() -> Result<()> {
             // Read explicitly supplied root-private inputs before dropping privileges.
             // Complete the drop before constructing Tokio or any worker threads.
             match &cli.command {
-                Command::User(
+                Command::Admin(
+                    AdminCommand::Add { password_stdin, .. }
+                    | AdminCommand::Recover { password_stdin, .. },
+                )
+                | Command::User(
                     UserCommand::Add { password_stdin, .. }
                     | UserCommand::Password { password_stdin, .. },
                 ) => inputs.password = Some(new_password(*password_stdin)?),
@@ -446,7 +488,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
 }
 
 async fn administrator(app: &App) -> Result<User> {
-    sqlx::query_as("SELECT id,COALESCE(sync_identity,id) AS sync_id,email,display_name,role,active,quota_bytes,change_seq FROM users WHERE active AND role='admin' ORDER BY created_at,id LIMIT 1").fetch_optional(&app.pool).await?.context("Complete first-run setup before managing accounts")
+    app.first_admin().await
 }
 
 async fn account(app: &App, email: &str) -> Result<User> {
@@ -482,6 +524,60 @@ fn new_password(stdin: bool) -> Result<String> {
 
 async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result<()> {
     match command {
+        Command::Admin(command) => match command {
+            AdminCommand::Recover {
+                username,
+                password_stdin,
+            } => {
+                let password = match inputs.password.take() {
+                    Some(p) => p,
+                    None => new_password(password_stdin)?,
+                };
+                app.recover_admin_locally(&username, password).await?;
+                println!(
+                    "Password replaced. Sessions, authenticator and recovery address cleared."
+                );
+            }
+            AdminCommand::ResetFactor { login } => {
+                app.reset_factor_locally(&login).await?;
+                println!("Authenticator and console sessions cleared.");
+            }
+            AdminCommand::List => println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &app.administrators(&administrator(&app).await?).await?
+                )?
+            ),
+            AdminCommand::Add {
+                username,
+                name,
+                recovery_email,
+                password_stdin,
+            } => {
+                let password = match inputs.password.take() {
+                    Some(p) => p,
+                    None => new_password(password_stdin)?,
+                };
+                let id = app
+                    .add_admin(
+                        &administrator(&app).await?,
+                        solidmailer::console::NewAdmin {
+                            username,
+                            display_name: name,
+                            password,
+                            recovery_email,
+                        },
+                    )
+                    .await?;
+                println!("Administrator created ({id})");
+            }
+            AdminCommand::Enable { username } => {
+                app.set_admin_active_locally(&username, true).await?
+            }
+            AdminCommand::Disable { username } => {
+                app.set_admin_active_locally(&username, false).await?
+            }
+        },
         Command::ManagementAccess(command) => {
             let status = match command {
                 ManagementAccessCommand::Status => app.management_access().await?,
@@ -542,60 +638,65 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
             output["direct_delivery_ipv6"] = json!(app.config.outbound_ipv6);
             if matches!(command, Command::Doctor) && settings.configured {
                 let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
-                let mx = resolver
-                    .mx_lookup(&settings.primary_domain)
-                    .await
-                    .map(|records| {
-                        records
-                            .answers()
-                            .iter()
-                            .filter_map(|record| match &record.data {
-                                hickory_resolver::proto::rr::RData::MX(record) => {
-                                    Some(format!("{} {}", record.preference, record.exchange))
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .map_err(|error| error.to_string());
                 let ips = resolver
                     .lookup_ip(&settings.hostname)
                     .await
                     .map(|records| records.iter().map(|ip| ip.to_string()).collect::<Vec<_>>())
                     .map_err(|error| error.to_string());
-                let spf = resolver
-                    .txt_lookup(&settings.primary_domain)
-                    .await
-                    .map(|records| {
-                        records
-                            .answers()
-                            .iter()
-                            .filter_map(|record| match &record.data {
-                                hickory_resolver::proto::rr::RData::TXT(record) => {
-                                    Some(record.to_string())
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .map_err(|error| error.to_string());
-                let dmarc = resolver
-                    .txt_lookup(format!("_dmarc.{}", settings.primary_domain))
-                    .await
-                    .map(|records| {
-                        records
-                            .answers()
-                            .iter()
-                            .filter_map(|record| match &record.data {
-                                hickory_resolver::proto::rr::RData::TXT(record) => {
-                                    Some(record.to_string())
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .map_err(|error| error.to_string());
-                output["dns"] = json!({"mx":mx,"addresses":ips,"txt":spf,"dmarc":dmarc});
+                output["dns"] = json!({"addresses":ips});
+                if !settings.primary_domain.is_empty() {
+                    let mx = resolver
+                        .mx_lookup(&settings.primary_domain)
+                        .await
+                        .map(|records| {
+                            records
+                                .answers()
+                                .iter()
+                                .filter_map(|record| match &record.data {
+                                    hickory_resolver::proto::rr::RData::MX(record) => {
+                                        Some(format!("{} {}", record.preference, record.exchange))
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|error| error.to_string());
+                    let spf = resolver
+                        .txt_lookup(&settings.primary_domain)
+                        .await
+                        .map(|records| {
+                            records
+                                .answers()
+                                .iter()
+                                .filter_map(|record| match &record.data {
+                                    hickory_resolver::proto::rr::RData::TXT(record) => {
+                                        Some(record.to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|error| error.to_string());
+                    let dmarc = resolver
+                        .txt_lookup(format!("_dmarc.{}", settings.primary_domain))
+                        .await
+                        .map(|records| {
+                            records
+                                .answers()
+                                .iter()
+                                .filter_map(|record| match &record.data {
+                                    hickory_resolver::proto::rr::RData::TXT(record) => {
+                                        Some(record.to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|error| error.to_string());
+                    output["dns"]["mx"] = json!(mx);
+                    output["dns"]["txt"] = json!(spf);
+                    output["dns"]["dmarc"] = json!(dmarc);
+                }
             }
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
@@ -606,19 +707,14 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                     app.default_sender(&admin, account(&app, &email).await?.id, &address)
                         .await?
                 }
-                UserCommand::Edit {
-                    email,
-                    name,
-                    role,
-                    quota,
-                } => {
+                UserCommand::Edit { email, name, quota } => {
                     let u = account(&app, &email).await?;
                     app.update_user(
                         &admin,
                         u.id,
                         UserUpdate {
                             display_name: name.unwrap_or(u.display_name),
-                            role: role.unwrap_or(u.role),
+                            role: u.role,
                             active: u.active,
                             quota_bytes: quota.unwrap_or(u.quota_bytes),
                         },
@@ -661,7 +757,6 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 UserCommand::Add {
                     email,
                     name,
-                    role,
                     quota,
                     password_stdin,
                 } => {
@@ -674,7 +769,7 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                                 Some(password) => password,
                                 None => new_password(password_stdin)?,
                             },
-                            &role,
+                            "user",
                             quota,
                         )
                         .await?;
@@ -744,8 +839,15 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                     "{}",
                     serde_json::to_string_pretty(&app.domains(&admin).await?)?
                 ),
-                DomainCommand::Add { name } => {
-                    app.add_domain(&admin, &name).await?;
+                DomainCommand::Remove { name, confirm } => {
+                    app.remove_domain(&admin, &name, &confirm).await?
+                }
+                DomainCommand::Add { name, deliver_to } => {
+                    let target = match deliver_to {
+                        Some(email) => Some(account(&app, &email).await?.id),
+                        None => None,
+                    };
+                    app.add_domain_with_target(&admin, &name, target).await?;
                     println!("Domain added; use domain list to obtain its DKIM DNS key");
                 }
             }

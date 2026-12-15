@@ -2297,6 +2297,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3014,6 +3020,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "data-encoding",
  "ed25519-dalek",
  "flate2",
  "futures",
@@ -3034,11 +3041,13 @@ dependencies = [
  "md4",
  "percent-encoding",
  "proptest",
+ "qrcode",
  "quick-xml",
  "rand 0.8.8",
  "rc4",
  "rcgen",
  "reqwest",
+ "ring",
  "rpassword",
  "rrule",
  "rustix",

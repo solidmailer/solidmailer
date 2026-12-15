@@ -103,7 +103,7 @@ export function AccountForm({ data, domain, user, server, done }: FormProps) {
       action={async (form) => {
         const options = {
           display_name: text(form, 'display_name'),
-          role: text(form, 'role') || 'user',
+          role: 'user',
           quota_bytes: Math.round(Number(form.get('quota')) * 1024 ** 3),
         };
         if (user) await api(userPath(user), 'PUT', { ...options, active: form.has('active') });
@@ -121,12 +121,7 @@ export function AccountForm({ data, domain, user, server, done }: FormProps) {
         <input name="display_name" required defaultValue={user?.display_name} maxLength={256} />
       </Field>
       {server && (
-        <Field label="Role" help="Assign domain administrators in the domain's Administrators tab.">
-          <select name="role" defaultValue={user?.role || 'user'}>
-            <option value="user">User</option>
-            <option value="admin">Server administrator</option>
-          </select>
-        </Field>
+        <p className="hint">To grant domain access, open the domain’s Administrators tab.</p>
       )}
       <Field
         label="Storage limit (GiB)"

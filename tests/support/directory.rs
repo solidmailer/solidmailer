@@ -48,7 +48,8 @@ fn route(address: &str, to: &str, standalone: bool) -> Route {
 #[ignore = "isolated PostgreSQL"]
 async fn scoped_directory_lifecycle() {
     let f = Fixture::new().await;
-    let a = f.admin().await;
+    f.admin().await;
+    let a = f.operator().await;
     f.app.add_domain(&a, "other.test").await.unwrap();
     let manager = add(&f, &a, "manager@example.test").await;
     let other = add(&f, &a, "other@other.test").await;
@@ -63,7 +64,18 @@ async fn scoped_directory_lifecycle() {
             .await
             .unwrap(),
     });
-    let token = f.app.create_session(manager.id).await.unwrap();
+    let token = f
+        .app
+        .console_login(
+            &manager.email,
+            "correct test user password".into(),
+            "",
+            [127, 0, 0, 1].into(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
     let (_, _, users) = http_request(
         &router,
         "GET",
@@ -189,7 +201,8 @@ async fn scoped_directory_lifecycle() {
 #[ignore = "isolated PostgreSQL"]
 async fn alias_flags_plus_catchall_and_sieve() {
     let f = Fixture::new().await;
-    let a = f.admin().await;
+    let mailbox = f.admin().await;
+    let a = f.operator().await;
     let u = add(&f, &a, "test@example.test").await;
     let app = &f.app;
     let alias = "billing@example.test";
@@ -210,7 +223,7 @@ async fn alias_flags_plus_catchall_and_sieve() {
         &a,
         "example.test",
         DomainOptions {
-            catch_all: Some(a.id),
+            catch_all: Some(mailbox.id),
             plus_addressing: true,
         },
     )
@@ -218,7 +231,7 @@ async fn alias_flags_plus_catchall_and_sieve() {
     .unwrap();
     assert_eq!(
         app.resolve_recipient("missing@example.test").await.unwrap(),
-        Some(a.id)
+        Some(mailbox.id)
     );
     assert_eq!(
         app.resolve_recipient("billing+tag@example.test")
@@ -269,10 +282,13 @@ if exists "X-Drop" {discard;}"#
     assert!(!app.can_send_as(&u, alias).await.unwrap());
     assert!(app.profile(&u).await.unwrap()["default_sender"].is_null());
     assert!(app.resolve_recipient(alias).await.unwrap().is_none());
-    app.write_alias(&a, alias, target(true, true, a.id), false)
+    app.write_alias(&a, alias, target(true, true, mailbox.id), false)
         .await
         .unwrap();
-    assert_eq!(app.resolve_recipient(alias).await.unwrap(), Some(a.id));
+    assert_eq!(
+        app.resolve_recipient(alias).await.unwrap(),
+        Some(mailbox.id)
+    );
     app.update_user(&a, u.id, update(false)).await.unwrap();
     assert!(
         app.resolve_recipient("test+tag@example.test")
@@ -303,7 +319,8 @@ if exists "X-Drop" {discard;}"#
 #[ignore = "isolated PostgreSQL"]
 async fn forwarding_local_external_and_vacation() {
     let f = Fixture::new().await;
-    let a = f.admin().await;
+    let mailbox = f.admin().await;
+    let a = f.operator().await;
     let u = add(&f, &a, "test@example.test").await;
     let app = &f.app;
     let alias = "redirect@example.test";
@@ -315,17 +332,17 @@ async fn forwarding_local_external_and_vacation() {
     app.test_forwarder(&a, alias).await.unwrap();
     assert!(app.test_forwarder(&a, alias).await.is_err());
     assert_eq!(count(&f, &u, "INBOX").await, 1);
-    app.set_forwarder(&a, route(&u.email, &a.email, false))
+    app.set_forwarder(&a, route(&u.email, &mailbox.email, false))
         .await
         .unwrap();
     assert!(
-        app.set_forwarder(&a, route(&a.email, &u.email, false))
+        app.set_forwarder(&a, route(&mailbox.email, &u.email, false))
             .await
             .is_err()
     );
     deliver(&f, &u.email, "").await;
     assert_eq!(count(&f, &u, "INBOX").await, 1);
-    assert_eq!(count(&f, &a, "INBOX").await, 1);
+    assert_eq!(count(&f, &mailbox, "INBOX").await, 1);
     app.set_forwarder(&a, route(&u.email, dest, false))
         .await
         .unwrap();

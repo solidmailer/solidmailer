@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased · fresh installations
+
+- Set up an independent server administrator, hostname and time zone. Adding
+  mail domains and mailboxes can wait until after setup.
+- Choose automatic Let’s Encrypt without a contact address, manual import or
+  deferred TLS. Send optional alerts for certificate, storage and delivery issues.
+- Separate administration and webmail logins. Manage server administrators,
+  verify external recovery addresses and optionally enable authenticator codes
+  for server and delegated administrators. Add local CLI recovery commands.
+- Show a setup checklist with current domain, mailbox, service address, TLS and
+  DNS status. Route postmaster and abuse to a chosen mailbox or the first new
+  mailbox. Remove empty domains independently of administrator accounts.
+- Require a fresh database for generation 6. Configured generation 5 servers
+  stay on compatible releases.
+
 ## v0.1.0 · 2026-12-14
 
 - Manage domains and mailboxes from one screen. Add addresses using a domain

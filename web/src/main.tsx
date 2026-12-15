@@ -16,6 +16,8 @@ interface Status {
   version: string;
 }
 const managementPortal = location.pathname === '/admin/';
+const profilePath = managementPortal ? '/api/admin/me' : '/api/me';
+const profilePage = managementPortal ? '#admin/profile' : '/#settings';
 function currentRoute() {
   const route = location.hash.slice(1) || (managementPortal ? 'admin/overview' : 'mail');
   if (!managementPortal && route.startsWith('admin/')) {
@@ -63,8 +65,12 @@ function App() {
         changeAccount(null);
         return;
       }
+      if (location.pathname === '/setup') {
+        location.replace('/admin/#admin/overview');
+        return;
+      }
       try {
-        const next = await api<User>('/api/me');
+        const next = await api<User>(profilePath);
         if (isCurrentSession(version)) refreshAccount(next);
       } catch (reason) {
         if (!isCurrentSession(version)) return;
@@ -91,7 +97,7 @@ function App() {
     const timer = setInterval(() => {
       if (!account.current) return;
       const version = sessionVersion();
-      void api<User>('/api/me')
+      void api<User>(profilePath)
         .then((next) => {
           if (isCurrentSession(version)) refreshAccount(next);
         })
@@ -112,7 +118,7 @@ function App() {
   }, [toast]);
   const page = route.split('/')[0];
   const operator = user?.role === 'admin' || Boolean(user?.managed_domains?.length);
-  const administration = operator && page === 'admin';
+  const administration = managementPortal;
   return (
     <>
       {error ? (
@@ -131,6 +137,7 @@ function App() {
       ) : !status.configured || !user ? (
         <Authentication
           setup={!status.configured}
+          portal={managementPortal}
           ready={(account) => {
             changeAccount(account);
             setStatus({ ...status, configured: true });
@@ -164,18 +171,18 @@ function App() {
             <div className="rail-bottom">
               <a
                 className="avatar"
-                href="/#settings"
-                title={user.email}
-                aria-label="Account settings"
+                href={profilePage}
+                title={user.username || user.email}
+                aria-label={managementPortal ? 'Administrator profile' : 'Account settings'}
               >
-                {(user.display_name || user.email).slice(0, 1).toUpperCase()}
+                {(user.display_name || user.username || user.email).slice(0, 1).toUpperCase()}
               </a>
               <button
                 className="icon-button"
                 aria-label="Sign out"
                 onClick={async () => {
                   try {
-                    await api('/api/logout', 'POST');
+                    await api(managementPortal ? '/api/admin/logout' : '/api/logout', 'POST');
                     changeAccount(null);
                   } catch (reason) {
                     notify(reason instanceof Error ? reason.message : 'Sign out failed.', true);
@@ -194,8 +201,8 @@ function App() {
                 <span className="status-dot" />
                 {status.hostname}
               </span>
-              <a href="/#settings" className="account-label">
-                {user.display_name || user.email}
+              <a href={profilePage} className="account-label">
+                {user.display_name || user.username || user.email}
               </a>
             </header>
             <main className="app-main">
@@ -210,6 +217,8 @@ function App() {
               {administration ? (
                 <Admin
                   route={route}
+                  user={user}
+                  updated={refreshAccount}
                   server={user.role === 'admin'}
                   hostname={status.hostname}
                   notify={notify}

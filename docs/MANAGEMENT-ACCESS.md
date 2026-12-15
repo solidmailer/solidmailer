@@ -2,6 +2,10 @@
 
 Available since v0.1.0. The gate covers server and domain administrators.
 
+In the development build, administrators have a separate sign-in with
+[optional per-user two-factor authentication](ADMINISTRATION.md). The shared
+management password remains an independent option for the whole portal.
+
 The optional management gate adds a separate browser Basic Auth username and
 password before administration. It is disabled by default. After passing the
 gate, you still sign in with a solidMailer administrator account.

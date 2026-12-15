@@ -9,6 +9,10 @@ export interface User {
   managed_domains: string[];
   editable: boolean;
   default_sender?: string;
+  username?: string;
+  recovery_email?: string;
+  recovery_verified?: boolean;
+  two_factor?: boolean;
 }
 export interface Address {
   name?: string | null;
@@ -159,7 +163,15 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   // Cookie changes have a beginning and an end. Do not let an old queued call
   // acquire the new cookie, or start another call while that cookie changes.
   const boundary =
-    method !== 'GET' && ['/api/login', '/api/setup', '/api/logout', '/api/password'].includes(path);
+    method !== 'GET' &&
+    [
+      '/api/login',
+      '/api/setup',
+      '/api/logout',
+      '/api/password',
+      '/api/admin/login',
+      '/api/admin/logout',
+    ].includes(path);
   if (authentication !== undefined)
     throw new RequestError('Please wait for the account change to finish.');
   if (boundary) invalidateSession();

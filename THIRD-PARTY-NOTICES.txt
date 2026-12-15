@@ -797,6 +797,10 @@ proc-macro2 1.0.107
 License expression: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/proc-macro2
 
+qrcode 0.14.1
+License expression: MIT OR Apache-2.0
+Source: https://github.com/kennytm/qrcode-rust
+
 quick-xml 0.42.0
 License expression: MIT
 Source: https://github.com/tafia/quick-xml
@@ -1731,7 +1735,7 @@ Used by: deranged 0.5.9
 
 
 Apache License 2.0 (Apache-2.0)
-Used by: cmov 0.5.4, ctutils 0.4.9, encoding_rs 0.8.44, multiversion_no_op 1.0.0, siphasher 1.0.5, tinyvec 1.13.3, utf8_iter 1.1.0, utf_types 1.0.0, zeroize 1.9.2
+Used by: cmov 0.5.4, ctutils 0.4.9, encoding_rs 0.8.44, multiversion_no_op 1.0.0, qrcode 0.14.1, siphasher 1.0.5, tinyvec 1.13.3, utf8_iter 1.1.0, utf_types 1.0.0, zeroize 1.9.2
 
 
                                  Apache License

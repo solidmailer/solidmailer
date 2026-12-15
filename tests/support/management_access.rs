@@ -88,7 +88,8 @@ fn basic(username: &str, password: &str) -> String {
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn browser_management_gate_keeps_account_and_native_authentication_independent() {
     let fixture = Fixture::new().await;
-    let admin = fixture.admin().await;
+    fixture.admin().await;
+    let admin = fixture.operator().await;
     let alice = fixture
         .app
         .create_user(
@@ -101,10 +102,7 @@ async fn browser_management_gate_keeps_account_and_native_authentication_indepen
         )
         .await
         .unwrap();
-    let administrator = format!(
-        "Bearer {}",
-        fixture.app.create_session(admin.id).await.unwrap()
-    );
+    let administrator = format!("Bearer {}", fixture.console_token().await);
     let ordinary = format!(
         "Bearer {}",
         fixture.app.create_session(alice.id).await.unwrap()
@@ -314,7 +312,7 @@ async fn browser_management_gate_keeps_account_and_native_authentication_indepen
         )
         .await
         .status,
-        200
+        403
     );
     assert_eq!(
         request(

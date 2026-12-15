@@ -532,3 +532,217 @@ textarea::placeholder {
     animation: none;
   }
 }
+
+/* Setup and administration */
+.steps {
+  justify-content: space-between;
+  gap: 6px;
+}
+.steps > button {
+  color: #687969;
+  font-size: 11px;
+}
+.steps > button.complete {
+  color: var(--accent);
+}
+.steps > button.active > span {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+.steps > button.complete > span {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.setup-card .checkbox {
+  margin: 16px 0 20px;
+}
+.setup-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.login-links,
+.admin-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.login-links {
+  margin-top: 22px;
+}
+.login-links a:last-child {
+  margin-left: auto;
+}
+.admin-entry {
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.admin-entry h2,
+.admin-entry p {
+  margin: 0;
+}
+.admin-entry p {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.admin-entry small {
+  color: var(--accent);
+  font-weight: 500;
+}
+.verify-email {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.verify-email .form {
+  margin-top: 12px;
+}
+.totp-qr {
+  max-width: 100%;
+  width: 210px;
+  height: auto;
+  display: block;
+  margin: auto;
+}
+.totp-key {
+  display: block;
+  text-align: center;
+  padding: 10px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+.setup-checklist {
+  margin: 18px 0;
+}
+.checklist-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 8px 18px;
+}
+.checklist-items > a {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 0;
+  color: var(--text);
+  border-bottom: 1px solid var(--line);
+  text-decoration: none;
+  font-size: 13px;
+}
+.checklist-items > a > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid #b6c8c0;
+}
+.checklist-items > a > svg {
+  margin-left: auto;
+  color: var(--muted);
+}
+.checklist-items > .done > span {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-soft);
+}
+.checklist-items > a:hover,
+.setup-checklist .hint a {
+  color: var(--accent);
+}
+.setup-checklist .hint {
+  margin: 18px 0 0;
+}
+@media (max-width: 520px) {
+  .auth-content,
+  .auth-card,
+  .setup-card .form,
+  .setup-pair > * {
+    min-width: 0;
+  }
+  .auth-card.setup-card {
+    width: 100%;
+  }
+  .steps > button {
+    flex-direction: column;
+    gap: 5px;
+    font-size: 10px;
+  }
+  .steps {
+    gap: 4px;
+    padding-bottom: 12px;
+  }
+  .setup-pair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .auth-card.setup-card .field {
+    margin-bottom: 14px;
+  }
+}
+
+.steps > button:disabled {
+  color: #647568;
+  opacity: 1;
+}
+.settings-grid details > summary {
+  margin: 12px 0;
+  color: var(--accent);
+  font-weight: 500;
+  cursor: pointer;
+}
+.settings-grid > .card {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1200px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+@media (max-width: 650px) {
+  .section-content .card {
+    padding: 18px;
+  }
+  .section-content .section-heading {
+    flex-wrap: wrap;
+  }
+  .section-content .form-actions {
+    flex-wrap: wrap;
+  }
+  .settings-grid .button {
+    white-space: normal;
+    max-width: 100%;
+  }
+  .settings-grid .command {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .settings-grid .card-heading {
+    flex-wrap: wrap;
+  }
+  .settings-grid .card-heading h2 {
+    min-width: 135px;
+  }
+  .section-content .details {
+    grid-template-columns: 90px minmax(0, 1fr);
+  }
+  .section-content .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .setup-checklist .card-heading {
+    flex-wrap: wrap;
+  }
+  .section-content .admin-entry > div {
+    min-width: 0;
+  }
+}

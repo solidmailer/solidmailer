@@ -25,7 +25,7 @@ The dump has a one-hour deadline; failed backups do not publish their destinatio
 Restore requires a matching PostgreSQL `pg_restore` client and an explicit file
 restore. Stop the service and restore into a fresh database and private data
 directory. Preserve the credential key with its database; regenerating it makes
-stored application credentials unusable. Set the restored configuration's database
+stored application credentials, Cloudflare tokens and authenticator keys unusable. Set the restored configuration's database
 URL and data directory for the destination, and restore private file ownership
 to the dedicated `solidmailer` service account with restrictive permissions.
 
@@ -74,6 +74,12 @@ TLS in the admin panel afterward if required. Validate with `solidmailer check`
 and `solidmailer doctor` using the destination configuration before accepting mail.
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
+
+The development branch uses generation 6 for independent server administrators.
+It requires a fresh installation. Configured generation 5 databases cannot be
+upgraded or restored into this build. Restore older backups with a compatible
+version. Generation 6 recovery clears panel sessions, pending enrollments and
+email codes, while preserving enrolled authenticators and administrator accounts.
 
 The first release uses database compatibility generation 5. Older private binaries
 cannot safely interpret imported history and folder-scoped unused-ID declarations and are refused as update or
