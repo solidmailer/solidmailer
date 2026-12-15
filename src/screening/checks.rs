@@ -1,0 +1,299 @@
+use super::*;
+use anyhow::{Context, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use mail_auth::{
+    AuthenticatedMessage, AuthenticationResults, DkimResult, DmarcResult, MessageAuthenticator,
+    SpfResult,
+    arc::ArcSealer,
+    crypto::{RsaKey, Sha256},
+    dmarc::{Policy, verify::DmarcParameters},
+    headers::HeaderWriter,
+    spf::verify::SpfParameters,
+};
+use std::{net::IpAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
+
+pub(crate) struct Connection<'a> {
+    pub ip: IpAddr,
+    pub helo: &'a str,
+    pub hostname: &'a str,
+    pub sender: &'a str,
+    pub recipients: &'a [String],
+    pub trace: Uuid,
+}
+#[derive(Default)]
+pub(crate) struct Decision {
+    pub score: f32,
+    pub threshold: f32,
+    pub hold: Option<&'static str>,
+    pub junk: bool,
+    pub allowed: bool,
+    pub aligned: bool,
+    pub headers: String,
+    pub arc: String,
+}
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Rejection(pub &'static str);
+const RETRY: &str = "451 4.7.1 Message checks unavailable, try again later\r\n";
+const SPAM: &str = "550 5.7.1 Rejected by spam policy\r\n";
+
+impl App {
+    pub(crate) async fn screen(&self, c: &Connection<'_>, raw: &[u8]) -> Result<Decision> {
+        crate::mail::parsed(raw).map_err(invalid)?;
+        let policy = self.screening_policy().await?;
+        let mut v = Decision {
+            threshold: policy.junk_score,
+            ..Default::default()
+        };
+        let msg =
+            AuthenticatedMessage::parse(raw).ok_or_else(|| invalid("Invalid mail headers"))?;
+        let visible = msg.first_from_address();
+        if listed(&policy.block_list, c.sender) || listed(&policy.block_list, visible) {
+            bail!(Rejection("550 5.7.1 Sender blocked by local policy\r\n"))
+        }
+        if !c.ip.is_loopback() {
+            timeout(
+                Duration::from_secs(30),
+                self.authenticate_inbound(&policy, c, &msg, &mut v),
+            )
+            .await
+            .map_err(|_| Rejection(RETRY))??;
+        } else {
+            v.headers = format!("Authentication-Results: {}; none\r\n", c.hostname);
+        }
+        v.allowed = v.aligned && listed(&policy.allow_list, visible);
+        if policy.antivirus {
+            match timeout(Duration::from_secs(25), clamd(raw)).await {
+                Ok(Ok(false)) => (),
+                Ok(Ok(true)) => bail!(Rejection("550 5.7.1 Malware detected\r\n")),
+                _ => bail!(Rejection(RETRY)),
+            }
+        }
+        if policy.rspamd {
+            match rspamd(&policy, c, raw).await {
+                Ok(scan) => apply_score(&policy, scan, &mut v)?,
+                Err(_) => {
+                    tracing::warn!("Local Rspamd scan failed");
+                    if policy.defer_on_error {
+                        bail!(Rejection(RETRY))
+                    }
+                    v.headers.push_str("X-solidMailer-Scan: unavailable\r\n");
+                }
+            }
+        }
+        v.headers
+            .push_str(&format!("X-solidMailer-Score: {:.2}\r\n", v.score));
+        Ok(v)
+    }
+    async fn authenticate_inbound(
+        &self,
+        p: &Settings,
+        c: &Connection<'_>,
+        msg: &AuthenticatedMessage<'_>,
+        v: &mut Decision,
+    ) -> Result<()> {
+        let auth = MessageAuthenticator::new_system_conf().map_err(|_| Rejection(RETRY))?;
+        let (spf_params, domain) = if c.sender.is_empty() {
+            (SpfParameters::helo(c.ip, c.helo, c.hostname), c.helo)
+        } else {
+            (
+                SpfParameters::mail_from(c.ip, c.helo, c.hostname, c.sender),
+                directory::host(c.sender),
+            )
+        };
+        let (dkim, spf, arc) = tokio::join!(
+            auth.verify_dkim(msg),
+            auth.verify_spf(spf_params),
+            auth.verify_arc(msg)
+        );
+        let dm = auth
+            .verify_dmarc(DmarcParameters::new(msg, &dkim, domain, &spf))
+            .await;
+        v.aligned = matches!(dm.result(), DmarcResult::Pass) && msg.from_addresses().len() == 1;
+        if p.dmarc == "enforce" {
+            match (dm.result(), dm.policy()) {
+                (DmarcResult::TempError(_), _) => bail!(Rejection(RETRY)),
+                (DmarcResult::Fail(_), Policy::Reject) => bail!(Rejection(
+                    "550 5.7.26 DMARC policy rejected the message\r\n"
+                )),
+                (DmarcResult::Fail(_), Policy::Quarantine) => {
+                    v.hold = Some("DMARC quarantine policy")
+                }
+                _ => (),
+            }
+        }
+        let spf_fail = spf.result() == SpfResult::Fail;
+        let dkim_fail = dkim
+            .iter()
+            .any(|d| matches!(d.result(), DkimResult::Fail(_) | DkimResult::Neutral(_)))
+            && !dkim.iter().any(|d| matches!(d.result(), DkimResult::Pass));
+        if !v.aligned {
+            if p.reject_spf && spf_fail {
+                bail!(Rejection("550 5.7.23 SPF check failed\r\n"))
+            }
+            if p.reject_dkim && dkim_fail {
+                bail!(Rejection("550 5.7.20 DKIM check failed\r\n"))
+            }
+            if !p.rspamd {
+                if spf_fail {
+                    v.score += 3.0;
+                }
+                if dkim_fail {
+                    v.score += 2.0;
+                }
+                if matches!(dm.result(), DmarcResult::Fail(_)) {
+                    v.score += 2.0;
+                }
+            }
+        }
+        let results = AuthenticationResults::new(c.hostname)
+            .with_spf_result(&spf, &spf_params)
+            .with_dkim_results(&dkim, msg.first_from_address())
+            .with_dmarc_result(&dm)
+            .with_arc_result(&arc, c.ip);
+        v.headers = results.to_header();
+        if v.headers.len() > 5500 {
+            bail!(Rejection("554 5.6.0 Excessive authentication headers\r\n"))
+        }
+        if arc.can_be_sealed() {
+            let key:Option<(String,String,String)>=sqlx::query_as(
+              "SELECT d.name,d.dkim_selector,d.dkim_private_key FROM domains d,settings s
+               WHERE d.active AND EXISTS(SELECT 1 FROM forward_targets t JOIN forward_routes r ON t.address=r.address
+                 WHERE t.verified AND t.local_id IS NULL AND r.owner_id IN
+                 (SELECT account FROM unnest($1::text[]) a(address) CROSS JOIN LATERAL sm_recipient(lower(a.address))))
+               ORDER BY (d.name=s.primary_domain) DESC,d.name LIMIT 1")
+               .bind(c.recipients).fetch_optional(&self.pool).await?;
+            if let Some((domain, selector, key)) = key {
+                let key = RsaKey::<Sha256>::from_key_der(
+                    rustls::pki_types::PrivateKeyDer::try_from(STANDARD.decode(key)?)
+                        .map_err(anyhow::Error::msg)?,
+                )?;
+                let seal = ArcSealer::from_key(key)
+                    .domain(domain)
+                    .selector(selector)
+                    .headers([
+                        "From",
+                        "To",
+                        "Subject",
+                        "Date",
+                        "Message-ID",
+                        "DKIM-Signature",
+                        "Content-Type",
+                    ])
+                    .seal(msg, &results, &arc)?;
+                v.arc = seal.to_header();
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Deserialize)]
+struct Scan {
+    score: f32,
+    action: String,
+    #[serde(default)]
+    symbols: serde_json::Map<String, Value>,
+}
+fn apply_score(p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
+    if scan
+        .symbols
+        .keys()
+        .any(|s| matches!(s.as_str(), "CLAM_VIRUS" | "VIRUS" | "SOPHOS_VIRUS"))
+    {
+        bail!(Rejection("550 5.7.1 Malware detected\r\n"))
+    }
+    ensure!(scan.score.is_finite(), Rejection(RETRY));
+    v.score = scan.score;
+    if matches!(scan.action.as_str(), "soft reject" | "greylist") {
+        bail!(Rejection(
+            "451 4.7.1 Temporarily deferred by spam policy\r\n"
+        ))
+    }
+    if matches!(scan.action.as_str(), "reject" | "discard") {
+        bail!(Rejection(SPAM))
+    }
+    if scan.action == "quarantine" {
+        v.hold = Some("Rspamd quarantine")
+    }
+    if !v.allowed {
+        if scan.score >= p.reject_score {
+            bail!(Rejection(SPAM))
+        }
+        if scan.score >= p.hold_score {
+            v.hold = Some("High spam score")
+        }
+        v.junk = matches!(scan.action.as_str(), "add header" | "rewrite subject");
+    }
+    Ok(())
+}
+async fn rspamd(p: &Settings, c: &Connection<'_>, raw: &[u8]) -> Result<Scan> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let mut request = client
+        .post(format!("http://127.0.0.1:{}/checkv2", p.rspamd_port))
+        .header("Content-Type", "application/octet-stream")
+        .header("IP", c.ip.to_string())
+        .header("Helo", c.helo)
+        .header("From", if c.sender.is_empty() { "<>" } else { c.sender })
+        .header("Queue-Id", c.trace.to_string());
+    for r in c.recipients {
+        request = request.header("Rcpt", r);
+    }
+    let mut response = request.body(raw.to_vec()).send().await?;
+    ensure!(response.status().is_success(), "Unexpected scanner status");
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= 1024 * 1024,
+            "Scanner response limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let scan: Scan = serde_json::from_slice(&body)?;
+    ensure!(
+        matches!(
+            scan.action.as_str(),
+            "no action"
+                | "soft reject"
+                | "greylist"
+                | "reject"
+                | "quarantine"
+                | "discard"
+                | "add header"
+                | "rewrite subject"
+        ),
+        "Invalid scanner action"
+    );
+    Ok(scan)
+}
+async fn clamd(raw: &[u8]) -> Result<bool> {
+    let mut conn = tokio::net::UnixStream::connect("/run/clamav/clamd.ctl").await?;
+    conn.write_all(b"zINSTREAM\0").await?;
+    for chunk in raw.chunks(65536) {
+        conn.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
+        conn.write_all(chunk).await?;
+    }
+    conn.write_all(&[0; 4]).await?;
+    let mut buf = Vec::new();
+    loop {
+        ensure!(buf.len() < 4096, "Antivirus response too long");
+        let b = conn.read_u8().await?;
+        if b == 0 {
+            break;
+        }
+        buf.push(b);
+    }
+    let reply = std::str::from_utf8(&buf).context("Antivirus response")?;
+    ensure!(
+        reply == "stream: OK" || reply.ends_with(" FOUND"),
+        "Antivirus unavailable"
+    );
+    Ok(reply.ends_with(" FOUND"))
+}

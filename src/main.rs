@@ -37,6 +37,8 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8080")]
         http_bind: std::net::SocketAddr,
+        #[arg(long)]
+        with_rspamd: bool,
     },
     /// Validate configuration and database connectivity.
     Check,
@@ -71,6 +73,9 @@ enum Command {
     /// Monitor delivery and configure queue retries and sending limits.
     #[command(subcommand)]
     Traffic(TrafficCommand),
+    /// Manage authentication checks, Rspamd, spam reports and quarantine.
+    #[command(subcommand)]
+    Spam(SpamCommand),
     /// Create a private PostgreSQL and server-configuration backup.
     Backup {
         #[arg(long)]
@@ -312,6 +317,43 @@ enum TrafficCommand {
     },
 }
 #[derive(Subcommand)]
+enum SpamCommand {
+    Status,
+    Reputation {
+        domain: String,
+    },
+    Dkim {
+        domain: String,
+        #[arg(value_parser=["stage","activate","cancel"])]
+        action: String,
+    },
+    ImportReport {
+        domain: String,
+        file: PathBuf,
+    },
+    /// Apply a JSON policy as printed by "spam status".
+    Configure {
+        file: PathBuf,
+    },
+    Rspamd {
+        #[arg(value_parser=clap::value_parser!(bool),action=clap::ArgAction::Set)]
+        enabled: bool,
+        #[arg(long, default_value_t = 11333)]
+        port: i32,
+    },
+    Reports,
+    Quarantine {
+        #[arg(default_value = "")]
+        query: String,
+    },
+    Release {
+        id: uuid::Uuid,
+    },
+    Discard {
+        id: uuid::Uuid,
+    },
+}
+#[derive(Subcommand)]
 enum WebmailCommand {
     /// Display the current webmail address and browser password status.
     Status,
@@ -384,6 +426,7 @@ fn main() -> Result<()> {
             | Command::ManagementAccess(_)
             | Command::Webmail(_)
             | Command::Traffic(_)
+            | Command::Spam(_)
             | Command::Recover { .. }
     );
     if data_operation && rustix::process::geteuid().is_root() {
@@ -467,6 +510,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
         Command::Init {
             data_dir,
             http_bind,
+            with_rspamd,
         } => {
             let database_url = std::env::var("SOLIDMAILER_DATABASE_URL")
                 .context("Set SOLIDMAILER_DATABASE_URL before creating the configuration")?;
@@ -474,6 +518,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
                 database_url,
                 data_dir,
                 http_bind,
+                setup_rspamd: with_rspamd,
                 ..Config::default()
             };
             config.validate()?;
@@ -643,6 +688,41 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 app.set_admin_active_locally(&username, false).await?
             }
         },
+        Command::Spam(command) => {
+            let actor = administrator(&app).await?;
+            let result = match command {
+                SpamCommand::Reputation { domain } => app.reputation(&actor, &domain).await?,
+                SpamCommand::Dkim { domain, action } => {
+                    app.rotate_dkim(&actor, &domain, &action).await?
+                }
+                SpamCommand::ImportReport { domain, file } => {
+                    app.import_aggregate(&actor, &domain, &std::fs::read(file)?)
+                        .await?;
+                    app.reputation(&actor, &domain).await?
+                }
+                SpamCommand::Status => json!(app.spam_settings(&actor).await?),
+                SpamCommand::Reports => json!(app.spam_reports(&actor).await?),
+                SpamCommand::Quarantine { query } => json!(app.quarantine(&actor, &query).await?),
+                SpamCommand::Release { id } | SpamCommand::Discard { id } => {
+                    app.review_spam(&actor, id, matches!(command, SpamCommand::Release { .. }))
+                        .await?;
+                    json!({"reviewed":id})
+                }
+                SpamCommand::Configure { file } => {
+                    let input = serde_json::from_slice(&std::fs::read(file)?)?;
+                    app.set_spam_settings(&actor, input).await?;
+                    json!(app.spam_settings(&actor).await?)
+                }
+                SpamCommand::Rspamd { enabled, port } => {
+                    let mut input = app.spam_settings(&actor).await?;
+                    input.rspamd = enabled;
+                    input.rspamd_port = port;
+                    app.set_spam_settings(&actor, input).await?;
+                    json!(app.spam_settings(&actor).await?)
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Command::Traffic(command) => {
             use solidmailer::traffic::{Limit, Policy, Search};
             let actor = administrator(&app).await?;

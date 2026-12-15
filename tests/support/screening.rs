@@ -1,0 +1,152 @@
+use super::Fixture;
+use axum::{Json, Router, http::HeaderMap, routing::post};
+use serde_json::json;
+use solidmailer::{net::Wire, protocols::smtp, tls::TlsManager};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+use uuid::Uuid;
+
+async fn inbound(f: &Fixture, subject: &str) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut stream = BufReader::new(TcpStream::connect(l.local_addr().unwrap()).await.unwrap());
+    let app = f.app.clone();
+    let tls = TlsManager::open(&app.config).await.unwrap();
+    let (conn, peer) = l.accept().await.unwrap();
+    let server = tokio::spawn(smtp::connection(app, tls, Wire::plain(conn, peer), false));
+    stream.write_all(format!("HELO remote.test\r\nMAIL FROM:<user@remote.test>\r\nRCPT TO:<admin@example.test>\r\nDATA\r\nFrom: user@remote.test\r\nTo: admin@example.test\r\nSubject: {subject}\r\nAuthentication-Results: other; spf=pass\r\nX-solidMailer-Score: -99\r\n\r\nhello\r\n.\r\nQUIT\r\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    for code in ["220", "250", "250", "250", "354", ""] {
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(code), "{line}");
+    }
+    server.await.unwrap().unwrap();
+    line
+}
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn smtp_scans_before_routing_and_reviews_quarantine_once() {
+    let f = Fixture::new().await;
+    let a = f.admin().await;
+    let op = f.operator().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut policy = f.app.spam_settings(&op).await.unwrap();
+    policy.rspamd = true;
+    policy.rspamd_port = l.local_addr().unwrap().port() as i32;
+    assert!(f.app.set_spam_settings(&a, policy.clone()).await.is_err());
+    f.app.set_spam_settings(&op, policy.clone()).await.unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            l,
+            Router::new().route(
+                "/checkv2",
+                post(|headers: HeaderMap, body: String| async move {
+                    assert_eq!(headers["rcpt"], "admin@example.test");
+                    assert_eq!(headers["from"], "user@remote.test");
+                    assert!(body.starts_with("From:"));
+                    let (score, action) = if body.contains("Subject: hold") {
+                        (13, "no action")
+                    } else if body.contains("Subject: reject") {
+                        (4, "reject")
+                    } else if body.contains("Subject: retry") {
+                        (0, "soft reject")
+                    } else if body.contains("Subject: file") {
+                        (8, "no action")
+                    } else {
+                        (1, "no action")
+                    };
+                    Json(json!({"score":score,"action":action}))
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    for (subject, code) in [
+        ("retry", "451"),
+        ("reject", "550"),
+        ("hold", "250"),
+        ("hold two", "250"),
+        ("file", "250"),
+    ] {
+        let result = inbound(&f, subject).await;
+        assert!(result.starts_with(code), "{subject} {result}");
+    }
+    let folders = |role: &'static str| {
+        sqlx::query_scalar::<_,i64>("SELECT count(*) FROM mailbox_messages m JOIN mailboxes b ON m.mailbox_id=b.id WHERE b.role=$1 AND b.owner_id=$2").bind(role).bind(a.id).fetch_one(&f.app.pool)
+    };
+    assert_eq!(folders("junk").await.unwrap(), 1);
+    assert_eq!(folders("inbox").await.unwrap(), 0);
+    assert!(f.app.quarantine(&a, "").await.is_err());
+    let held = f.app.quarantine(&op, "remote.test").await.unwrap();
+    assert_eq!(held.len(), 2);
+    let id = |i: usize| Uuid::parse_str(held[i]["id"].as_str().unwrap()).unwrap();
+    assert!(f.app.review_spam(&a, id(0), true).await.is_err());
+    f.app.review_spam(&op, id(0), true).await.unwrap();
+    assert!(f.app.review_spam(&op, id(0), true).await.is_err());
+    f.app.review_spam(&op, id(1), false).await.unwrap();
+    assert_eq!(folders("inbox").await.unwrap(), 1);
+    let msg = f.app.messages(a.id, None, 1, 0).await.unwrap().remove(0);
+    let raw = String::from_utf8(f.app.raw_message(a.id, msg.id).await.unwrap()).unwrap();
+    assert!(!raw.contains("spf=pass"));
+    assert!(!raw.contains("-99"));
+    f.app.report_spam(&a, msg.id, true).await.unwrap();
+    assert_eq!(f.app.spam_reports(&op).await.unwrap()[0]["spam"], 1);
+    assert!(inbound(&f, "next").await.starts_with("250"));
+    assert_eq!(folders("junk").await.unwrap(), 2);
+    server.abort();
+    let _ = server.await;
+    assert!(inbound(&f, "offline").await.starts_with("451"));
+    policy.defer_on_error = false;
+    f.app.set_spam_settings(&op, policy.clone()).await.unwrap();
+    assert!(inbound(&f, "offline").await.starts_with("250"));
+    policy.block_list.push("remote.test".into());
+    f.app.set_spam_settings(&op, policy).await.unwrap();
+    assert!(inbound(&f, "blocked").await.starts_with("550"));
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn rotation_and_aggregate_report() {
+    let f = Fixture::new().await;
+    let a = f.admin().await;
+    let op = f.operator().await;
+    let domain = "example.test";
+    assert!(f.app.rotate_dkim(&a, domain, "stage").await.is_err());
+    let v = f.app.rotate_dkim(&op, domain, "stage").await.unwrap();
+    assert_eq!(v["rotation"]["active"], "sm1");
+    assert_ne!(v["rotation"]["selector"], "sm1");
+    assert!(v["rotation"]["private_key"].is_null());
+    let dns = f.app.desired_dns(&op, domain).await.unwrap();
+    assert_eq!(
+        dns.iter()
+            .filter(|r| r.name.contains("._domainkey."))
+            .count(),
+        2
+    );
+    assert!(f.app.rotate_dkim(&op, domain, "stage").await.is_err());
+    f.app.rotate_dkim(&op, domain, "cancel").await.unwrap();
+    let raw=b"<feedback><policy_published><domain>example.test</domain></policy_published><report_metadata><org_name>test</org_name><report_id>a</report_id><date_range><begin>1734000000</begin><end>1734086399</end></date_range></report_metadata><record><row><source_ip>192.0.2.1</source_ip><count>7</count><policy_evaluated><dkim>fail</dkim><spf>pass</spf></policy_evaluated></row></record></feedback>";
+    use std::io::Write;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(raw).unwrap();
+    f.app
+        .import_aggregate(&op, domain, &gzip.finish().unwrap())
+        .await
+        .unwrap();
+    f.app.import_aggregate(&op, domain, raw).await.unwrap();
+    assert!(
+        f.app
+            .import_aggregate(&op, "other.test", raw)
+            .await
+            .is_err()
+    );
+    let v = f.app.reputation(&op, domain).await.unwrap();
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(v["reports"][0]["passed"], 7);
+    f.close().await;
+}

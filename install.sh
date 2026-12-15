@@ -10,6 +10,7 @@ sm_version=latest
 sm_bundle=
 sm_database_file=
 sm_start=yes
+sm_rspamd=no
 sm_root=/opt/solidmailer
 sm_tmp=
 sm_stage=
@@ -19,7 +20,7 @@ fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
 Usage: sh install.sh [--version 0.1.0] [--database-url-file /private/file]
-                     [--release-dir /path/to/signed/release] [--no-start]
+                     [--release-dir /path/to/signed/release] [--no-start] [--with-rspamd]
 
 Installs a verified release, PostgreSQL 19, a private service account, and a
 systemd/OpenRC service. Complete identity, domains, administrator and TLS setup
@@ -27,6 +28,7 @@ in the web panel using the one-time token printed after installation.
 
 --database-url-file  Use an existing PostgreSQL 19 database instead of creating one.
 --release-dir        Use locally supplied signed release assets (offline assets).
+--with-rspamd        Install the distribution Rspamd package and enable local scanning.
 --no-start           Install the service without starting it.
 HELP
 }
@@ -36,6 +38,7 @@ while [ "$#" -gt 0 ]; do
         --database-url-file) [ "$#" -ge 2 ] || fail 'Missing database URL file'; sm_database_file=$2; shift 2 ;;
         --release-dir) [ "$#" -ge 2 ] || fail 'Missing signed release directory'; sm_bundle=$2; shift 2 ;;
         --no-start) sm_start=no; shift ;;
+        --with-rspamd) sm_rspamd=yes; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1" ;;
     esac
@@ -377,6 +380,35 @@ PY
 )
 case "$sm_pg_version" in 19[0-9][0-9][0-9][0-9]) : ;; *) fail 'The selected database must run PostgreSQL 19';; esac
 
+# Use distribution packages only. Never replace an existing scanner's files.
+if [ "$sm_rspamd" = yes ]; then
+    if ! command -v rspamd >/dev/null 2>&1; then
+        case "$sm_family" in
+            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rspamd ;;
+            rpm|fedora) dnf install -y rspamd ;;
+            alpine) apk add --no-cache rspamd rspamd-openrc ;;
+            arch) pacman -S --needed --noconfirm rspamd ;;
+            suse) zypper --non-interactive install rspamd ;;
+        esac
+        [ -d /etc/rspamd/override.d ] || install -d -m 755 /etc/rspamd/override.d
+        sm_worker=/etc/rspamd/override.d/worker-normal.inc
+        if [ ! -e "$sm_worker" ] && [ ! -L "$sm_worker" ]; then
+            printf '%s\n' 'bind_socket = "127.0.0.1:11333";' 'enabled = true;' > "$sm_worker"
+            chmod 644 "$sm_worker"
+        fi
+        rspamadm configtest
+        if [ "$sm_manager" = systemd ]; then
+            systemctl enable rspamd.service
+            systemctl restart rspamd.service
+        else
+            rc-update add rspamd default
+            rc-service rspamd restart
+        fi
+    fi
+    curl -fsS --noproxy '*' --retry 8 --retry-connrefused --retry-delay 1 --max-time 5 \
+        http://127.0.0.1:11333/ping >/dev/null || fail 'Rspamd must be running on 127.0.0.1:11333'
+fi
+
 if ! id solidmailer >/dev/null 2>&1; then
     if [ "$sm_family" = alpine ]; then addgroup -S solidmailer; adduser -S -D -H -h /var/lib/solidmailer -s /sbin/nologin -G solidmailer solidmailer
     else useradd --system --user-group --home-dir /var/lib/solidmailer --no-create-home --shell /usr/sbin/nologin solidmailer; fi
@@ -391,7 +423,9 @@ install -d -o root -g solidmailer -m 750 /etc/solidmailer
 install -d -o solidmailer -g solidmailer -m 700 /var/lib/solidmailer
 mv -- "$sm_stage" "$sm_root/releases/v$sm_version"
 sm_stage=
-SOLIDMAILER_DATABASE_URL="$sm_database_url" "$sm_root/releases/v$sm_version/solidmailer" init
+set -- init
+if [ "$sm_rspamd" = yes ]; then set -- "$@" --with-rspamd; fi
+SOLIDMAILER_DATABASE_URL="$sm_database_url" "$sm_root/releases/v$sm_version/solidmailer" "$@"
 chown root:solidmailer /etc/solidmailer/config.toml
 chmod 640 /etc/solidmailer/config.toml
 unset sm_database_url sm_database_password

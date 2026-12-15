@@ -209,6 +209,10 @@ impl App {
             "manual" => "manual",
             _ => "deferred",
         };
+        sqlx::query("UPDATE screening SET rspamd=$1")
+            .bind(self.config.setup_rspamd)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE settings SET configured=true,hostname=$1,primary_domain=$2,timezone=$3,notification_email=$4,tls_mode=$5,tls_status=$6,bootstrap_hash=NULL,updated_at=now() WHERE singleton")
             .bind(hostname).bind(domain).bind(request.timezone).bind(alerts).bind(request.tls_mode).bind(status).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO audit_log(actor_id,action) VALUES ($1,'setup.completed')")

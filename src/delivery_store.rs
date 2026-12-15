@@ -23,6 +23,43 @@ pub(crate) struct Plan {
     reply_to: Option<Uuid>,
     reply_external: bool,
     vacations: bool,
+    junk: BTreeSet<Uuid>,
+    released: bool,
+    arc: String,
+}
+impl Plan {
+    pub(crate) fn release_locally(&mut self) {
+        self.inboxes = self.local.clone();
+        self.vacations = false;
+        self.forwards.clear();
+        self.released = true;
+    }
+    pub(crate) async fn filter(
+        &mut self,
+        tx: &mut Transaction<'_, Postgres>,
+        from: &str,
+        v: crate::screening::Decision,
+    ) -> Result<()> {
+        for owner in self
+            .inboxes
+            .keys()
+            .chain(self.local.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            if crate::screening::is_junk(tx, owner, from, &v).await? {
+                self.junk.insert(owner);
+                self.direct.remove(&owner);
+                if let Some(addresses) = self.local.get(&owner) {
+                    self.inboxes.insert(owner, addresses.clone());
+                }
+            }
+        }
+        self.forwards
+            .retain(|_, (id, _, _)| !self.junk.contains(id));
+        self.arc = v.arc;
+        Ok(())
+    }
 }
 #[derive(Debug, thiserror::Error)]
 #[error("one or more hosted recipients do not exist")]
@@ -201,17 +238,31 @@ pub(crate) async fn persist(
         )
         .await?;
     }
-    crate::traffic::Event {
-        trace: plan.trace,
-        message_id: &parsed.message_id,
-        from: envelope_from,
-        recipients: &local,
-        outgoing: sender.is_some(),
-        status: "accepted",
-        detail: "Hosted address",
+    if !plan.released {
+        for (junk, status) in [(false, "accepted"), (true, "junk")] {
+            let addresses: Vec<_> = plan
+                .local
+                .iter()
+                .filter(|(id, _)| plan.junk.contains(id) == junk)
+                .flat_map(|(_, a)| a.iter().cloned())
+                .collect();
+            crate::traffic::Event {
+                trace: plan.trace,
+                message_id: &parsed.message_id,
+                from: envelope_from,
+                recipients: &addresses,
+                outgoing: sender.is_some(),
+                status,
+                detail: if junk {
+                    "Spam filter"
+                } else {
+                    "Hosted address"
+                },
+            }
+            .record(tx)
+            .await?;
+        }
     }
-    .record(tx)
-    .await?;
     let blob = app.write_blob(tx, raw).await?;
     let mut outcome = Outcome {
         jobs: Vec::new(),
@@ -350,7 +401,8 @@ async fn deliver_local(
             }
         } else {
             // Prepend a loop marker. Keep the original DKIM headers and body intact.
-            let mut forwarded = format!("X-solidMailer-Forwarded: {hostname}\r\n").into_bytes();
+            let mut forwarded =
+                format!("{}X-solidMailer-Forwarded: {hostname}\r\n", plan.arc).into_bytes();
             forwarded.extend_from_slice(raw);
             let fblob = app.write_blob(tx, &forwarded).await?;
             for (to, (owner, domain, _)) in &plan.forwards {
@@ -361,11 +413,11 @@ async fn deliver_local(
                 // responsible mailbox. Never relay a bounce to an untrusted sender.
                 let mut reverse = String::new();
                 if !from.is_empty() {
-                    reverse = format!("srs0={}@{domain}", Uuid::new_v4().simple());
+                    reverse = forwarding::rewrite(from, domain)?;
                     config::email(&reverse).map_err(core::invalid)?;
-                    sqlx::query("INSERT INTO forward_receipts(address,owner_id) VALUES($1,$2)")
+                    sqlx::query("INSERT INTO forward_receipts(address,owner_id,original_sender) VALUES($1,$2,$3)")
                         .bind(&reverse)
-                        .bind(owner)
+                        .bind(owner).bind(from)
                         .execute(&mut **tx)
                         .await?;
                 }
@@ -387,7 +439,16 @@ async fn deliver_local(
     for (owner, addresses) in &inboxes {
         let rules = filters::load(tx, *owner).await?;
         let fallback = || BTreeMap::from([("INBOX".to_owned(), Vec::new())]);
-        let folders = if let Some(r) = rules.filter(|r| !r.sieve.is_empty()) {
+        let folders = if plan.junk.contains(owner) {
+            let junk: String =
+                sqlx::query_scalar("SELECT name FROM mailboxes WHERE owner_id=$1 AND role='junk'")
+                    .bind(owner)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            BTreeMap::from([(junk, Vec::new())])
+        } else if plan.released {
+            fallback()
+        } else if let Some(r) = rules.filter(|r| !r.sieve.is_empty()) {
             filters::filing(&r.sieve, raw, from, addresses).unwrap_or_else(|_| {
                 tracing::warn!("Sieve evaluation failed, delivering to INBOX");
                 fallback()

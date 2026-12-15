@@ -205,6 +205,10 @@ impl App {
                 priority: None,
             },
         ];
+        if let Some((selector,key))=sqlx::query_as::<_,(String,String)>("SELECT selector,public_key FROM dkim_rotation WHERE domain=$1 AND (retire_at IS NULL OR retire_at>now())")
+            .bind(&domain).fetch_optional(&self.pool).await? {
+            records.push(Record{kind:"TXT".into(), name:format!("{selector}._domainkey.{domain}"),content:format!("v=DKIM1; k=rsa; p={key}"),priority:None});
+        }
         let identity = self.dns_identity().await?;
         for (kind, ip) in [
             ("A", identity.ipv4.map(|v| v.to_string())),
@@ -410,7 +414,11 @@ impl App {
     }
 }
 
-async fn lookup(resolver: &TokioResolver, name: &str, kind: RecordType) -> Result<Vec<String>> {
+pub(crate) async fn lookup(
+    resolver: &TokioResolver,
+    name: &str,
+    kind: RecordType,
+) -> Result<Vec<String>> {
     let response =
         match tokio::time::timeout(Duration::from_secs(5), resolver.lookup(name, kind)).await? {
             Ok(value) => value,

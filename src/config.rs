@@ -71,6 +71,7 @@ pub struct Config {
     pub outbound_require_tls: bool,
     /// Direct delivery uses IPv4 until the operator configures IPv6 mail identity.
     pub outbound_ipv6: bool,
+    pub setup_rspamd: bool,
     pub outbound_relay: Option<Relay>,
 }
 
@@ -137,6 +138,7 @@ impl Default for Config {
             allow_insecure_auth_on_loopback: false,
             outbound_require_tls: false,
             outbound_ipv6: false,
+            setup_rspamd: false,
             outbound_relay: None,
         }
     }

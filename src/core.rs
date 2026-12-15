@@ -706,10 +706,12 @@ impl App {
             sender,
             save_sent,
             Uuid::new_v4(),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn deliver_traced(
         &self,
         envelope_from: &str,
@@ -718,6 +720,7 @@ impl App {
         sender: Option<&User>,
         save_sent: bool,
         trace: Uuid,
+        screening: Option<crate::screening::Decision>,
     ) -> Result<Vec<Uuid>> {
         let raw = mail::canonicalize(raw).map_err(invalid)?;
         let normalized_from = if envelope_from.is_empty() && sender.is_none() {
@@ -776,6 +779,16 @@ impl App {
             crate::delivery_store::resolve(&mut tx, recipients, sender.is_some(), envelope_from)
                 .await?;
         plan.trace = trace;
+        let aligned = screening.as_ref().is_some_and(|v| v.aligned);
+        if let Some(v) = screening {
+            if v.hold.is_some() {
+                self.quarantine_message(&mut tx, &plan, envelope_from, &raw, &parsed, &v)
+                    .await?;
+                tx.commit().await?;
+                return Ok(Vec::new());
+            }
+            plan.filter(&mut tx, &parsed.from, v).await?;
+        }
         crate::delivery_store::lock(&mut tx, &[&plan], sender.map(|user| user.id)).await?;
         let outcome = crate::delivery_store::persist(
             self,
@@ -792,6 +805,12 @@ impl App {
         tx.commit().await?;
         for (owner, seq) in outcome.notices {
             self.notify(owner, seq, "Email");
+        }
+        if aligned
+            && parsed.has_attachment
+            && let Err(error) = self.receive_aggregate(&raw, recipients).await
+        {
+            tracing::warn!(error=%error,"Could not summarize DMARC report");
         }
         Ok(outcome.jobs)
     }

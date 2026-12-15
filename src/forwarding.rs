@@ -307,3 +307,44 @@ impl App {
         Ok(())
     }
 }
+
+/// Stateful SRS. The random tag and exact match of the entire, expiring
+/// address authenticate a bounce. Extended addresses use a database short form.
+pub(crate) fn rewrite(from: &str, domain: &str) -> Result<String> {
+    let address = config::email(from).map_err(core::invalid)?;
+    let (local, source) = address.split_once('@').unwrap();
+    let token = Uuid::new_v4().simple().to_string();
+    let tag = &token[..20];
+    let days = (chrono::Utc::now().timestamp() / 86400) as usize;
+    let base = b"abcdefghijklmnopqrstuvwxyz234567";
+    let stamp = format!(
+        "{}{}",
+        base[(days >> 5) & 31] as char,
+        base[days & 31] as char
+    );
+    let result = if let Some(inner) = local.strip_prefix("srs0=") {
+        format!("srs1={tag}={source}=={inner}@{domain}")
+    } else if let Some((_, inner)) = local.strip_prefix("srs1=").and_then(|v| v.split_once('=')) {
+        format!("srs1={tag}={inner}@{domain}")
+    } else {
+        format!("srs0={tag}={stamp}={source}={local}@{domain}")
+    };
+    Ok(config::email(&result)
+        .unwrap_or_else(|_| format!("srs0={tag}={stamp}=db={}@{domain}", &token[20..])))
+}
+#[test]
+fn srs_return_paths_are_unique_and_bounded() {
+    let a = rewrite("me@one.test", "two.test").unwrap();
+    assert!(a.starts_with("srs0=") && a.ends_with("=one.test=me@two.test"));
+    assert_ne!(a, rewrite("me@one.test", "two.test").unwrap());
+    assert!(
+        rewrite("SRS0=abcd=tt=a.t=x@b.t", "two.test")
+            .unwrap()
+            .starts_with("srs1=")
+    );
+    assert!(
+        rewrite(&format!("{}@one.test", "x".repeat(64)), "two.test")
+            .unwrap()
+            .contains("=db=")
+    );
+}

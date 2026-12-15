@@ -64,6 +64,7 @@ fn mail_api(path: &str) -> bool {
             | "/api/password"
             | "/api/credentials"
     ) || path.starts_with("/api/credentials/")
+        || path.starts_with("/api/mail/")
 }
 fn mail_path(path: &str) -> bool {
     mail_api(path)

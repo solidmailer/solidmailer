@@ -306,17 +306,45 @@ pub async fn connection(
                     chrono::Utc::now().to_rfc2822()
                 );
                 let mut traced = trace.into_bytes();
-                traced.extend(raw);
-                let result = app
-                    .deliver_traced(
+                let result = async {
+                    let screening = if sender.is_none() {
+                        let conn = crate::screening::Connection {
+                            ip: wire.peer.ip(),
+                            helo: &greeting,
+                            hostname: &settings.hostname,
+                            sender: envelope.as_deref().unwrap_or_default(),
+                            recipients: &recipients,
+                            trace: identifier,
+                        };
+                        let decision = app.screen(&conn, &raw).await?;
+                        traced.extend_from_slice(decision.headers.as_bytes());
+                        traced.extend(crate::mail::without_headers(
+                            &raw,
+                            &[
+                                b"Authentication-Results",
+                                b"X-solidMailer-Scan",
+                                b"X-solidMailer-Score",
+                                b"X-Spam-Status",
+                                b"X-Spam-Flag",
+                            ],
+                        ));
+                        Some(decision)
+                    } else {
+                        traced.extend(raw);
+                        None
+                    };
+                    app.deliver_traced(
                         envelope.as_deref().unwrap_or_default(),
                         &recipients,
                         traced,
                         sender.as_ref().map(|principal| &principal.user),
                         false,
                         identifier,
+                        screening,
                     )
-                    .await;
+                    .await
+                }
+                .await;
                 match result {
                     Ok(_) => {
                         tracing::info!("SMTP message accepted into durable storage");
@@ -324,28 +352,36 @@ pub async fn connection(
                             .await?
                     }
                     Err(error) => {
-                        let response = match crate::core::classify_error(&error) {
-                            Some(CoreError::Forbidden) => {
-                                "550 5.7.1 Message sender is not authorized\r\n"
-                            }
-                            Some(CoreError::Quota) if error.is::<crate::storage::DiskReserve>() => {
-                                "452 4.3.1 Server storage temporarily unavailable\r\n"
-                            }
-                            Some(CoreError::Quota) => "452 4.2.2 Mailbox quota exceeded\r\n",
-                            Some(CoreError::RateLimited)
-                                if error.is::<crate::traffic::SendingLimit>() =>
-                            {
-                                "452 4.7.0 Hourly or daily sending limit reached\r\n"
-                            }
-                            Some(CoreError::Invalid(_)) => {
-                                "554 5.6.0 Message format or size is invalid\r\n"
-                            }
-                            Some(CoreError::NotFound) => {
-                                "550 5.1.1 Recipient is no longer available\r\n"
-                            }
-                            _ => {
-                                tracing::error!(error=%error,"SMTP durable delivery failed");
-                                "451 4.3.0 Temporary storage failure; retry later\r\n"
+                        let response = if let Some(r) =
+                            error.downcast_ref::<crate::screening::Rejection>()
+                        {
+                            r.0
+                        } else {
+                            match crate::core::classify_error(&error) {
+                                Some(CoreError::Forbidden) => {
+                                    "550 5.7.1 Message sender is not authorized\r\n"
+                                }
+                                Some(CoreError::Quota)
+                                    if error.is::<crate::storage::DiskReserve>() =>
+                                {
+                                    "452 4.3.1 Server storage temporarily unavailable\r\n"
+                                }
+                                Some(CoreError::Quota) => "452 4.2.2 Mailbox quota exceeded\r\n",
+                                Some(CoreError::RateLimited)
+                                    if error.is::<crate::traffic::SendingLimit>() =>
+                                {
+                                    "452 4.7.0 Hourly or daily sending limit reached\r\n"
+                                }
+                                Some(CoreError::Invalid(_)) => {
+                                    "554 5.6.0 Message format or size is invalid\r\n"
+                                }
+                                Some(CoreError::NotFound) => {
+                                    "550 5.1.1 Recipient is no longer available\r\n"
+                                }
+                                _ => {
+                                    tracing::error!(error=%error,"SMTP durable delivery failed");
+                                    "451 4.3.0 Temporary storage failure; retry later\r\n"
+                                }
                             }
                         };
                         crate::traffic::Event {

@@ -1,0 +1,214 @@
+//! Incoming SMTP checks operate on the original wire image. Only the local
+//! verdict controls routing. Never use a sender's X-Spam or Authentication-Results.
+mod checks;
+mod quarantine;
+use crate::{
+    config,
+    core::{App, CoreError, invalid},
+    directory,
+    management::lock_admin,
+    model::User,
+    traffic::Event,
+};
+use anyhow::{Result, ensure};
+pub(crate) use checks::{Connection, Decision, Rejection};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+type Tx<'a> = Transaction<'a, Postgres>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub dmarc: String,
+    pub reject_spf: bool,
+    pub reject_dkim: bool,
+    pub rspamd: bool,
+    pub rspamd_port: i32,
+    pub antivirus: bool,
+    pub defer_on_error: bool,
+    pub junk_score: f32,
+    pub hold_score: f32,
+    pub reject_score: f32,
+    pub retention_days: i32,
+    pub allow_list: Vec<String>,
+    pub block_list: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preferences {
+    pub allow_list: Vec<String>,
+    pub block_list: Vec<String>,
+    pub junk_score: Option<f32>,
+}
+fn normalize(allow: &mut Vec<String>, block: &mut Vec<String>) -> Result<()> {
+    for values in [&mut *allow, &mut *block] {
+        ensure!(
+            values.len() <= 500,
+            invalid("Use at most 500 entries per list")
+        );
+        for value in values.iter_mut() {
+            *value = if value.contains('@') {
+                config::email(value)
+            } else {
+                config::domain(value)
+            }
+            .map_err(invalid)?;
+        }
+        values.sort();
+        values.dedup();
+    }
+    ensure!(
+        !allow.iter().any(|a| block.contains(a)),
+        invalid("Remove duplicate entries across lists")
+    );
+    Ok(())
+}
+fn listed(list: &[String], sender: &str) -> bool {
+    list.iter().any(|item| {
+        item.eq_ignore_ascii_case(sender) || item.eq_ignore_ascii_case(directory::host(sender))
+    })
+}
+impl App {
+    async fn screening_policy(&self) -> Result<Settings> {
+        Ok(sqlx::query_as("SELECT * FROM screening WHERE singleton")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+    pub async fn spam_settings(&self, actor: &User) -> Result<Settings> {
+        self.require_admin(actor).await?;
+        self.screening_policy().await
+    }
+    pub async fn set_spam_settings(&self, actor: &User, mut s: Settings) -> Result<()> {
+        ensure!(
+            matches!(s.dmarc.as_str(), "enforce" | "monitor")
+                && (1024..=65535).contains(&s.rspamd_port)
+                && (1..=90).contains(&s.retention_days)
+                && s.junk_score > 0.
+                && s.junk_score <= s.hold_score
+                && s.hold_score <= s.reject_score
+                && s.reject_score <= 1000.,
+            invalid("Check thresholds, port and retention")
+        );
+        normalize(&mut s.allow_list, &mut s.block_list)?;
+        let mut tx = self.pool.begin().await?;
+        lock_admin(&mut tx, actor).await?;
+        sqlx::query("UPDATE screening SET dmarc=$1,reject_spf=$2,reject_dkim=$3,rspamd=$4,rspamd_port=$5,
+        antivirus=$6,defer_on_error=$7,junk_score=$8,hold_score=$9,reject_score=$10,retention_days=$11,allow_list=$12,block_list=$13")
+        .bind(s.dmarc).bind(s.reject_spf).bind(s.reject_dkim).bind(s.rspamd).bind(s.rspamd_port)
+        .bind(s.antivirus).bind(s.defer_on_error).bind(s.junk_score).bind(s.hold_score).bind(s.reject_score)
+        .bind(s.retention_days).bind(s.allow_list).bind(s.block_list).execute(&mut *tx).await?;
+        directory::audit(&mut tx, actor, "spam.updated", "").await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn spam_preferences(&self, actor: &User) -> Result<Preferences> {
+        Ok(
+            sqlx::query_as("SELECT * FROM spam_preferences WHERE owner_id=$1")
+                .bind(actor.id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or_default(),
+        )
+    }
+    pub async fn set_spam_preferences(&self, actor: &User, mut p: Preferences) -> Result<()> {
+        normalize(&mut p.allow_list, &mut p.block_list)?;
+        ensure!(
+            p.junk_score.is_none_or(|n| (1.0..=1000.0).contains(&n)),
+            invalid("Choose a score between 1 and 1000")
+        );
+        sqlx::query("INSERT INTO spam_preferences(owner_id,allow_list,block_list,junk_score) VALUES($1,$2,$3,$4)
+        ON CONFLICT(owner_id) DO UPDATE SET allow_list=$2,block_list=$3,junk_score=$4")
+        .bind(actor.id).bind(p.allow_list).bind(p.block_list).bind(p.junk_score).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Report from a message owned by this user. Keep feedback local to this
+    /// mailbox so an individual user cannot train a server-wide classifier.
+    pub async fn report_spam(&self, actor: &User, id: Uuid, spam: bool) -> Result<()> {
+        let msg = self.message(actor.id, id).await?;
+        let from = config::email(&msg.from_address).map_err(invalid)?;
+        let mut tx = self.pool.begin().await?;
+        crate::core::lock_owner(&mut tx, actor.id).await?;
+        sqlx::query(
+            "INSERT INTO spam_reports(owner_id,message,sender,spam) VALUES($1,$2,$3,$4)
+          ON CONFLICT(owner_id,message) DO UPDATE SET spam=$4,created_at=now()",
+        )
+        .bind(actor.id)
+        .bind(id)
+        .bind(&from)
+        .bind(spam)
+        .execute(&mut *tx)
+        .await?;
+        Event {
+            trace: Uuid::new_v4(),
+            message_id: &msg.message_id,
+            from: &from,
+            recipients: std::slice::from_ref(&actor.email),
+            outgoing: false,
+            status: if spam { "reported" } else { "released" },
+            detail: if spam {
+                "Reported spam"
+            } else {
+                "Marked as legitimate"
+            },
+        }
+        .record(&mut tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn spam_reports(&self, actor: &User) -> Result<Vec<Value>> {
+        self.require_admin(actor).await?;
+        Ok(sqlx::query_scalar(
+            "SELECT jsonb_build_object('sender',sender,'spam',count(*) FILTER(WHERE spam),
+          'legitimate',count(*) FILTER(WHERE NOT spam),'latest',max(created_at)) FROM spam_reports
+          GROUP BY sender ORDER BY max(created_at) DESC LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+    pub(crate) async fn trim_spam(&self) -> Result<()> {
+        sqlx::query("DELETE FROM quarantine USING screening WHERE created_at<now()-retention_days*interval '1 day'").execute(&self.pool).await?;
+        sqlx::query("DELETE FROM spam_reports WHERE created_at<now()-interval '90 days'")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+pub(crate) async fn is_junk(
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    from: &str,
+    decision: &Decision,
+) -> Result<bool> {
+    let p: Preferences = sqlx::query_as("SELECT * FROM spam_preferences WHERE owner_id=$1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or_default();
+    if listed(&p.block_list, from) {
+        return Ok(true);
+    }
+    if decision.aligned && listed(&p.allow_list, from) {
+        return Ok(false);
+    }
+    let prior: Option<bool> = sqlx::query_scalar(
+        "SELECT spam FROM spam_reports WHERE owner_id=$1 AND sender=lower($2)
+      AND created_at>=now()-interval '90 days' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(from)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if prior == Some(true) {
+        return Ok(true);
+    }
+    if decision.aligned && prior == Some(false) {
+        return Ok(false);
+    }
+    Ok(!decision.allowed
+        && (decision.junk || decision.score >= p.junk_score.unwrap_or(decision.threshold)))
+}

@@ -57,7 +57,7 @@ pub(crate) fn host(address: &str) -> &str {
 }
 pub(crate) async fn vacant(tx: &mut Tx<'_>, address: &str) -> Result<()> {
     ensure!(
-        !address.starts_with("srs0="),
+        !address.starts_with("srs0=") && !address.starts_with("srs1="),
         CoreError::Invalid("Reserved return address".into())
     );
     ensure!(

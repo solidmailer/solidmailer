@@ -25,14 +25,14 @@ ed25519-dalek = "3"
 flate2 = "1"
 futures = "0.3"
 hex = "0.4"
-hickory-resolver = "0.26.4"
+hickory-resolver = { version = "0.26.4", features = ["dnssec-aws-lc-rs"] }
 hmac = "0.12"
 http = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio", "service"] }
 idna = "1"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
-mail-auth = { version = "0.17.1", default-features = false, features = ["aws-lc-rs", "dns-hickory", "webpki-roots"] }
+mail-auth = { version = "0.17.1", default-features = false, features = ["arc", "aws-lc-rs", "dns-hickory", "webpki-roots"] }
 mail-builder = "0.4"
 mailrs-sieve-core = "0.3.0"
 mail-parser = { version = "1.0.4", features = ["serde", "full_encoding"] }

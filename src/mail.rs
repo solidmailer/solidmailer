@@ -317,7 +317,7 @@ pub fn with_primary_sender(raw: &[u8], address: &str) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn without_headers(raw: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn without_headers(raw: &[u8], fields: &[&[u8]]) -> Vec<u8> {
     let mut output = Vec::with_capacity(raw.len());
     let mut position = 0;
     let mut skip = false;

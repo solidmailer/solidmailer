@@ -255,6 +255,9 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.collect_blobs().await?;
             app.trim_tracking().await?;
+            app.trim_spam().await?;
+            sqlx::query("DELETE FROM dkim_rotation WHERE retire_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM aggregate_reports WHERE received_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.server_alerts().await?;
             Ok::<_,anyhow::Error>(())
         }.await;
