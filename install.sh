@@ -348,13 +348,27 @@ esac
 [ -x "$sm_pg_bin/psql" ] || fail 'PostgreSQL 19 client is unavailable in the configured repositories'
 "$sm_pg_bin/psql" --version | python3 -I -c 'import re,sys; assert re.search(r"\b19\.",sys.stdin.read()),"PostgreSQL 19 is required"'
 
+# A failed download during an apk transaction can leave Rspamd in /etc/apk/world
+# and force the next install to retry it even with --without-rspamd. Check local
+# mirrors separately because apk only pre-downloads network packages.
+install_alpine_rspamd() {
+    mkdir "$sm_tmp/apk" || return 1
+    apk fetch --cache-dir "$sm_tmp/apk" --simulate --recursive --url rspamd rspamd-openrc > "$sm_tmp/rspamd.urls" || return 1
+    while IFS= read -r sm_source; do
+        case "$sm_source" in
+            /*|file:///*) [ -r "${sm_source#file://}" ] || return 1 ;;
+        esac
+    done < "$sm_tmp/rspamd.urls"
+    apk add --cache-dir "$sm_tmp/apk" --cache-predownload rspamd rspamd-openrc
+}
+
 # Use distribution packages only. Never replace an existing scanner's files.
 if [ "$sm_rspamd" = yes ]; then
     if ! command -v rspamd >/dev/null 2>&1; then
         case "$sm_family" in
             apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rspamd ;;
             rpm|fedora) dnf install -y rspamd ;;
-            alpine) apk add --no-cache rspamd rspamd-openrc ;;
+            alpine) install_alpine_rspamd ;;
             arch) pacman -S --needed --noconfirm rspamd ;;
             suse) zypper --non-interactive install rspamd ;;
         esac || fail 'Could not install Rspamd. Check your package repositories or retry with --without-rspamd.'
