@@ -138,7 +138,7 @@ impl Default for Config {
             allow_insecure_auth_on_loopback: false,
             outbound_require_tls: false,
             outbound_ipv6: false,
-            setup_rspamd: false,
+            setup_rspamd: true,
             outbound_relay: None,
         }
     }

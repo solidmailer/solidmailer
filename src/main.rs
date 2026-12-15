@@ -37,8 +37,9 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8080")]
         http_bind: std::net::SocketAddr,
+        /// Disable local Rspamd scanning at first setup.
         #[arg(long)]
-        with_rspamd: bool,
+        without_rspamd: bool,
     },
     /// Validate configuration and database connectivity.
     Check,
@@ -647,7 +648,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
         Command::Init {
             data_dir,
             http_bind,
-            with_rspamd,
+            without_rspamd,
         } => {
             let database_url = std::env::var("SOLIDMAILER_DATABASE_URL")
                 .context("Set SOLIDMAILER_DATABASE_URL before creating the configuration")?;
@@ -655,7 +656,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
                 database_url,
                 data_dir,
                 http_bind,
-                setup_rspamd: with_rspamd,
+                setup_rspamd: !without_rspamd,
                 ..Config::default()
             };
             config.validate()?;

@@ -8,6 +8,35 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn init_enables_rspamd_at_setup_unless_explicitly_skipped() {
+    use solidmailer::config::Config;
+    use std::sync::Arc;
+
+    assert!(Config::default().setup_rspamd);
+    for enabled in [true, false] {
+        let mut f = Fixture::new().await;
+        let config_path = f.app.config.data_dir.join("init.toml");
+        let mut init = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"));
+        init.arg("--config")
+            .arg(&config_path)
+            .arg("init")
+            .env("SOLIDMAILER_DATABASE_URL", &f.app.config.database_url);
+        if !enabled {
+            init.arg("--without-rspamd");
+        }
+        assert!(init.status().await.unwrap().success());
+        let config = Config::load(&config_path).unwrap();
+        assert_eq!(config.setup_rspamd, enabled);
+        Arc::get_mut(&mut f.app).unwrap().config.setup_rspamd = config.setup_rspamd;
+        f.admin().await;
+        let policy = f.app.spam_settings(&f.operator().await).await.unwrap();
+        assert_eq!(policy.rspamd, enabled);
+        f.close().await;
+    }
+}
+
 async fn inbound(f: &Fixture, subject: &str) -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut stream = BufReader::new(TcpStream::connect(l.local_addr().unwrap()).await.unwrap());

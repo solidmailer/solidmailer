@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.0
+# Operating solidMailer 0.2.1
 
 Start with **Overview** for the setup checklist, resource use and the previous
 24 hourly buckets. The main service runs the mail protocols, both browser
@@ -13,9 +13,14 @@ enable rejection for SPF and DKIM failures. Assess forwarded mail before
 turning on independent rejection. Authenticated submission and local test
 traffic follow separate paths.
 
-Use `--with-rspamd` with the [installer](INSTALL.md) for a local Rspamd worker.
-For an existing scanner, confirm it is serving HTTP on loopback, then use
-**Spam → Local Rspamd** or run the commands below.
+The [installer](INSTALL.md) installs and enables local Rspamd scanning by
+default. Pass `--without-rspamd` to skip it. The CLI command `solidmailer init`
+accepts the same flag when generating configuration. Manual installs must
+provision Rspamd separately.
+
+Updating an existing server preserves its settings. To enable scanning later,
+install Rspamd and confirm its normal worker serves HTTP on `127.0.0.1:11333`.
+Then use **Spam → Local Rspamd** or run the commands below.
 
 ```sh
 sudo solidmailer spam rspamd true --port 11333
@@ -113,7 +118,8 @@ sudo solidmailer restart
 
 ## Move data
 
-Version 0.2.0 requires a fresh generation 6 database. Keep the source
+Versions 0.2.0 and 0.2.1 share database generation 6. For a migration from
+v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A
 generation 5 dump needs a compatible generation 5 server to read it.

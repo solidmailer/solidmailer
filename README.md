@@ -3,24 +3,26 @@
 An open-source Rust mail and collaboration server, with PostgreSQL storage, an
 operator CLI, an administration panel and integrated webmail.
 
-Version 0.2.0 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
+Version 0.2.1 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
 It includes browser mail, contacts, calendars, files and a separate administration panel.
 Exchange is excluded from this release.
 
 ## Install on a fresh VPS
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.0/install.sh
-sudo sh install.sh --version 0.2.0
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.1/install.sh
+sudo sh install.sh --version 0.2.1
 ```
 
-Open `https://YOUR_VPS_IP:8443/setup`. Check the certificate fingerprint and use
-the one-time token printed at installation. [Supported distributions and setup](docs/INSTALL.md)
-cover PostgreSQL 19, optional Rspamd and automatic TLS.
+Fresh installs include PostgreSQL 19 and local Rspamd spam filtering. To skip
+Rspamd, add `--without-rspamd` to the second command.
 
-**Fresh database required.** Version 0.2.0 uses database generation 6. The CLI
-refuses an in-place update from generation 5. Keep an existing server on a
-compatible version and see the [migration guide](docs/OPERATIONS.md#move-data).
+Open `https://YOUR_VPS_IP:8443/setup`. Check the certificate fingerprint and use
+the one-time token printed at installation. See [supported distributions and setup](docs/INSTALL.md).
+
+**Already running v0.2.0?** Run `sudo solidmailer update`. This preserves
+your scanner settings. Version 0.1.0 uses an older database generation and
+requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 The `solidmailer` binary provides both the server and its management CLI. The web
 panel calls the same Rust management core used by the CLI. The installer uses a

@@ -189,6 +189,8 @@ impl Fixture {
             database_url: parsed.to_string(),
             data_dir: directory.path().to_path_buf(),
             database_connections: 4,
+            // The isolated database fixture has no local Rspamd service.
+            setup_rspamd: false,
             ..Config::default()
         };
         let app = App::open(config).await.unwrap();

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.1 · 2026-12-15
+
+- Fresh installs include local Rspamd scanning by default. Omit the old
+  `--with-rspamd` flag from install scripts. Use `--without-rspamd` with
+  `install.sh` or `solidmailer init` to skip scanning.
+- Updating from v0.2.0 keeps database generation 6, installed packages and
+  existing spam settings unchanged.
+
 ## v0.2.0 · 2026-12-15
 
 **Fresh installation required.** This release uses generation 6. Keep existing

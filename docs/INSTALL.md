@@ -14,22 +14,24 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-**Version 0.2.0 needs a fresh database.** The previous release uses generation
-5. Existing installations must keep their compatible binary and database
-together. Plan a separate destination for [importing data](OPERATIONS.md#move-data).
+On v0.2.0, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.0/install.sh
-sudo sh install.sh --version 0.2.0
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.1/install.sh
+sudo sh install.sh --version 0.2.1
 ```
 
-For the smallest installation, use the commands above. To install and enable
-a local Rspamd scanner, append `--with-rspamd` to the second command. Your
-distribution needs an Rspamd package. The installer leaves existing scanner
-configuration unchanged. It waits up to ten minutes for `127.0.0.1:11333`
-before creating the mail database. On a slow first start, Rspamd may still
-be compiling rules while the service manager shows it as active. See
-[mail filtering](OPERATIONS.md#incoming-mail).
+Fresh installations include **Rspamd**. The installer uses your distribution's
+package and configures one local scanning worker. If Rspamd is already installed,
+it keeps the existing configuration. The scanner must answer on `127.0.0.1:11333`.
+The installer waits up to ten minutes for the first startup before creating the
+mail database. The web setup wizard enables scanning when you finish setup.
+
+For a smaller installation or if your repositories lack Rspamd, use
+`sudo sh install.sh --version 0.2.1 --without-rspamd` as the second command.
+This skips the scanner entirely and leaves built-in mail authentication enabled.
+See [mail filtering](OPERATIONS.md#incoming-mail).
 
 Use `--no-start` to configure the installed service before starting it. To use
 an existing PostgreSQL 19 instance, create an empty database and a dedicated
@@ -137,5 +139,6 @@ It backs up the database and configuration before switching the installed binary
 Use `sudo solidmailer rollback` to return to the previous compatible binary.
 The CLI checks CPU architecture, signatures and database compatibility before
 switching versions. Rollback also requires a matching database generation.
-Previous generation 5 installations cannot switch to 0.2.0 through this
-command. Keep a private backup off the VPS. See [backup and recovery](BACKUPS.md).
+Updates from v0.2.0 preserve scanner settings and leave OS packages unchanged.
+Generation 5 installations cannot switch to generation 6 through this command.
+Keep a private backup off the VPS. See [backup and recovery](BACKUPS.md).

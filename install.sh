@@ -10,7 +10,7 @@ sm_version=latest
 sm_bundle=
 sm_database_file=
 sm_start=yes
-sm_rspamd=no
+sm_rspamd=yes
 sm_root=/opt/solidmailer
 sm_tmp=
 sm_stage=
@@ -19,17 +19,17 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [--version 0.2.0] [--database-url-file /private/file]
-                     [--release-dir /path/to/signed/release] [--no-start] [--with-rspamd]
+Usage: sh install.sh [--version 0.2.1] [--database-url-file /private/file]
+                     [--release-dir /path/to/signed/release] [--no-start] [--without-rspamd]
 
-Installs a verified release, PostgreSQL 19, a private service account, and a
-systemd/OpenRC service. Complete identity, domains, administrator and TLS setup
-in the web panel using the one-time token printed after installation.
+Installs a verified release, PostgreSQL 19, local Rspamd scanning, a private
+service account and a systemd/OpenRC service. Complete setup in the web panel
+using the one-time token printed after installation.
 
 --database-url-file  Use an existing PostgreSQL 19 database instead of creating one.
 --release-dir        Use locally supplied signed release assets (offline assets).
---with-rspamd        Install the distribution Rspamd package and enable local scanning.
---no-start           Install the service without starting it.
+--without-rspamd     Skip Rspamd installation and leave local scanning disabled.
+--no-start           Install solidMailer without starting its service.
 HELP
 }
 while [ "$#" -gt 0 ]; do
@@ -38,7 +38,7 @@ while [ "$#" -gt 0 ]; do
         --database-url-file) [ "$#" -ge 2 ] || fail 'Missing database URL file'; sm_database_file=$2; shift 2 ;;
         --release-dir) [ "$#" -ge 2 ] || fail 'Missing signed release directory'; sm_bundle=$2; shift 2 ;;
         --no-start) sm_start=no; shift ;;
-        --with-rspamd) sm_rspamd=yes; shift ;;
+        --without-rspamd) sm_rspamd=no; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1" ;;
     esac
@@ -254,6 +254,8 @@ install -m 644 "$sm_tmp/manifest.json" "$sm_stage/manifest.json"
 install -m 644 "$sm_tmp/manifest.json.sig" "$sm_stage/manifest.json.sig"
 chmod 755 "$sm_stage/solidmailer" "$sm_stage"
 [ "$("$sm_stage/solidmailer" --version)" = "solidmailer $sm_version" ] || fail 'Release binary version mismatch'
+"$sm_stage/solidmailer" init --help | grep -q -- '--without-rspamd' ||
+    fail 'This release needs its matching install.sh. Download it from the same GitHub release.'
 
 # Install a PostgreSQL client on every host and a server only for a local database.
 case "$sm_family" in
@@ -355,7 +357,7 @@ if [ "$sm_rspamd" = yes ]; then
             alpine) apk add --no-cache rspamd rspamd-openrc ;;
             arch) pacman -S --needed --noconfirm rspamd ;;
             suse) zypper --non-interactive install rspamd ;;
-        esac
+        esac || fail 'Could not install Rspamd. Check your package repositories or retry with --without-rspamd.'
         [ -d /etc/rspamd/override.d ] || install -d -m 755 /etc/rspamd/override.d
         sm_worker=/etc/rspamd/override.d/worker-normal.inc
         if [ ! -e "$sm_worker" ] && [ ! -L "$sm_worker" ]; then
@@ -377,9 +379,9 @@ if [ "$sm_rspamd" = yes ]; then
     sm_wait_end=$(($(date +%s) + 600))
     until curl -fs --noproxy '*' --connect-timeout 2 --max-time 4 \
         http://127.0.0.1:11333/ping >/dev/null; do
-        [ "$(date +%s)" -lt "$sm_wait_end" ] || fail 'Rspamd did not become ready on 127.0.0.1:11333. Check its service log and retry.'
+        [ "$(date +%s)" -lt "$sm_wait_end" ] || fail 'Rspamd did not become ready on 127.0.0.1:11333. Check its service log or retry with --without-rspamd.'
         if [ "$sm_manager" = systemd ] && systemctl is-failed --quiet rspamd.service; then
-            fail 'Rspamd failed to start. Check its service log and retry.'
+            fail 'Rspamd failed to start. Check its service log or retry with --without-rspamd.'
         fi
         sleep 2
     done
@@ -434,7 +436,7 @@ install -d -o solidmailer -g solidmailer -m 700 /var/lib/solidmailer
 mv -- "$sm_stage" "$sm_root/releases/v$sm_version"
 sm_stage=
 set -- init
-if [ "$sm_rspamd" = yes ]; then set -- "$@" --with-rspamd; fi
+if [ "$sm_rspamd" = no ]; then set -- "$@" --without-rspamd; fi
 SOLIDMAILER_DATABASE_URL="$sm_database_url" "$sm_root/releases/v$sm_version/solidmailer" "$@"
 chown root:solidmailer /etc/solidmailer/config.toml
 chmod 640 /etc/solidmailer/config.toml
