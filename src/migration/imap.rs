@@ -236,3 +236,64 @@ impl App {
         job.finish(result).await
     }
 }
+
+#[tokio::test]
+async fn read_only_source_preserves_literal_and_disallows_oversize() {
+    let (socket, other) = tokio::io::duplex(8192);
+    let peer = tokio::spawn(async move {
+        let mut peer = BufReader::new(other);
+        peer.get_mut().write_all(b"* OK source\r\n").await.unwrap();
+        for (command, response) in [
+            ("S1 LOGIN \"fixture\" \"test\"\r\n", "S1 OK done\r\n"),
+            (
+                "S2 EXAMINE \"INBOX\"\r\n",
+                "* OK [UIDVALIDITY 417] valid\r\nS2 OK done\r\n",
+            ),
+            (
+                "S3 UID SEARCH UID 7:*\r\n",
+                "* SEARCH 7 11\r\nS3 OK done\r\n",
+            ),
+            (
+                "S4 UID FETCH 7 (UID FLAGS INTERNALDATE BODY.PEEK[])\r\n",
+                "* 1 FETCH (UID 7 FLAGS (\\Seen) BODY[] {8}\r\na\r\nb\r\ncd)\r\nS4 OK done\r\n",
+            ),
+            (
+                "S5 UID FETCH 11 BODY.PEEK[]\r\n",
+                "* 2 FETCH (UID 11 BODY[] {1000000000}\r\n",
+            ),
+        ] {
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(line, command);
+            peer.get_mut().write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let mut client = Client {
+        reader: BufReader::new(socket),
+        counter: 0,
+        limit: 10,
+    };
+    let source = ImapSource {
+        host: "mail.example.test".into(),
+        port: 993,
+        username: "fixture".into(),
+        password: zeroize::Zeroizing::new("test".into()),
+        folder: "INBOX".into(),
+    };
+    assert_eq!(client.select(&source).await.unwrap(), 417);
+    assert_eq!(
+        client.command("UID SEARCH UID 7:*").await.unwrap().0,
+        vec!["* SEARCH 7 11"]
+    );
+    assert_eq!(
+        client
+            .command("UID FETCH 7 (UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await
+            .unwrap()
+            .1
+            .unwrap(),
+        b"a\r\nb\r\ncd"
+    );
+    assert!(client.command("UID FETCH 11 BODY.PEEK[]").await.is_err());
+    peer.await.unwrap();
+}

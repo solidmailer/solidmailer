@@ -12,6 +12,7 @@ pub struct Report {
     pub mailboxes: u64,
     pub uid_validity: u32,
     pub held_deliveries: u64,
+    pub held_schedules: u64,
     pub revoked_sessions: u64,
 }
 
@@ -93,17 +94,26 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         .rows_affected();
     sqlx::raw_sql(
         "DELETE FROM console_sessions; DELETE FROM console_factors WHERE pending_until IS NOT NULL; DELETE FROM console_recovery; DELETE FROM browser_access_sessions;
-         UPDATE browser_access SET version=gen_random_uuid();",
+         DELETE FROM mail_factors WHERE pending_until IS NOT NULL;
+         UPDATE browser_access SET version=gen_random_uuid();
+         UPDATE snapshot_jobs SET status='failed',finished_at=now(),message='Interrupted by recovery'
+            WHERE status IN ('pending','running');
+         UPDATE imports SET status='failed',updated_at=now() WHERE status='running';
+         UPDATE notifications SET external_status='held' WHERE external_status='pending';",
     )
     .execute(&mut *tx)
     .await?;
     sqlx::raw_sql("DELETE FROM sync_states; DELETE FROM exchange_devices;")
         .execute(&mut *tx)
         .await?;
+    // A snapshot predates everything already sent from the original instance.
+    // Preserve each draft and require an explicit cancellation and reschedule.
+    let held_schedules=sqlx::query("UPDATE scheduled_mail SET failure='Restored draft. Cancel and reschedule to send.' WHERE failure IS NULL")
+        .execute(&mut *tx).await?.rows_affected();
     let held_deliveries = sqlx::query("UPDATE queue SET recovery_hold=true,lease_until=NULL,lease_token=NULL WHERE status='pending' OR notification_pending")
         .execute(&mut *tx).await?.rows_affected();
     sqlx::query("INSERT INTO audit_log(action,target) VALUES('backup.recovery',$1)")
-        .bind(serde_json::json!({"accounts":accounts,"mailboxes":mailboxes,"uidValidity":uid_validity,"heldDeliveries":held_deliveries}).to_string())
+        .bind(serde_json::json!({"accounts":accounts,"mailboxes":mailboxes,"uidValidity":uid_validity,"heldDeliveries":held_deliveries,"heldSchedules":held_schedules}).to_string())
         .execute(&mut *tx).await?;
     tx.commit().await?;
     // Let this wall-clock second pass before releasing the exclusive lease, so
@@ -118,6 +128,7 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         mailboxes,
         uid_validity,
         held_deliveries,
+        held_schedules,
         revoked_sessions,
     })
 }

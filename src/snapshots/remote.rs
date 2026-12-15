@@ -194,6 +194,9 @@ impl<'a> Object<'a> {
 }
 pub(super) async fn upload(s: &Storage, id: Uuid, path: &Path) -> Result<()> {
     let object = Object::new(s, id).await?;
+    transfer(&object, path).await
+}
+async fn transfer(object: &Object<'_>, path: &Path) -> Result<()> {
     let mut file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len();
     let mut hash = Sha256::new();
@@ -263,9 +266,85 @@ fn s3_request_construction() {
     assert_eq!(req.url().query(), Some("partNumber=1&uploadId=foo%2Bbar"));
     assert_eq!(encode("a/b+c="), "a%2Fb%2Bc%3D");
     assert!(
-        req.headers()["authorization"]
-            .to_str()
-            .unwrap()
-            .contains("/auto/s3/aws4_request")
+        req.headers()["authorization"].to_str().unwrap().ends_with(
+            "Signature=e22d324dc461d8cf84f879cd596c7d299bf375d3b96232c61adf0575c323e982"
+        )
     );
+}
+
+#[tokio::test]
+async fn multipart_round_trip_and_corrupt_readback() {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Uri},
+        routing::any,
+    };
+    type Data = Arc<tokio::sync::Mutex<Vec<u8>>>;
+    async fn respond(
+        State(state): State<Data>,
+        headers: HeaderMap,
+        uri: Uri,
+        method: Method,
+        bytes: Bytes,
+    ) -> (HeaderMap, Vec<u8>) {
+        assert!(headers.contains_key("x-amz-date"));
+        assert_eq!(
+            headers["x-amz-content-sha256"],
+            hex::encode(Sha256::digest(&bytes))
+        );
+        let mut out = HeaderMap::new();
+        let mut data = state.lock().await;
+        let response=match (method.as_str(),uri.query().unwrap_or("")){
+        ("POST","uploads=")=>b"<InitiateMultipartUploadResult><UploadId>id/2=</UploadId></InitiateMultipartUploadResult>".to_vec(),
+        ("PUT",q) if q.ends_with("&uploadId=id%2F2%3D")=>{
+            data.extend_from_slice(&bytes);
+            out.insert("etag","\"part\"".parse().unwrap());vec![]
+        }
+        ("POST","uploadId=id%2F2%3D")=>{
+            assert!(String::from_utf8_lossy(&bytes).contains("<PartNumber>2</PartNumber>"));
+            b"<CompleteMultipartUploadResult/>".to_vec()
+        }
+        ("PUT","")=>{*data=bytes.to_vec();data[0]^=1;vec![]}
+        ("GET","")=>data.clone(),
+        _=>panic!("Unexpected storage request")
+     };
+        (out, response)
+    }
+    let data: Data = Arc::default();
+    let router = Router::new()
+        .route("/backup", any(respond))
+        .layer(axum::extract::DefaultBodyLimit::max(9 * 1024 * 1024))
+        .with_state(data.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/backup", listener.local_addr().unwrap())).unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let storage = Storage {
+        region: "auto".into(),
+        bucket: "test-bucket".into(),
+        endpoint: "https://objects.example.test".into(),
+        access_key: "KEY".into(),
+        secret: "token".into(),
+    };
+    let obj = Object {
+        client: Client::builder().no_proxy().build().unwrap(),
+        storage: &storage,
+        url,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("archive");
+    let len = 8 * 1024 * 1024 + 100;
+    fs::write(&file, vec![42u8; len]).unwrap();
+    transfer(&obj, &file).await.unwrap();
+    assert_eq!(data.lock().await.len(), len);
+    fs::write(&file, b"smaller").unwrap();
+    assert!(
+        transfer(&obj, &file)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("did not verify")
+    );
+    task.abort();
 }

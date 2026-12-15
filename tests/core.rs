@@ -4332,6 +4332,8 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         .await
         .unwrap();
     assert_eq!(source_uid, target_uid);
+    sqlx::query("INSERT INTO scheduled_mail(id,owner_id,message_id,blob,identity_id,due,retry_at) SELECT gen_random_uuid(),owner_id,id,blob_id,'draft-test',now(),now() FROM messages WHERE id=$1")
+        .bind(id).execute(&fixture.app.pool).await.unwrap();
     let browser_session = fixture.app.create_session(admin.id).await.unwrap();
     let pending = Uuid::new_v4();
     let failed = Uuid::new_v4();
@@ -4550,12 +4552,14 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     let report: serde_json::Value = serde_json::from_slice(&completed.stdout).unwrap();
     assert_eq!(report["accounts"], 1);
     assert_eq!(report["held_deliveries"], 2);
+    assert_eq!(report["held_schedules"], 1);
     assert_eq!(report["revoked_sessions"], 1);
     assert_eq!(
         report["uid_validity"],
         validity_floor + report["mailboxes"].as_u64().unwrap() as u32
     );
     let restored_app = App::open(restored_config.clone()).await.unwrap();
+    assert!(!restored_app.deliver_due().await.unwrap());
     let recovered_user = solidmailer::db::user(&restored_app.pool, admin.id)
         .await
         .unwrap()

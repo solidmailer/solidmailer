@@ -244,6 +244,22 @@ impl App {
         if settings.tls_status == "error" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM host_certificates WHERE status='error' OR expires_at<now()+interval '10 days')").fetch_one(&self.pool).await? {
             self.alert(None,"Certificate error","Automatic certificate issuance failed. Review the TLS status in the administration panel.").await?;
         }
+        let probe: bool=sqlx::query_scalar("SELECT ('services'=ANY(categories)) AND (rspamd OR antivirus OR heartbeat) FROM operations,screening")
+            .fetch_one(&self.pool).await?;
+        if probe {
+            let status = self.sample().await?;
+            if status["rspamd"] == false
+                || status["clamav"] == false
+                || status["details"]["heartbeat_ok"] == false
+            {
+                self.alert(
+                    None,
+                    "Service unavailable",
+                    "A scanner or heartbeat check failed. Review Monitoring.",
+                )
+                .await?;
+            }
+        }
         let usage = rustix::fs::statvfs(&self.config.data_dir)?;
         let low_disk = usage.f_blocks > 0 && usage.f_bavail <= usage.f_blocks / 10;
         let high_quota: bool = sqlx::query_scalar(

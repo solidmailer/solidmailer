@@ -230,7 +230,8 @@ impl App {
                 ensure!(same, invalid("Enter a provider URL"));
             }
         }
-        sqlx::query("UPDATE operations SET email=$1,provider=$2,heartbeat=$3,categories=$4")
+        sqlx::query("UPDATE operations SET email=$1,provider=$2,heartbeat=$3,categories=$4,
+            heartbeat_at=CASE WHEN $3 THEN heartbeat_at END,heartbeat_ok=CASE WHEN $3 THEN heartbeat_ok END")
             .bind(input.email)
             .bind(input.provider)
             .bind(input.heartbeat)
@@ -255,6 +256,18 @@ impl App {
         self.notice(&mut tx,&to,"solidMailer delivery check","An administrator requested this delivery check. Review the message headers to confirm authentication.",false).await?;
         directory::audit(&mut tx, actor, "delivery.test", &to).await?;
         tx.commit().await?;
+        Ok(())
+    }
+    pub(crate) async fn release_notifications(&self) -> Result<()> {
+        let due=sqlx::query("UPDATE operations SET checked_release_at=now() WHERE 'updates'=ANY(categories)
+            AND (SELECT configured FROM settings) AND (checked_release_at IS NULL OR checked_release_at<now()-interval '24 hours')")
+            .execute(&self.pool).await?.rows_affected()>0;
+        if due {
+            let latest = crate::update::available(None).await?.manifest;
+            if semver::Version::parse(&latest.version)? > semver::Version::parse(crate::VERSION)? {
+                self.alert(None,"Update available",&format!("solidMailer {} is available. Review compatibility and release notes in Updates.",latest.version)).await?;
+            }
+        }
         Ok(())
     }
     pub(crate) async fn notify_providers(&self) -> Result<()> {
