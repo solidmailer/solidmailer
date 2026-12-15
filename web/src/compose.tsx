@@ -332,15 +332,9 @@ export function Compose({
           throw new Error('The saved attachments could not be reloaded.');
         setAttachments(parts);
       }
-      if (retiredDrafts.current.size) {
-        const retired = await jmap<SetResult>(user.id, 'Email/set', {
-          destroy: [...retiredDrafts.current],
-        });
-        for (const id of retired.destroyed || []) retiredDrafts.current.delete(id);
-        for (const [id, error] of Object.entries(retired.notDestroyed || {})) {
-          if (error.type === 'notFound') retiredDrafts.current.delete(id);
-          else throw new Error(fault(error));
-        }
+      for (const id of retiredDrafts.current) {
+        await api('/api/mail/drafts/' + id, 'DELETE');
+        retiredDrafts.current.delete(id);
       }
       saved.current = key;
       if (auto) {

@@ -104,6 +104,13 @@ export async function personalTools(page, fixture, artifacts) {
   await expect(dlg.locator('[contenteditable=true] img')).toHaveCount(1);
   await field(dlg, 'Delivery time').selectOption('30');
   await button(dlg, 'Send message').click();
+  await expect(button(page, 'Undo send')).toBeVisible();
+  await page.getByRole('button', { name: /Autosaved rich message/ }).click();
+  await button(page, 'Edit draft').click();
+  await expect(
+    page.getByText('Cancel the scheduled send before editing this draft.', { exact: true }),
+  ).toBeVisible();
+  await expect(dlg).toHaveCount(0);
   await button(page, 'Undo send').click();
   await expect(page.getByText('Send canceled. Saved in Drafts.', { exact: true })).toBeVisible();
   await button(page, 'Advanced search').click();
@@ -115,11 +122,16 @@ export async function personalTools(page, fixture, artifacts) {
   await expect(button(page, 'Read')).toHaveCount(0);
   await link(page, 'Account settings').click();
   await field(page, 'Theme').selectOption('light');
+  const peer = await page.context().newPage();
+  await peer.goto(new URL('/#mail', page.url()).href);
+  await expect(peer.locator('.account-label')).toHaveText('Browser Administrator');
   await button(page, 'Add mailbox').click();
   await field(dlg, 'Email address').fill('bob@example.test');
   await field(dlg, 'Password').fill(fixture.userPassword);
   await button(dlg, 'Sign in').click();
   await expect(page.locator('.account-label')).toHaveText('Bob Browser');
+  await expect(peer.locator('.account-label')).toHaveText('Bob Browser');
+  await peer.close();
   await link(page, 'Account settings').click();
   await button(page, 'admin@example.test').click();
   await expect(page.locator('.account-label')).toHaveText('Browser Administrator');

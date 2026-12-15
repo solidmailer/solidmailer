@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { address, api, bytes, date, download, jmap, resourceBlob } from './api';
 import type { Get, Email, Mailbox, User } from './api';
-import type { ComposeKind } from './compose';
+import type { ComposeKind, Scheduled } from './compose';
 import { Icon, Loading, Notice, useLoad } from './ui';
 import { MessageHtml } from './message-html';
 import { DownloadLink } from './download-link';
@@ -68,6 +68,25 @@ export function Reader({
     : '';
   const text = email.textBody.map((part) => email.bodyValues[part.partId]?.value || '').join('\n');
   const truncated = Object.values(email.bodyValues).some((body) => body.isTruncated);
+  async function editDraft() {
+    if (truncated || Object.values(email.bodyValues).some((body) => body.isEncodingProblem)) {
+      notify(
+        'This draft could not be loaded in full. Download the original to keep its contents.',
+        true,
+      );
+      return;
+    }
+    try {
+      const queued = await api<Scheduled[]>('/api/mail/scheduled');
+      if (queued.some((item) => item.email_id === email.id)) {
+        notify('Cancel the scheduled send before editing this draft.', true);
+        return;
+      }
+      edit();
+    } catch (reason) {
+      notify(reason instanceof Error ? reason.message : 'Could not check the draft.', true);
+    }
+  }
   const trash = folders.find((item) => item.role === 'trash');
   const archive = folders.find((item) => item.role === 'archive');
   return (
@@ -77,7 +96,7 @@ export function Reader({
           <Icon name="arrow" />
         </button>
         {email.keywords.$draft ? (
-          <button className="button" onClick={edit}>
+          <button className="button" onClick={editDraft}>
             <Icon name="draft" size={17} />
             Edit draft
           </button>

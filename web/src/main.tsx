@@ -42,6 +42,10 @@ function App() {
   const [toast, setToast] = useState<{ message: string; error: boolean }>();
   const account = useRef<User | null | undefined>(undefined);
   const principal = useRef(0);
+  const accountChannel = useRef<BroadcastChannel | null>(null);
+  function announceAccountChange() {
+    accountChannel.current?.postMessage('changed');
+  }
   const view = principal.current;
   const notify = (message: string, error = false) => {
     if (view === principal.current) setToast({ message, error });
@@ -102,6 +106,15 @@ function App() {
     const webmailExpired = (event: Event) => {
       if (isCurrentSession((event as CustomEvent<number>).detail)) setWebmailRequired(true);
     };
+    if ('BroadcastChannel' in window) {
+      // The independent administration and mailbox cookies have different lifetimes.
+      const channel = new BroadcastChannel('solidmailer:' + profilePath);
+      channel.onmessage = () => {
+        changeAccount(null);
+        void load();
+      };
+      accountChannel.current = channel;
+    }
     window.addEventListener('solidmailer:webmail-required', webmailExpired);
     window.addEventListener('hashchange', hash);
     window.addEventListener('solidmailer:unauthorized', expired);
@@ -131,6 +144,8 @@ function App() {
       window.removeEventListener('solidmailer:unauthorized', expired);
       window.removeEventListener('solidmailer:management-required', managementExpired);
       clearInterval(timer);
+      accountChannel.current?.close();
+      accountChannel.current = null;
       invalidateSession();
     };
   }, []);
@@ -168,6 +183,7 @@ function App() {
           portal={managementPortal}
           ready={(account) => {
             changeAccount(account);
+            announceAccountChange();
             setStatus({ ...status, configured: true });
             const version = sessionVersion();
             void api<Status>('/api/status')
@@ -233,6 +249,7 @@ function App() {
                   try {
                     await api(managementPortal ? '/api/admin/logout' : '/api/logout', 'POST');
                     changeAccount(null);
+                    announceAccountChange();
                   } catch (reason) {
                     notify(reason instanceof Error ? reason.message : 'Sign out failed.', true);
                   }
@@ -289,9 +306,13 @@ function App() {
                   updated={refreshAccount}
                   switched={(next) => {
                     changeAccount(next);
+                    announceAccountChange();
                     location.hash = 'mail';
                   }}
-                  signedOut={() => changeAccount(null, false)}
+                  signedOut={() => {
+                    changeAccount(null, false);
+                    announceAccountChange();
+                  }}
                 />
               ) : (
                 <Mail user={user} notify={notify} />
