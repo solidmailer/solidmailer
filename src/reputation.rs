@@ -59,7 +59,7 @@ impl App {
                 (selector, public, String::new())
             }
             "cancel" => Default::default(),
-            _ => return Err(invalid("Choose stage, activate or cancel").into()),
+            _ => return Err(invalid("Choose stage, activate or cancel")),
         };
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;

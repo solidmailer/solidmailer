@@ -80,6 +80,7 @@ pub struct App {
     pub(crate) credential_key: crate::credentials::Key,
     pub(crate) external_api_slots: Semaphore,
     pub(crate) dns_check_slots: Semaphore,
+    pub(crate) screening: crate::screening::Clients,
     pub(crate) logging: Arc<crate::logging::Capture>,
 }
 
@@ -152,6 +153,7 @@ impl App {
             credential_key,
             external_api_slots: Semaphore::new(1),
             dns_check_slots: Semaphore::new(2),
+            screening: Default::default(),
             logging,
             maildrop_locks: Mutex::new(HashSet::new()),
         });

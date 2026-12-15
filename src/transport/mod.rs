@@ -156,6 +156,17 @@ impl App {
         );
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
+        let site = config::domain(&format!("mta-sts.{domain}")).map_err(invalid)?;
+        ensure!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT $1 NOT IN (hostname, webmail_hostname, admin_hostname)
+                 AND NOT EXISTS (SELECT 1 FROM webmail_hosts WHERE hostname=$1) FROM settings"
+            )
+            .bind(site)
+            .fetch_one(&mut *tx)
+            .await?,
+            invalid("The MTA-STS hostname is already in use")
+        );
         let revision = uuid::Uuid::new_v4().simple().to_string()[..24].to_owned();
         ensure!(
             sqlx::query(

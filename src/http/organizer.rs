@@ -10,6 +10,7 @@ use axum::extract::Query;
 
 pub(super) fn routes(max: usize) -> Router<HttpState> {
     Router::new()
+        .route("/api/mail/drafts/{id}", delete(retire))
         .route("/api/mail/scheduled", get(outbox).post(schedule))
         .route("/api/mail/scheduled/{id}", delete(cancel))
         .route("/api/mail/templates", get(templates).post(template))
@@ -36,6 +37,14 @@ async fn schedule(
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(s.app.schedule_email(&actor.user, input).await?))
 }
+async fn retire(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    s.app.retire_draft(&actor.user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn cancel(
     State(s): State<HttpState>,
     actor: Actor,
@@ -45,14 +54,14 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 async fn rules(State(s): State<HttpState>, actor: Actor) -> Result<Json<Rules>, ApiError> {
-    Ok(Json(s.app.rules(&actor.user, actor.user.id).await?))
+    Ok(Json(s.app.personal_rules(&actor.user).await?))
 }
 async fn save_rules(
     State(s): State<HttpState>,
     actor: Actor,
     Json(input): Json<Rules>,
 ) -> Result<StatusCode, ApiError> {
-    s.app.set_rules(&actor.user, actor.user.id, input).await?;
+    s.app.set_personal_rules(&actor.user, input).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn templates(State(s): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {

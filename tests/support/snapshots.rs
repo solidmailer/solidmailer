@@ -1,5 +1,5 @@
 use super::Fixture;
-use solidmailer::snapshots::{Request, Schedule, unlock};
+use solidmailer::snapshots::{Request, Schedule, Storage, unlock};
 
 #[tokio::test]
 #[ignore = "uses an isolated PostgreSQL server and pg_dump/pg_restore"]
@@ -60,5 +60,49 @@ async fn encrypted_snapshot_recovers_mailbox_once_and_prunes_after_success() {
     app.queue_backup(&a, Request::Create).await.unwrap();
     app.run_backup_jobs().await.unwrap();
     assert!(!path.exists());
+    // Simulate unavailable remote credentials before any network access.
+    let latest = app.backup_status(&a).await.unwrap()["jobs"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    app.backup_schedule(
+        &a,
+        Schedule {
+            schedule: "off".into(),
+            hour_utc: 3,
+            retention: 1,
+            storage: Some(Storage {
+                endpoint: "https://objects.example.test".into(),
+                region: "auto".into(),
+                bucket: "fixture".into(),
+                access_key: "test".into(),
+                secret: "fixture-secret".into(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM service_secrets WHERE purpose='s3'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let next = app.queue_backup(&a, Request::Create).await.unwrap();
+    assert!(app.run_backup_jobs().await.is_err());
+    assert!(
+        !app.config
+            .data_dir
+            .join(format!("backups/{latest}.smbak"))
+            .exists()
+    );
+    assert!(
+        app.config
+            .data_dir
+            .join(format!("backups/{next}.smbak"))
+            .is_file()
+    );
+    assert_eq!(
+        app.backup_status(&a).await.unwrap()["jobs"][0]["status"],
+        "failed"
+    );
     f.close().await;
 }

@@ -11,7 +11,7 @@ use crate::{
     traffic::Event,
 };
 use anyhow::{Result, ensure};
-pub(crate) use checks::{Connection, Decision, Rejection};
+pub(crate) use checks::{Clients, Connection, Decision, Rejection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};

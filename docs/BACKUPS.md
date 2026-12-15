@@ -25,7 +25,8 @@ The dump has a one-hour deadline; failed backups do not publish their destinatio
 Restore requires a matching PostgreSQL `pg_restore` client and an explicit file
 restore. Stop the service and restore into a fresh database and private data
 directory. Preserve the credential key with its database; regenerating it makes
-stored application credentials, Cloudflare tokens and authenticator keys unusable. Set the restored configuration's database
+stored application credentials, Cloudflare tokens, site certificate keys, provider
+settings and authenticator keys unusable. Set the restored configuration's database
 URL and data directory for the destination, and restore private file ownership
 to the dedicated `solidmailer` service account with restrictive permissions.
 
@@ -38,12 +39,11 @@ sudo solidmailer --config /etc/solidmailer/config.toml recover
 
 This command refuses to run while solidMailer or another database CLI operation
 is using that database. It verifies the restored application credential key,
-rotates native Exchange replica and address-book namespaces, advances IMAP
-UIDVALIDITY, and invalidates JMAP, DAV, EWS and ActiveSync synchronization state.
-Browser sessions and ActiveSync device state are cleared; accounts, application
-passwords, mailbox data and message IDs are retained. Clients need a fresh sync.
-Ordinary restarts, updates and binary rollbacks preserve these identities;
-`recover` is specifically for a database restored from an older point in time.
+rotates synchronization namespaces, advances IMAP UIDVALIDITY and invalidates
+JMAP and DAV synchronization state. It clears browser sessions and retains
+accounts, application passwords, mailbox data and message IDs. Clients need a
+fresh sync. Ordinary restarts, updates and binary rollbacks preserve these
+identities. Use `recover` for a database restored from an older point in time.
 Runtime database connections also verify the instance identity captured at
 process startup. If forced connection loss left an old process alive through
 recovery, it refuses reconnection until the service is restarted. Ordinary
@@ -65,7 +65,9 @@ recipients may already have received them after the backup was taken. Review
 these in the admin panel or `solidmailer queue list`. Explicitly release each
 desired item using the panel or `solidmailer queue retry QUEUE_ID`. Releasing a
 failed delivery's hold retries its failure notice. New mail sent after recovery
-uses the normal queue.
+uses the normal queue. Scheduled sends are held separately. Review them in
+webmail, cancel each held entry and reschedule only messages still needed.
+External alerts pending at the backup point are held as well.
 
 For configured servers, restore the archived certificate pair through
 `solidmailer --config /etc/solidmailer/config.toml tls import CERTIFICATE_FILE PRIVATE_KEY_FILE`.
@@ -80,14 +82,6 @@ It requires a fresh installation. Configured generation 5 databases cannot be
 upgraded or restored into this build. Restore older backups with a compatible
 version. Generation 6 recovery clears panel sessions, pending enrollments and
 email codes, while preserving enrolled authenticators and administrator accounts.
-
-The first release uses database compatibility generation 5. Older private binaries
-cannot safely interpret imported history and folder-scoped unused-ID declarations and are refused as update or
-rollback targets. The generation boundary requires other database readers to
-stop, and changes the internal connection-admission identity so a surviving old
-process cannot reconnect after losing its backends. Mailbox synchronization
-namespaces, IMAP UIDVALIDITY and the address-book namespace remain unchanged by
-this binary compatibility migration.
 
 ## Scheduled encrypted backups
 
@@ -119,9 +113,10 @@ the location endpoint and matching region for Hetzner Object Storage. The
 client uses path-style requests and signs them with SigV4. It uploads
 `solidmailer/SNAPSHOT_UUID.smbak` and checks the full object by reading it
 back. Plan for read traffic and egress charges. Grant read, write, multipart
-and delete access for this prefix. Retention prunes matching remote objects
-in the configured bucket as well as local copies. Review old buckets after
-changing storage destinations.
+and delete access for this prefix. Retention counts verified copies
+separately on disk and in the current bucket. A failed upload still leaves a
+verified local backup. Only a successful remote verification triggers cleanup
+in the bucket. Review old buckets after changing storage destinations.
 
 A mailbox restore requires the original active mailbox identity, its saved
 address and a verified local archive. It adds messages under separate

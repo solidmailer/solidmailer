@@ -13,8 +13,17 @@ use mail_auth::{
 use std::{net::IpAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::OnceCell,
     time::timeout,
 };
+
+/// Reuse DNS caches and scanner connections. CLI invocations and servers
+/// without inbound mail need neither client.
+#[derive(Default)]
+pub(crate) struct Clients {
+    auth: OnceCell<MessageAuthenticator>,
+    scanner: OnceCell<reqwest::Client>,
+}
 
 pub(crate) struct Connection<'a> {
     pub ip: IpAddr,
@@ -74,7 +83,7 @@ impl App {
             }
         }
         if policy.rspamd {
-            match rspamd(&policy, c, raw).await {
+            match self.screening.rspamd(&policy, c, raw).await {
                 Ok(scan) => apply_score(&policy, scan, &mut v)?,
                 Err(_) => {
                     tracing::warn!("Local Rspamd scan failed");
@@ -96,7 +105,13 @@ impl App {
         msg: &AuthenticatedMessage<'_>,
         v: &mut Decision,
     ) -> Result<()> {
-        let auth = MessageAuthenticator::new_system_conf().map_err(|_| Rejection(RETRY))?;
+        let auth = self
+            .screening
+            .auth
+            .get_or_try_init(|| async {
+                MessageAuthenticator::new_system_conf().map_err(|_| Rejection(RETRY))
+            })
+            .await?;
         let (spf_params, domain) = if c.sender.is_empty() {
             (SpfParameters::helo(c.ip, c.helo, c.hostname), c.helo)
         } else {
@@ -230,48 +245,56 @@ fn apply_score(p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
     }
     Ok(())
 }
-async fn rspamd(p: &Settings, c: &Connection<'_>, raw: &[u8]) -> Result<Scan> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let mut request = client
-        .post(format!("http://127.0.0.1:{}/checkv2", p.rspamd_port))
-        .header("Content-Type", "application/octet-stream")
-        .header("IP", c.ip.to_string())
-        .header("Helo", c.helo)
-        .header("From", if c.sender.is_empty() { "<>" } else { c.sender })
-        .header("Queue-Id", c.trace.to_string());
-    for r in c.recipients {
-        request = request.header("Rcpt", r);
-    }
-    let mut response = request.body(raw.to_vec()).send().await?;
-    ensure!(response.status().is_success(), "Unexpected scanner status");
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+impl Clients {
+    async fn rspamd(&self, p: &Settings, c: &Connection<'_>, raw: &[u8]) -> Result<Scan> {
+        let client = self
+            .scanner
+            .get_or_try_init(|| async {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(20))
+                    .pool_max_idle_per_host(2)
+                    .build()
+            })
+            .await?;
+        let mut request = client
+            .post(format!("http://127.0.0.1:{}/checkv2", p.rspamd_port))
+            .header("Content-Type", "application/octet-stream")
+            .header("IP", c.ip.to_string())
+            .header("Helo", c.helo)
+            .header("From", if c.sender.is_empty() { "<>" } else { c.sender })
+            .header("Queue-Id", c.trace.to_string());
+        for r in c.recipients {
+            request = request.header("Rcpt", r);
+        }
+        let mut response = request.body(raw.to_vec()).send().await?;
+        ensure!(response.status().is_success(), "Unexpected scanner status");
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len() + chunk.len() <= 1024 * 1024,
+                "Scanner response limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        let scan: Scan = serde_json::from_slice(&body)?;
         ensure!(
-            body.len() + chunk.len() <= 1024 * 1024,
-            "Scanner response limit"
+            matches!(
+                scan.action.as_str(),
+                "no action"
+                    | "soft reject"
+                    | "greylist"
+                    | "reject"
+                    | "quarantine"
+                    | "discard"
+                    | "add header"
+                    | "rewrite subject"
+            ),
+            "Invalid scanner action"
         );
-        body.extend_from_slice(&chunk);
+        Ok(scan)
     }
-    let scan: Scan = serde_json::from_slice(&body)?;
-    ensure!(
-        matches!(
-            scan.action.as_str(),
-            "no action"
-                | "soft reject"
-                | "greylist"
-                | "reject"
-                | "quarantine"
-                | "discard"
-                | "add header"
-                | "rewrite subject"
-        ),
-        "Invalid scanner action"
-    );
-    Ok(scan)
 }
 async fn clamd(raw: &[u8]) -> Result<bool> {
     let mut conn = tokio::net::UnixStream::connect("/run/clamav/clamd.ctl").await?;

@@ -1,6 +1,7 @@
 use super::Fixture;
 use solidmailer::{
     config::Relay,
+    hosts::ConsoleHost,
     transport::{DomainPolicy, Transport},
 };
 #[tokio::test]
@@ -10,14 +11,34 @@ async fn publish_sts_and_manage_relay() {
     let a = f.admin().await;
     let op = f.operator().await;
     let app = &f.app;
-    let p = DomainPolicy {
+    let policy = || DomainPolicy {
         mode: "testing".into(),
         max_age: 1800,
         reports: true,
     };
     assert!(app.transport_status(&a).await.is_err());
     assert!(app.sts_document("mta-sts.example.test").await.is_err());
-    app.set_domain_policy(&op, "example.test", p).await.unwrap();
+    let site = |name: &str| ConsoleHost {
+        hostname: name.into(),
+        public_https: true,
+    };
+    app.set_console_host(&op, site("mta-sts.example.test"))
+        .await
+        .unwrap();
+    assert!(
+        app.set_domain_policy(&op, "example.test", policy())
+            .await
+            .is_err()
+    );
+    app.set_console_host(&op, site("")).await.unwrap();
+    app.set_domain_policy(&op, "example.test", policy())
+        .await
+        .unwrap();
+    assert!(
+        app.set_console_host(&op, site("mta-sts.example.test"))
+            .await
+            .is_err()
+    );
     let policy = app.sts_document("mta-sts.example.test").await.unwrap();
     assert!(policy.contains("mode: testing\r\nmx: mail.example.test\r\n"));
     let records = app.desired_dns(&op, "example.test").await.unwrap();

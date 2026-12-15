@@ -393,7 +393,7 @@ if [ "$sm_rspamd" = yes ]; then
         [ -d /etc/rspamd/override.d ] || install -d -m 755 /etc/rspamd/override.d
         sm_worker=/etc/rspamd/override.d/worker-normal.inc
         if [ ! -e "$sm_worker" ] && [ ! -L "$sm_worker" ]; then
-            printf '%s\n' 'bind_socket = "127.0.0.1:11333";' 'enabled = true;' > "$sm_worker"
+            printf '%s\n' 'bind_socket = "127.0.0.1:11333";' 'enabled = true;' 'count = 1;' > "$sm_worker"
             chmod 644 "$sm_worker"
         fi
         rspamadm configtest

@@ -115,8 +115,7 @@ To restrict administration to the dedicated listener while retaining other
 HTTPS services on 443, use **Server settings → Administration access**.
 Set it to another socket address or `false` in
 `/etc/solidmailer/config.toml` to configure the listener, then restart the
-service. Configurations created by v0.0.1 enable port 8443 on upgrade when this
-setting is absent.
+service. Keep a working management route when changing this setting.
 
 ## Updates and backups
 

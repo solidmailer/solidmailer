@@ -41,20 +41,28 @@ type Tx<'a> = Transaction<'a, Postgres>;
 impl App {
     pub async fn rules(&self, actor: &User, owner: Uuid) -> Result<Rules> {
         let mut tx = self.pool.begin().await?;
-        if actor.id != owner {
-            Scope::load(&mut tx, actor, false)
-                .await?
-                .account(&mut tx, owner)
-                .await?;
-        }
+        Scope::load(&mut tx, actor, false)
+            .await?
+            .account(&mut tx, owner)
+            .await?;
         let rules = load(&mut tx, owner).await?.unwrap_or_default();
         tx.commit().await?;
         Ok(rules)
     }
+    pub async fn personal_rules(&self, user: &User) -> Result<Rules> {
+        let mut tx = self.pool.begin().await?;
+        let rules = load(&mut tx, user.id).await?.unwrap_or_default();
+        tx.commit().await?;
+        Ok(rules)
+    }
     pub async fn set_rules(&self, actor: &User, owner: Uuid, rules: Rules) -> Result<()> {
-        if actor.id != owner {
-            self.require_operator(actor).await?;
-        }
+        self.require_operator(actor).await?;
+        self.store_rules(actor, Some(owner), rules).await
+    }
+    pub async fn set_personal_rules(&self, user: &User, rules: Rules) -> Result<()> {
+        self.store_rules(user, None, rules).await
+    }
+    async fn store_rules(&self, actor: &User, target: Option<Uuid>, rules: Rules) -> Result<()> {
         ensure!(
             rules.sieve.len() <= 16384
                 && rules.vacation.len() <= 8192
@@ -69,7 +77,8 @@ impl App {
         );
         validate(&rules.sieve)?;
         let mut tx = self.pool.begin().await?;
-        let email = if actor.id == owner {
+        let owner = target.unwrap_or(actor.id);
+        let email = if target.is_none() {
             core::lock_owner(&mut tx, owner).await?;
             actor.email.clone()
         } else {

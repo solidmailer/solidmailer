@@ -114,7 +114,22 @@ async fn scoped_directory_lifecycle() {
             .await
             .is_err()
     );
+    f.app
+        .set_personal_rules(
+            &manager,
+            Rules {
+                subject: "Personal".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.app.personal_rules(&manager).await.unwrap().subject,
+        "Personal"
+    );
     for id in [other.id, a.id, manager.id] {
+        assert!(f.app.rules(&manager, id).await.is_err());
         assert!(
             f.app
                 .update_user(&manager, id, update(false))

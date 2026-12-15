@@ -234,6 +234,42 @@ pub(super) async fn update(
     }
     Ok(())
 }
+impl App {
+    /// Retire the old immutable draft only while it is still an unsent draft.
+    /// The mailbox lock serializes this with scheduled and direct submissions.
+    pub async fn retire_draft(&self, user: &User, id: Uuid) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        core::lock_owner(&mut tx, user.id).await?;
+        let editable: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM messages m
+              JOIN mailbox_messages mm ON mm.message_id=m.id
+              JOIN mailboxes b ON b.id=mm.mailbox_id
+              WHERE m.owner_id=$1 AND m.id=$2 AND b.role='drafts'
+              AND $3=ANY(mm.flags) AND NOT $4=ANY(mm.flags))
+              AND NOT EXISTS(SELECT 1 FROM scheduled_mail WHERE message_id=$2)
+              AND NOT EXISTS(SELECT 1 FROM submissions WHERE owner_id=$1 AND email_id=$2)",
+        )
+        .bind(user.id)
+        .bind(id)
+        .bind("\\Draft")
+        .bind("\\Deleted")
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(
+            editable,
+            core::invalid("Draft changed. Check Drafts and Scheduled before sending.")
+        );
+        destroy(&mut tx, user.id, id).await?;
+        let seq: i64 = sqlx::query_scalar("SELECT change_seq FROM users WHERE id=$1")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.notify(user.id, seq, "Email");
+        Ok(())
+    }
+}
+
 pub(super) async fn destroy(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,

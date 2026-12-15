@@ -195,7 +195,9 @@ impl App {
         crate::management_access::distinct_hostnames(&hostname, &webmail)?;
         ensure!(
             !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM browser_names WHERE hostname=$1)"
+                "SELECT EXISTS(SELECT 1 FROM browser_names WHERE hostname=$1)
+                OR EXISTS(SELECT 1 FROM webmail_hosts WHERE hostname=$1)
+                OR EXISTS(SELECT 1 FROM sts_domains WHERE 'mta-sts.'||domain=$1)"
             )
             .bind(&hostname)
             .fetch_one(&mut *tx)

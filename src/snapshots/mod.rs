@@ -250,6 +250,10 @@ impl App {
                 .await?;
             drop(tmp);
             let mut policy = self.schedule().await?;
+            // Local and remote retention count independently verified archives.
+            // A storage outage must neither fill the mail disk nor prune the last
+            // recoverable objects at the destination.
+            self.prune_backups(&policy).await?;
             if let Some(s) = &mut policy.storage {
                 let stored:Vec<u8>=sqlx::query_scalar("SELECT value FROM service_secrets,snapshot_policy WHERE purpose='s3' AND storage=$1").bind(json!(s)).fetch_one(&self.pool).await?;
                 let key = self.credential_key.unprotect("s3", &stored)?;
@@ -260,8 +264,22 @@ impl App {
                     .bind(s.id())
                     .execute(&self.pool)
                     .await?;
+                let old: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM snapshot_jobs WHERE remote=$1 AND remote_pruned_at IS NULL
+                     ORDER BY created_at DESC OFFSET $2",
+                )
+                .bind(s.id())
+                .bind(policy.retention as i64)
+                .fetch_all(&self.pool)
+                .await?;
+                for id in old {
+                    remote::remove(s, id).await?;
+                    sqlx::query("UPDATE snapshot_jobs SET remote_pruned_at=now() WHERE id=$1")
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await?;
+                }
             }
-            self.prune_backups(&policy).await?;
         } else {
             sqlx::query("UPDATE snapshot_jobs SET verified_at=now() WHERE id=$1 OR id=$2")
                 .bind(snapshot)
@@ -283,16 +301,9 @@ impl App {
         Ok(())
     }
     async fn prune_backups(&self, policy: &Schedule) -> Result<()> {
-        let old:Vec<(Uuid,Option<String>)>=sqlx::query_as("SELECT id,remote FROM snapshot_jobs WHERE action='create' AND verified_at IS NOT NULL AND pruned_at IS NULL ORDER BY created_at DESC OFFSET $1")
+        let old: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM snapshot_jobs WHERE action='create' AND verified_at IS NOT NULL AND pruned_at IS NULL ORDER BY created_at DESC OFFSET $1")
             .bind(policy.retention as i64).fetch_all(&self.pool).await?;
-        for (id, remote_id) in old {
-            if let Some(s) = policy
-                .storage
-                .as_ref()
-                .filter(|s| Some(s.id()) == remote_id)
-            {
-                remote::remove(s, id).await?;
-            }
+        for id in old {
             match fs::remove_file(self.archive_path(id)) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

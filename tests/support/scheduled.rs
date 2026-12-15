@@ -37,6 +37,7 @@ async fn delayed_submission_cancels_or_delivers_once() {
     };
     let task = app.schedule_email(&u, input()).await.unwrap();
     assert!(app.schedule_email(&u, input()).await.is_err());
+    assert!(app.retire_draft(&u, msg).await.is_err());
     assert!(!app.deliver_due().await.unwrap());
     app.cancel_email(&u, task["id"].as_str().unwrap().parse().unwrap())
         .await
@@ -47,6 +48,7 @@ async fn delayed_submission_cancels_or_delivers_once() {
     let (a, b) = tokio::join!(app.deliver_due(), app.deliver_due());
     assert!(a.unwrap() || b.unwrap());
     assert!(app.scheduled_emails(&u).await.unwrap().is_empty());
+    assert!(app.retire_draft(&u, msg).await.is_err());
     assert_eq!(app.messages(u.id, None, 10, 0).await.unwrap().len(), 2);
     let queue: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT raw FROM queue q JOIN blobs b ON q.blob_id=b.id")

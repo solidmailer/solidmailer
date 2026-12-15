@@ -22,6 +22,7 @@ CREATE TABLE snapshot_jobs (
     remote text,
     verified_at timestamptz,
     pruned_at timestamptz,
+    remote_pruned_at timestamptz,
     restored bigint NOT NULL DEFAULT 0
 );
 CREATE INDEX recent_snapshots ON snapshot_jobs(created_at DESC);
