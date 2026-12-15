@@ -25,8 +25,11 @@ sudo sh install.sh --version 0.2.0
 
 For the smallest installation, use the commands above. To install and enable
 a local Rspamd scanner, append `--with-rspamd` to the second command. Your
-distribution needs an Rspamd package. An existing scanner must already respond
-on `127.0.0.1:11333`. See [mail filtering](OPERATIONS.md#incoming-mail).
+distribution needs an Rspamd package. The installer leaves existing scanner
+configuration unchanged. It waits up to ten minutes for `127.0.0.1:11333`
+before creating the mail database. On a slow first start, Rspamd may still
+be compiling rules while the service manager shows it as active. See
+[mail filtering](OPERATIONS.md#incoming-mail).
 
 Use `--no-start` to configure the installed service before starting it. To use
 an existing PostgreSQL 19 instance, create an empty database and a dedicated

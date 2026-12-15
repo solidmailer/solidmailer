@@ -346,6 +346,45 @@ esac
 [ -x "$sm_pg_bin/psql" ] || fail 'PostgreSQL 19 client is unavailable in the configured repositories'
 "$sm_pg_bin/psql" --version | python3 -I -c 'import re,sys; assert re.search(r"\b19\.",sys.stdin.read()),"PostgreSQL 19 is required"'
 
+# Use distribution packages only. Never replace an existing scanner's files.
+if [ "$sm_rspamd" = yes ]; then
+    if ! command -v rspamd >/dev/null 2>&1; then
+        case "$sm_family" in
+            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rspamd ;;
+            rpm|fedora) dnf install -y rspamd ;;
+            alpine) apk add --no-cache rspamd rspamd-openrc ;;
+            arch) pacman -S --needed --noconfirm rspamd ;;
+            suse) zypper --non-interactive install rspamd ;;
+        esac
+        [ -d /etc/rspamd/override.d ] || install -d -m 755 /etc/rspamd/override.d
+        sm_worker=/etc/rspamd/override.d/worker-normal.inc
+        if [ ! -e "$sm_worker" ] && [ ! -L "$sm_worker" ]; then
+            printf '%s\n' 'bind_socket = "127.0.0.1:11333";' 'enabled = true;' 'count = 1;' > "$sm_worker"
+            chmod 644 "$sm_worker"
+        fi
+        rspamadm configtest
+        if [ "$sm_manager" = systemd ]; then
+            systemctl enable rspamd.service
+            systemctl restart rspamd.service
+        else
+            rc-update add rspamd default
+            rc-service rspamd restart
+        fi
+    fi
+    # The service manager can report "active" while Rspamd is compiling
+    # its rules. Wait before creating the database so a retry stays possible.
+    printf '%s\n' 'Waiting for the local Rspamd scanner (first start can take several minutes)...'
+    sm_wait_end=$(($(date +%s) + 600))
+    until curl -fs --noproxy '*' --connect-timeout 2 --max-time 4 \
+        http://127.0.0.1:11333/ping >/dev/null; do
+        [ "$(date +%s)" -lt "$sm_wait_end" ] || fail 'Rspamd did not become ready on 127.0.0.1:11333. Check its service log and retry.'
+        if [ "$sm_manager" = systemd ] && systemctl is-failed --quiet rspamd.service; then
+            fail 'Rspamd failed to start. Check its service log and retry.'
+        fi
+        sleep 2
+    done
+fi
+
 if [ -n "$sm_database_file" ]; then
     sm_database_url=$(python3 -I - "$sm_database_file" <<'PY'
 import os,stat,sys,urllib.parse
@@ -379,35 +418,6 @@ print(r.stdout.strip())
 PY
 )
 case "$sm_pg_version" in 19[0-9][0-9][0-9][0-9]) : ;; *) fail 'The selected database must run PostgreSQL 19';; esac
-
-# Use distribution packages only. Never replace an existing scanner's files.
-if [ "$sm_rspamd" = yes ]; then
-    if ! command -v rspamd >/dev/null 2>&1; then
-        case "$sm_family" in
-            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rspamd ;;
-            rpm|fedora) dnf install -y rspamd ;;
-            alpine) apk add --no-cache rspamd rspamd-openrc ;;
-            arch) pacman -S --needed --noconfirm rspamd ;;
-            suse) zypper --non-interactive install rspamd ;;
-        esac
-        [ -d /etc/rspamd/override.d ] || install -d -m 755 /etc/rspamd/override.d
-        sm_worker=/etc/rspamd/override.d/worker-normal.inc
-        if [ ! -e "$sm_worker" ] && [ ! -L "$sm_worker" ]; then
-            printf '%s\n' 'bind_socket = "127.0.0.1:11333";' 'enabled = true;' 'count = 1;' > "$sm_worker"
-            chmod 644 "$sm_worker"
-        fi
-        rspamadm configtest
-        if [ "$sm_manager" = systemd ]; then
-            systemctl enable rspamd.service
-            systemctl restart rspamd.service
-        else
-            rc-update add rspamd default
-            rc-service rspamd restart
-        fi
-    fi
-    curl -fsS --noproxy '*' --retry 8 --retry-connrefused --retry-delay 1 --max-time 5 \
-        http://127.0.0.1:11333/ping >/dev/null || fail 'Rspamd must be running on 127.0.0.1:11333'
-fi
 
 if ! id solidmailer >/dev/null 2>&1; then
     if [ "$sm_family" = alpine ]; then addgroup -S solidmailer; adduser -S -D -H -h /var/lib/solidmailer -s /sbin/nologin -G solidmailer solidmailer
