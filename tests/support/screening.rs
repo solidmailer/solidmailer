@@ -97,8 +97,8 @@ async fn smtp_scans_before_routing_and_reviews_quarantine_once() {
     for (subject, code) in [
         ("retry", "451"),
         ("reject", "550"),
-        ("hold", "250"),
-        ("hold two", "250"),
+        ("hold ticket-99", "250"),
+        ("hold another-99", "250"),
         ("file", "250"),
     ] {
         let result = inbound(&f, subject).await;
@@ -118,10 +118,27 @@ async fn smtp_scans_before_routing_and_reviews_quarantine_once() {
     assert!(f.app.review_spam(&op, id(0), true).await.is_err());
     f.app.review_spam(&op, id(1), false).await.unwrap();
     assert_eq!(folders("inbox").await.unwrap(), 1);
-    let msg = f.app.messages(a.id, None, 1, 0).await.unwrap().remove(0);
-    let raw = String::from_utf8(f.app.raw_message(a.id, msg.id).await.unwrap()).unwrap();
-    assert!(!raw.contains("spf=pass"));
-    assert!(!raw.contains("-99"));
+    let inbox = f.app.mailbox_named(a.id, "INBOX").await.unwrap();
+    let msg = f
+        .app
+        .messages(a.id, Some(inbox.id), 1, 0)
+        .await
+        .unwrap()
+        .remove(0);
+    let raw = f.app.raw_message(a.id, msg.id).await.unwrap();
+    let parsed = solidmailer::mail::parsed(&raw).unwrap();
+    // The subject and the generated Received ID can legitimately contain "-99".
+    for (name, expected) in [
+        ("Authentication-Results", "mail.example.test; none"),
+        ("X-solidMailer-Score", "13.00"),
+    ] {
+        let values: Vec<_> = parsed
+            .headers()
+            .all(name)
+            .map(|header| header.raw_value().trim_ascii())
+            .collect();
+        assert_eq!(values, [expected.as_bytes()], "{name}");
+    }
     f.app.report_spam(&a, msg.id, true).await.unwrap();
     assert_eq!(f.app.spam_reports(&op).await.unwrap()[0]["spam"], 1);
     assert!(inbound(&f, "next").await.starts_with("250"));
