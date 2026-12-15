@@ -2,7 +2,7 @@
 
 Available since v0.1.0. The gate covers server and domain administrators.
 
-In the development build, administrators have a separate sign-in with
+Administrators have a separate sign-in with
 [optional per-user two-factor authentication](ADMINISTRATION.md). The shared
 management password remains an independent option for the whole portal.
 
@@ -15,14 +15,14 @@ password before administration. It is disabled by default. After passing the
 gate, you still sign in with a solidMailer administrator account.
 
 Open `https://mail.example.com:8443/admin/` or
-`https://mail.example.com/admin/`, then choose **Administration → Security →
+`https://mail.example.com/admin/`, then choose **Administration → Authentication →
 Management access**. Enable the extra management password and choose credentials
 different from your mail account. The management username uses letters, digits,
 dots, underscores or hyphens. Passwords require 12 to 1024 bytes.
 
 The gate covers `/admin/` and `/api/admin/` on every HTTPS listener, including
 both 443 and 8443. Protecting only port 8443 with a firewall does not restrict
-administration through port 443. The root webmail page, first-run setup, JMAP,
+administration through port 443 unless you also disable public administration in **Server settings**. The root webmail page, first-run setup, JMAP,
 DAV, SMTP, IMAP and POP3 retain their existing account authentication.
 
 The browser receives an additional Secure, HttpOnly cookie valid for 12 hours.

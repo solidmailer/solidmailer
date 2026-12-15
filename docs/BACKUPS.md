@@ -75,7 +75,7 @@ and `solidmailer doctor` using the destination configuration before accepting ma
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
 
-The development branch uses generation 6 for independent server administrators.
+Version 0.2.0 uses generation 6 for independent server administrators.
 It requires a fresh installation. Configured generation 5 databases cannot be
 upgraded or restored into this build. Restore older backups with a compatible
 version. Generation 6 recovery clears panel sessions, pending enrollments and
@@ -88,3 +88,53 @@ stop, and changes the internal connection-admission identity so a surviving old
 process cannot reconnect after losing its backends. Mailbox synchronization
 namespaces, IMAP UIDVALIDITY and the address-book namespace remain unchanged by
 this binary compatibility migration.
+
+## Scheduled encrypted backups
+
+Use **Admin → Backups** or the `snapshots` CLI. Choose manual, daily or
+weekly (Sunday), the hour in UTC and how many verified copies to retain.
+Only one operation runs at a time. The first backup creates the recovery key.
+Keep a protected copy of `/var/lib/solidmailer/backup-recovery.key` offline
+and separate from the archives. The key must be 32 bytes with mode `0600`.
+Losing it makes encrypted backups unreadable.
+
+```sh
+sudo solidmailer snapshots create
+sudo solidmailer snapshots status
+sudo solidmailer snapshots verify SNAPSHOT_UUID
+sudo solidmailer snapshots restore SNAPSHOT_UUID alex@example.com
+```
+
+The local snapshots directory defaults to `/var/lib/solidmailer/backups`.
+Allow working space for the dump, encrypted file and verification. Each
+`.smbak` file uses framed AES-256-GCM encryption with a per-file derived key
+and an authenticated end marker. The server verifies decryption, manifest
+hashes and the PostgreSQL dump directory before accepting a new archive.
+Review job history and enable backup notifications. Test a full recovery
+on an isolated machine periodically.
+
+For off-site copies, choose an S3-compatible HTTPS endpoint, region, bucket
+and access key pair. Use the account endpoint and `auto` region for R2, or
+the location endpoint and matching region for Hetzner Object Storage. The
+client uses path-style requests and signs them with SigV4. It uploads
+`solidmailer/SNAPSHOT_UUID.smbak` and checks the full object by reading it
+back. Plan for read traffic and egress charges. Grant read, write, multipart
+and delete access for this prefix. Retention prunes matching remote objects
+in the configured bucket as well as local copies. Review old buckets after
+changing storage destinations.
+
+A mailbox restore requires the original active mailbox identity, its saved
+address and a verified local archive. It adds messages under separate
+restored folders within quota. Repeating the same restore skips messages
+already recovered from that snapshot. For a full recovery, retrieve the
+encrypted file and run the offline command below. Protect the decrypted
+output, then follow the full database and file recovery procedure above.
+
+```sh
+sudo solidmailer unlock-backup /private/FILE.smbak \
+  --key /private/backup-recovery.key --output /private/recovered.tar.gz
+```
+
+After `recover`, review held queue entries. Scheduled messages require the
+owner to cancel the restored schedule and reschedule the draft explicitly.
+Interrupted import and snapshot jobs require operator review.

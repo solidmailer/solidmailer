@@ -1,12 +1,14 @@
 # Mailboxes and routing
 
-## Add a domain in the development build
+## Add a domain
 
 Sign in at `/admin/`. Choose **Domains → Add domain** and select an existing
 active mailbox for `postmaster` and `abuse`, or let the first mailbox in the
 new domain receive them. Adjust the aliases later in **Aliases**. A mailbox
 named `postmaster` or `abuse` receives mail for its own address directly.
 A standalone forwarder needs a responsible mailbox for quota and notices.
+Use **Mailing lists** to create and manage standalone distribution addresses
+with two to ten destinations. Confirm external addresses in **Forwarders**.
 
 To remove an empty domain, clear mailboxes, forwarders, aliases and outstanding
 deliveries first. Choose **Remove empty domain** and type the domain name.
@@ -32,7 +34,7 @@ A domain needs one set of mail DNS records regardless of the number of mailboxes
 | Forwarder | Deliver to other addresses without creating a separate login or inbox. |
 
 **Manage domain** opens Mailboxes, Aliases, Forwarders and Routing. Server
-administrators also see Administrators. To search across domains, use Accounts,
+administrators also see Administrators. To search across domains, use Mailboxes,
 Aliases or Forwarders in the administration menu. Each list shows up to 10,000
 entries. The usage meter counts messages, DAV content and pending mail that
 has no local message copy. A domain's limit is the sum of its mailbox limits.
@@ -40,7 +42,7 @@ Temporary uploads have a separate allowance.
 
 ## Manage a mailbox
 
-Choose **Accounts → Manage** to change the display name, quota, password
+Choose **Mailboxes → Manage** to change the display name, quota, password
 or active status. Uncheck **Account can sign in and receive mail** to
 suspend it. Suspended and explicitly disabled addresses stay reserved even
 when a catch-all is enabled.

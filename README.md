@@ -3,10 +3,24 @@
 An open-source Rust mail and collaboration server, with PostgreSQL storage, an
 operator CLI, an administration panel and integrated webmail.
 
-Version 0.1.0 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
-Exchange interoperability is planned for a later release. The experimental
-Exchange endpoints are available in source builds with `--features exchange`.
-See the [roadmap](docs/ROADMAP.md) for release acceptance checks.
+Version 0.2.0 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
+It includes browser mail, contacts, calendars, files and a separate administration panel.
+Exchange is excluded from this release.
+
+## Install on a fresh VPS
+
+```sh
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.0/install.sh
+sudo sh install.sh --version 0.2.0
+```
+
+Open `https://YOUR_VPS_IP:8443/setup`. Check the certificate fingerprint and use
+the one-time token printed at installation. [Supported distributions and setup](docs/INSTALL.md)
+cover PostgreSQL 19, optional Rspamd and automatic TLS.
+
+**Fresh database required.** Version 0.2.0 uses database generation 6. The CLI
+refuses an in-place update from generation 5. Keep an existing server on a
+compatible version and see the [migration guide](docs/OPERATIONS.md#move-data).
 
 The `solidmailer` binary provides both the server and its management CLI. The web
 panel calls the same Rust management core used by the CLI. The installer uses a
@@ -14,9 +28,7 @@ dedicated service account and a versioned installation under
 `/opt/solidmailer`, with configuration in `/etc/solidmailer`, private runtime data
 in `/var/lib/solidmailer`, and PostgreSQL for durable messages and account state.
 
-**Development branch** · The independent administrator and setup changes are
-unreleased and require a fresh database. The published v0.1.0 installer still
-provides the previous setup. See [server administration](docs/ADMINISTRATION.md)
+See [server administration](docs/ADMINISTRATION.md)
 for sign-in, optional two-factor authentication and recovery. You can also use
 [standalone webmail](docs/WEBMAIL.md) at a separate hostname such as
 `webmail.example.com` with its own optional browser password.
@@ -24,7 +36,10 @@ for sign-in, optional two-factor authentication and recovery. You can also use
 Manage addresses from **Admin → Domains → Add email**. See [mailboxes and
 routing](docs/MAILBOXES.md) for aliases, forwarding, Sieve, vacation replies
 and delegation. The [administration guide](docs/ADMINISTRATION.md) covers
-DNS checks, Cloudflare, log retention and protocol settings.
+DNS checks, Cloudflare, log retention and protocol settings. The
+[operations guide](docs/OPERATIONS.md) covers mail filtering, delivery
+diagnostics and monitoring. [Encrypted backups](docs/BACKUPS.md) support
+local schedules, remote copies and mailbox recovery.
 
 The [installation guide](docs/INSTALL.md) covers a fresh VPS, DNS and updates.
 Open `https://YOUR_VPS_IP:8443/setup` after installation. Use

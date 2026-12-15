@@ -1,6 +1,6 @@
-# v0.0.1 release gates
+# Release checks
 
-The first release covers native mail and DAV protocols, the browser panel,
+The release checks cover native mail and DAV protocols, the browser panel,
 and the installation and update tools.
 
 | Area | Work and acceptance checks |
@@ -19,7 +19,7 @@ and the installation and update tools.
 | Updates | GitHub stable-release discovery, pinned signatures, bounded extraction, private backup, atomic activation, health and recovery tests |
 | Publication | Source and dependency review, critical/high issues fixed, CI checks, installable assets, signed manifests, documentation and verified public downloads |
 
-Implementation status is work in progress. SMTP, submission, IMAP and POP3 have
+SMTP, submission, IMAP and POP3 have
 passed initial independent client tests; the core and backup have passed database
 integration tests. Independent DAV tests cover properties, files, calendar/card
 queries, synchronization, conditional writes and locking. Independent JMAP tests

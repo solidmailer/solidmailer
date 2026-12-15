@@ -14,15 +14,19 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-The commands below install the **published v0.1.0 release**. Its setup creates an
-administrator mailbox in the first mail domain. The independent administrator
-workflow below is in development and requires a fresh database. A release
-containing these changes has not been published.
+**Version 0.2.0 needs a fresh database.** The previous release uses generation
+5. Existing installations must keep their compatible binary and database
+together. Plan a separate destination for [importing data](OPERATIONS.md#move-data).
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.1.0/install.sh
-sudo sh install.sh --version 0.1.0
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.0/install.sh
+sudo sh install.sh --version 0.2.0
 ```
+
+For the smallest installation, use the commands above. To install and enable
+a local Rspamd scanner, append `--with-rspamd` to the second command. Your
+distribution needs an Rspamd package. An existing scanner must already respond
+on `127.0.0.1:11333`. See [mail filtering](OPERATIONS.md#incoming-mail).
 
 Use `--no-start` to configure the installed service before starting it. To use
 an existing PostgreSQL 19 instance, create an empty database and a dedicated
@@ -46,7 +50,7 @@ before proceeding and entering the setup token.
 The installer prints a one-time claim token. Run `sudo solidmailer setup-token`
 on the VPS to retrieve it again before setup.
 
-### Development build · fresh installation
+### Wizard
 
 1. **Identity** — Enter the token, a fully qualified server hostname such as
    `mx.infrastructure.net` and a time zone. Multiple unrelated domains can use
@@ -66,7 +70,7 @@ on the VPS to retrieve it again before setup.
    create a mailbox with its own address and password. Each domain receives a
    DKIM key. By default the first mailbox receives `postmaster` and `abuse`.
 
-After setup the panel opens **Overview** with a checklist. Use **Security**
+After setup the panel opens **Overview** with a checklist. Use **Authentication**
 to import your certificate and key, change the hostname or set up automatic
 renewal. Use **My profile** to verify a recovery address and optionally enroll
 an authenticator. See [administration and recovery](ADMINISTRATION.md).
@@ -106,7 +110,9 @@ CardDAV clients can discover their collections using `/.well-known/caldav` and
 identifies that user's calendar, address book and file collections.
 
 The `management_https_bind` setting defaults to `"0.0.0.0:8443"`. It uses
-the same HTTPS application, certificate and authentication as port 443.
+the administration application with the same authentication as port 443.
+To restrict administration to the dedicated listener while retaining other
+HTTPS services on 443, use **Server settings → Administration access**.
 Set it to another socket address or `false` in
 `/etc/solidmailer/config.toml` to configure the listener, then restart the
 service. Configurations created by v0.0.1 enable port 8443 on upgrade when this
@@ -127,9 +133,7 @@ sudo solidmailer update
 The CLI reads the latest stable GitHub release and verifies its signed manifest.
 It backs up the database and configuration before switching the installed binary.
 Use `sudo solidmailer rollback` to return to the previous compatible binary.
-Review rollback before you enable new options. Older versions ignore 0.1.0
-features including alias permission flags, forwarding, filters, delegated access
-and the additional management password. Restrict access during a rollback.
-If the next release changes database compatibility, follow its migration
-instructions. Keep backup archives private and store a copy outside the VPS.
-See [backup and recovery](BACKUPS.md) for restoring a server.
+The CLI checks CPU architecture, signatures and database compatibility before
+switching versions. Rollback also requires a matching database generation.
+Previous generation 5 installations cannot switch to 0.2.0 through this
+command. Keep a private backup off the VPS. See [backup and recovery](BACKUPS.md).

@@ -1,0 +1,150 @@
+# Operating solidMailer 0.2.0
+
+Start with **Overview** for the setup checklist, resource use and the previous
+24 hourly buckets. The main service runs the mail protocols, both browser
+clients and background jobs. PostgreSQL 19 is the durable store. The default
+installation needs no separate task queue or browser server.
+
+## Incoming mail
+
+External SMTP checks SPF, DKIM and DMARC. The default honors the sender's
+DMARC policy. **Spam** lets you monitor DMARC or apply it and individually
+enable rejection for SPF and DKIM failures. Assess forwarded mail before
+turning on independent rejection. Authenticated submission and local test
+traffic follow separate paths.
+
+Use `--with-rspamd` with the [installer](INSTALL.md) for a local Rspamd worker.
+For an existing scanner, confirm it is serving HTTP on loopback, then use
+**Spam → Local Rspamd** or run the commands below.
+
+```sh
+sudo solidmailer spam rspamd true --port 11333
+sudo solidmailer spam status
+sudo solidmailer system monitor
+```
+
+The server calls `/checkv2` with message and SMTP metadata. Configure DNS
+reputation lists and any provider-specific access in Rspamd. These checks
+depend on the scanner's DNS resolver and enabled modules. Enable **Local
+ClamAV** only after installing clamd, updating its databases and allowing the
+service account to connect to `/run/clamav/clamd.ctl`. No scanner needs a
+public port. The default defers mail on scanner errors. Disable an unavailable
+scanner in the panel or run `sudo solidmailer spam rspamd false`.
+
+The default score thresholds are 6 for Junk, 12 for quarantine and 20 for
+rejection. Explicit scanner actions can also affect delivery. Review held
+messages by sender, recipient, subject, reason or message ID in **Quarantine**.
+Release delivers to eligible local recipients. Deletion is permanent.
+Retention defaults to 14 days. The queue holds at most 25,000 messages or
+2 GiB and defers further items when full. Allow lists require authentication
+alignment. Mailbox feedback is retained for 90 days.
+
+## Delivery and DNS
+
+- Use **Tracking** to follow a trace across recipients and retries. Search by
+  address, message ID or dates. **Queue** shows pending mail and retry controls.
+  **Monitoring** summarizes seven days of delivery outcomes per destination.
+  The figures describe your own server's observations.
+- Under **Server settings**, set recipient limits per mailbox or domain.
+  Hourly and daily counters use UTC boundaries. Zero removes the corresponding
+  limit. Tune the queue lifetime, initial and maximum retry intervals, retained
+  history and disk reserve here. A full volume can also affect PostgreSQL.
+- **Deliverability** checks public records and reverse DNS. Set PTR at the
+  hosting provider. The delivery test queues an actual message to the external
+  address you enter. Review **Tracking** and check the destination inbox.
+- Stage a DKIM key under **Deliverability**. Publish the new TXT record, then
+  verify DNS and activate it. Leave the prior record published for seven days.
+  Accept DMARC aggregates at `dmarc@YOUR_DOMAIN` or import XML, gzip or ZIP
+  reports for the selected domain. Publish a matching reporting address.
+- External forwarding uses ARC and a stored SRS return address. Keep the
+  public MX route for return traffic. **Mailing lists** uses standalone
+  forwarding with 2–10 targets and external confirmation. It is suitable
+  for small distribution addresses with operator-managed membership.
+- **Server settings → Outbound transport** controls direct delivery and the
+  optional SMTP relay. Use the relay's hostname and port, credentials if
+  required, and the correct TLS mode. Review any existing file-based settings
+  before choosing a relay in the panel.
+- Direct delivery honors MTA-STS by default. To publish a policy, configure the
+  domain under **Deliverability**, point `mta-sts.YOUR_DOMAIN` to this VPS and
+  provision a trusted certificate for it in **Certificates**. Check
+  `https://mta-sts.YOUR_DOMAIN/.well-known/mta-sts.txt` and publish the TXT
+  record shown by the DNS tools. Use testing mode before enforcement. Keep
+  the policy available while disabling it so cached policies can expire.
+- TLS-RPT requests and sending daily reports are separate settings.
+  Publish the reporting record and arrange delivery to `tlsrpt@YOUR_DOMAIN`.
+  Review received reports and outbound TLS outcomes under **Deliverability**.
+  Enabling DANE adds DNSSEC verification for MX and TLSA data on direct
+  delivery. **Certificates** shows a TLSA candidate for the current SMTP
+  key. DNSSEC and overlapping key records during rotation are necessary for
+  reliable publication. Avoid publishing a pinned key without a rollover plan.
+
+## Administration and monitoring
+
+Use **Server settings → Administration access** to restrict public HTTPS to a
+dedicated admin name or turn off administration on port 443. First verify
+access through `https://YOUR_VPS_IP:8443/admin/`. Configure the hostname's
+DNS and certificate. Keep the dedicated management listener reachable from
+trusted addresses. To return to the default host, run
+`sudo solidmailer system console-host`. See the [firewall guide](FIREWALL.md).
+
+**Notifications** has a history, email preferences, a single external delivery
+channel and a separate heartbeat URL. Supported HTTPS targets include Slack,
+Discord, ntfy and a JSON webhook. Use an endpoint you control. The heartbeat
+sends periodic GET requests. Configure your external monitor to alert if
+pings stop. Enable the updates category to check signed releases daily.
+Use **Updates** for manual checks, compatibility and change notes. Upgrade
+with `sudo solidmailer update` on the server.
+
+The local HTTP listener defaults to `127.0.0.1:8080`. Use `/healthz` for
+process health, `/readyz` for setup, database and disk readiness, and
+`/metrics` for Prometheus. Metrics are limited to the loopback HTTP
+listener. Keep it private. **Monitoring → Analyze database** refreshes
+PostgreSQL planner statistics. Keep PostgreSQL autovacuum enabled.
+
+```sh
+sudo solidmailer system monitor
+sudo solidmailer traffic stats
+sudo solidmailer traffic track alex@example.org
+sudo solidmailer traffic audit example.org
+sudo solidmailer transport status
+sudo solidmailer system certificates
+sudo solidmailer restart
+```
+
+## Move data
+
+Version 0.2.0 requires a fresh generation 6 database. Keep the source
+installation intact. Configure domains on the destination, create users,
+import data, verify counts and delivery, then plan the DNS switch. A
+generation 5 dump needs a compatible generation 5 server to read it.
+
+The CLI runs data operations as the service account. Stage files in a private
+directory accessible to that account, for example `/var/lib/solidmailer/transfer`.
+Use a fresh destination path for exports. The accounts CSV has the header
+`email,name,password,quota_bytes`. Use unique initial passwords and protect
+and remove the CSV after import. For IMAP use a TLS-enabled source and enter
+its password when prompted. Copy each required source folder separately.
+
+```sh
+sudo install -d -m 700 -o solidmailer -g solidmailer /var/lib/solidmailer/transfer
+cd /var/lib/solidmailer/transfer
+# Place the input files here with private service-account ownership.
+sudo solidmailer migrate import accounts accounts.csv
+sudo solidmailer migrate imap --host old.example.org --username alex@example.org \
+  --mailbox alex@example.org --source-folder INBOX --folder INBOX
+sudo solidmailer migrate import mbox archive.mbox --mailbox alex@example.org
+sudo solidmailer migrate import eml message.eml --mailbox alex@example.org
+sudo solidmailer migrate import contacts contacts.vcf --mailbox alex@example.org
+sudo solidmailer migrate import calendar events.ics --mailbox alex@example.org
+sudo solidmailer migrate export mbox inbox.mbox --mailbox alex@example.org
+sudo solidmailer migrate export eml messages --mailbox alex@example.org
+sudo solidmailer migrate status
+```
+
+MBOX uses mboxrd escaping. EML export creates one file per message.
+**Migrations** shows progress and job IDs. To retry an interrupted import,
+repeat the original command with `--resume JOB_UUID`. Keep already imported
+rows and source identifiers unchanged. An IMAP UIDVALIDITY change requires a
+fresh review. A new job can duplicate messages. Mail migration does not copy
+server administrators, routes, passwords, signing keys or application settings.
+See [backups](BACKUPS.md) for recovery within generation 6.

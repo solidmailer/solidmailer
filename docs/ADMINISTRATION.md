@@ -5,7 +5,11 @@ Older `/#admin/...` bookmarks open the canonical `/admin/#admin/...` portal in
 the shared-host configuration. When webmail has a dedicated hostname, use the
 server’s direct `/admin/` URL.
 
-## Administrator accounts in the development build
+See [operations](OPERATIONS.md) for traffic tracking, site certificates,
+the optional admin hostname, alerts, spam quarantine, updates and migration.
+Use [Backups](BACKUPS.md) to create and verify an encrypted snapshot.
+
+## Administrator accounts
 
 After [first-run setup](INSTALL.md), use `/admin/` for the administration panel.
 The sign-in page and its session are separate from webmail at `/`. Signing out
@@ -82,7 +86,7 @@ public DNS checks. A successful DNS check counts for 24 hours. Changing the
 server hostname, webmail hostname or expected DNS addresses clears the previous result. Run **Check DNS**
 for each domain after publishing changes.
 
-**Security → Identity & renewal** controls the server time zone and optional
+**Authentication → Identity & renewal** controls the server time zone and optional
 alert email. Save an address and use **Send test** to check delivery. A local
 mailbox or external address can receive alerts for certificate failures, recent
 failed deliveries, or a data volume or mailbox at 90% usage. Each category is

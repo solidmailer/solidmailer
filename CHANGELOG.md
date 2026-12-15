@@ -1,6 +1,41 @@
 # Changelog
 
-## Unreleased · fresh installations
+## v0.2.0 · 2026-12-15
+
+**Fresh installation required.** This release uses generation 6. Keep existing
+generation 5 servers on compatible software. Read [installation](docs/INSTALL.md)
+and [moving data](docs/OPERATIONS.md#move-data) before changing servers.
+
+### Webmail
+
+- Compose plain or formatted messages with inline images, attachments,
+  signatures, templates, automatic drafts, scheduling and optional undo send.
+- Add conversations, reply all, forwarding, print, search across folders,
+  bulk actions, drag and drop, keyboard shortcuts and browser notifications.
+- Manage contacts, invitations, calendar events and files from the same
+  collections as DAV clients. Add personal filters, vacation dates, spam
+  preferences, account switching, optional two-factor authentication and
+  device history.
+- Add light, dark and system themes, an installable webmail client, additional
+  hostnames and site branding. Include an English build-time catalog for
+  webmail, administration and setup.
+
+### Mail delivery and operations
+
+- Evaluate inbound SPF, DKIM and DMARC. Add ARC and SRS for forwarding,
+  DKIM rotation, DMARC summaries and outbound reputation statistics.
+- Integrate optional Rspamd and ClamAV with scoring, quarantine, reporting
+  and sender exceptions. The default installation needs neither scanner.
+- Add MTA-STS, TLS-RPT, DNSSEC-based DANE, relay configuration, delivery
+  tracing, mailbox and domain caps, configurable retries and disk reserves.
+- Group administration tools by task. Add hostname and port controls, separate
+  site certificates, graphs, audit search, provider alerts, update history,
+  health checks, Prometheus metrics, database analysis and graceful restart.
+- Schedule verified encrypted backups with retention, S3-compatible copies
+  and mailbox restore. Import IMAP, MBOX, EML, vCard, iCalendar and CSV
+  accounts. Export MBOX and EML and resume interrupted imports.
+
+### Setup and management
 
 - Offer a dedicated webmail hostname in the setup wizard and **Admin → Webmail**.
   Redirect the original root to the standalone client while keeping setup and

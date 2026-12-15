@@ -1,8 +1,7 @@
 # Standalone webmail
 
-The development build can serve one webmail site for all hosted mail domains.
-The installer for v0.1.0 does not include this feature. The webmail client ships
-inside solidMailer and uses the same server and PostgreSQL database.
+The webmail client is embedded in the Rust server. It shares PostgreSQL and
+the mailbox, calendar, contacts and file collections used by native clients.
 
 ## Choose a webmail address
 
@@ -19,11 +18,11 @@ For example, use the following addresses for a server named `mail.example.com`.
    Add AAAA only if the VPS also serves IPv6. Keep the existing MX target.
    Use a single fully qualified hostname, without a scheme, port or wildcard.
 2. Open **Identity** in the setup wizard or **Admin → Webmail** on an existing
-   development installation. Select **Use a separate webmail hostname** and
+   installation. Select **Use a separate webmail hostname** and
    enter the full name. It must differ from the server hostname.
 3. Optionally require the extra browser password described below. Finish setup
    or choose **Save webmail settings**.
-4. Check **Admin → Security**. Automatic TLS requests one certificate for the
+4. Check **Admin → Authentication**. Automatic TLS requests one certificate for the
    server and webmail names. Both names must reach this server on TCP 80 for
    issuance and renewals. A DNS failure for either name can delay the whole
    order. With manual TLS, import a chain and key covering both hostnames.
@@ -87,3 +86,73 @@ The username option prompts for a new password. For automation,
 hostname without specifying a username keeps the current gate policy.
 `disable-gate` removes only the extra password. `use-server` also removes the
 dedicated hostname. No restart is required.
+
+## Daily use
+
+- Choose **New message** for plain text or turn on **Rich text**. Add links,
+  lists and inline images. Drop files into the editor to attach them. Use
+  **Settings → Sender preferences** to edit the text and HTML signatures
+  of each identity. Templates store a subject and body. Attachments stay
+  with the draft.
+- While you edit, webmail checks for changes every four seconds. Wait for
+  **Draft saved** before leaving. Saving needs a connection, valid addresses
+  and enough free mailbox space. Reopen saved messages in **Drafts**.
+- Immediate delivery is the default. Choose a 10 or 30 second delay for
+  **Undo send**, or schedule a future time up to one year ahead. The server
+  holds the draft until submission. The calendar button beside the folder
+  name opens scheduled messages. Cancel a send before editing its draft.
+  Cancellation leaves the draft in place. A completed delivery cannot be recalled.
+- Open **More** on a message for reply all, forwarding, forwarding the
+  original as an attachment, spam reporting, marking unread and printing.
+  **Conversation** displays related messages. Enable conversation grouping
+  in the list to show the newest matching message from each thread.
+- Select messages with the checkboxes, then mark, move, archive or trash
+  the selection. You can also drag messages onto a folder. Bulk actions
+  apply to selected messages. Open **Advanced search** for sender, recipient,
+  subject, UTC dates and attachments, including all folders.
+- Outside form fields press `C` to compose, `R` to reply, `E` to archive,
+  `J` or `K` to move between messages, `/` to search and `?` for help.
+
+**Contacts** reads and writes vCards. The first page supplies address
+suggestions in the composer. **Calendar** shows events in start order on each
+page. Create an event with guest addresses to review an invitation email.
+Open an incoming calendar attachment with **Add to calendar**. Importing
+an event saves a calendar copy without sending an RSVP. Use the iCalendar
+source editor or a CalDAV client to edit recurring events. **Files** provides
+folders, uploads, downloads and deletion on WebDAV. Updates use the saved
+entity tag to detect concurrent changes.
+
+## Personal settings
+
+Open the avatar above Sign out. Select light, dark or system appearance and
+a preferred undo delay. Browser notifications require permission and an open
+mail tab. On browsers supporting installation, use the browser's Install or
+Add to Home Screen command. Mail stays on the server. Offline navigation
+shows a reconnect link.
+
+Use **Add mailbox** to sign in to another account. Return to Settings to
+switch among up to eight accounts in this browser. Sign out clears the
+saved mailbox sessions. Sign in to administration separately.
+
+Under **Devices & two-factor authentication**, confirm your password, scan
+the QR code with an authenticator and verify a six-digit code. Mailbox
+two-factor authentication is optional and separate from administration and
+the browser password. Create app passwords for native clients when it is on.
+Review recent sign-ins and revoke devices here. An operator can remove a lost
+mailbox factor with `sudo solidmailer user reset-totp alex@example.com`.
+
+Use **Filters & vacation** to add header rules, move matching mail, set flags
+and configure a dated reply. Check the Sieve script for the evaluation order.
+**Spam preferences** sets personal allow and block lists and an optional junk
+threshold. Reporting a sender trains this mailbox and contributes to the
+administrative feedback summary.
+
+## Additional sites
+
+Under **Admin → Webmail → Add hostname**, enter another DNS name and
+optionally associate it with a mail domain. A site may use a title, a logo
+up to 128 KiB and a background up to 1 MiB in PNG, JPEG or WebP format.
+Publish DNS and set up its certificate in **Certificates**. The domain
+association controls branding and availability. Mailbox authentication
+continues to use the full address. All standalone sites share the optional
+webmail browser gate and keep separate browser cookies.

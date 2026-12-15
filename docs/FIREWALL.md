@@ -1,6 +1,6 @@
 # Firewall and network ports
 
-This guide covers the default service ports in solidMailer v0.1.0. Apply the
+This guide covers the default service ports in solidMailer v0.2.0. Apply the
 rules in both the VPS firewall and your provider firewall.
 
 For receiving Internet mail and using the built-in Let's Encrypt integration,
@@ -27,9 +27,14 @@ using 993 and SMTP submission on 465 or 587 can operate with 110, 143 and 995
 blocked. Restricting a client port to fixed source IPs requires those users
 to connect from the allowed addresses.
 
-Both 443 and 8443 serve the administration panel in v0.1.0. Apply source IP
-restrictions to both HTTPS ports when you need private panel access. Those
-restrictions also affect webmail, JMAP and DAV access on the same ports.
+Both 443 and 8443 serve the administration panel by default. To keep public
+webmail, DAV and JMAP on 443 while restricting management, first test access
+to `https://YOUR_VPS_IP:8443/admin/` from a trusted IP. Then open **Admin →
+Server settings** and turn off public administration. Restrict 8443 to your
+trusted addresses. Keep PostgreSQL, the local HTTP metrics listener and scanner
+workers private. S3 backups, HTTPS alerts, MTA-STS and updates use outbound
+HTTPS. DNS lookups, including DNSSEC and reputation checks, need a working
+resolver.
 
 Keep port 80 publicly reachable for certificate issuance and automatic renewal.
 Let's Encrypt validates from changing IP addresses and publishes no fixed
@@ -54,7 +59,7 @@ After setup, use `https://YOUR_VPS_IP:8443/` for webmail and
 For the setup token and certificate fingerprint checks, follow the
 [installation guide](INSTALL.md).
 
-### Dedicated webmail in the development build
+### Dedicated webmail
 
 [Standalone webmail](WEBMAIL.md) uses the existing HTTPS listener. Allow
 TCP 443 for webmail users and TCP 80 for automatic certificate validation

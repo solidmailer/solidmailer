@@ -96,3 +96,23 @@ Then run `cargo test --test core web_panel -- --ignored`.
 `SOLIDMAILER_BROWSER_ARTIFACTS` optionally selects a private screenshot/download
 directory. The default is ignored `web/test-results/`. Test credentials arrive
 over standard input and apply only to the disposable test database.
+
+## UI translations
+
+English is the only supplied language. Run `pnpm --dir web messages` after
+changing copy. Commit `web/locales/en.json` with the components. The extractor
+uses the Vite parser for JSX, accessible labels, form hints, messages and
+numbered template placeholders. Wrap display strings in data structures with
+`textLabel('…')`. A UI message in a standalone TypeScript module can use
+`/*i18n*/` immediately before the string. Keep protocol values, field names,
+routes, user data and server diagnostics outside translated copy.
+
+To build a new language, copy the English catalog to `web/locales/<code>.json`.
+Keep the English keys. Translate the values, preserving placeholders such as
+`{0}` and `{1}`. Use the rendered characters for entities in translated values.
+Run `SOLIDMAILER_LOCALE=<code> pnpm --dir web build` and rebuild the Rust
+binary. The build replaces display strings and the document language, with
+English fallback for missing keys. No catalog fetch is required at runtime.
+`pnpm --dir web test:api` checks freshness, parsing and placeholder handling.
+The catalog covers the browser applications and setup wizard. CLI, protocol
+responses and server diagnostics remain in English.

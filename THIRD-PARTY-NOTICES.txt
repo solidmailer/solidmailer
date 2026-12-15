@@ -257,6 +257,14 @@ crypto-common 0.2.2
 License expression: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/traits
 
+csv 1.4.0
+License expression: Unlicense OR MIT
+Source: https://github.com/BurntSushi/rust-csv
+
+csv-core 0.1.13
+License expression: Unlicense OR MIT
+Source: https://github.com/BurntSushi/rust-csv
+
 ctr 0.10.1
 License expression: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/block-modes
@@ -11613,7 +11621,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 MIT License (MIT)
-Used by: aho-corasick 1.1.5, byteorder 1.5.1, memchr 2.8.4
+Used by: aho-corasick 1.1.5, byteorder 1.5.1, csv 1.4.0, csv-core 0.1.13, memchr 2.8.4
 
 The MIT License (MIT)
 
