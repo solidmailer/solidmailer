@@ -16,6 +16,8 @@ mod query;
 mod snippets;
 mod submission_query;
 mod submissions;
+pub use submissions::scheduled::Schedule;
+pub(crate) use submissions::scheduled::worker as scheduled_worker;
 mod threads;
 pub mod types;
 use crate::{

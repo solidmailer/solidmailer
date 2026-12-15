@@ -76,6 +76,7 @@ zeroize = "1"
 ring = "0.17.14"
 data-encoding = "2.11.1"
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+csv = "1.4"
 
 [dev-dependencies]
 proptest = "1"

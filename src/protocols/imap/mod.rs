@@ -1,6 +1,6 @@
 mod fetch;
 mod search;
-mod syntax;
+pub(crate) mod syntax;
 
 use crate::{
     auth::Principal,

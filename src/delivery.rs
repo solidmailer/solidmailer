@@ -81,7 +81,14 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
         .await?;
     let outcome = tokio::time::timeout(
         Duration::from_secs(180),
-        send(app, resolver, &sender, &recipient, &raw),
+        send(
+            app,
+            resolver,
+            &sender,
+            &recipient,
+            &raw,
+            !row.get::<bool, _>("tls_report"),
+        ),
     )
     .await;
     let outcome = match outcome {
@@ -222,14 +229,34 @@ async fn send(
     sender: &str,
     recipient: &str,
     raw: &[u8],
+    record_tls: bool,
 ) -> Result<()> {
     let settings = app.settings().await?;
-    if let Some(relay) = &app.config.outbound_relay {
+    let transport = app.transport().await?;
+    let mut managed = transport.relay;
+    if let Some(r) = &mut managed
+        && r.username.is_some()
+    {
+        // Bind a secret to the exact public configuration read for this job.
+        let protected: Vec<u8> = sqlx::query_scalar(
+            "SELECT value FROM service_secrets,transport_policy WHERE purpose='relay' AND relay=$1",
+        )
+        .bind(serde_json::json!(&r))
+        .fetch_one(&app.pool)
+        .await?;
+        let secret = app.credential_key.unprotect("relay", &protected)?;
+        r.password = Some(std::str::from_utf8(&secret)?.to_owned());
+    }
+    if let Some(relay) = managed.as_ref().or(app.config.outbound_relay.as_ref()) {
         let mut builder = SmtpClientBuilder::new(relay.host.clone(), relay.port)
             .map_err(anyhow::Error::msg)?
             .implicit_tls(relay.implicit_tls)
             .helo_host(&settings.hostname)
             .timeout(Duration::from_secs(60));
+        if managed.is_some() {
+            let addresses = crate::transport::public_addresses(resolver, &relay.host).await?;
+            builder.addr = SocketAddr::new(addresses[0], relay.port).to_string();
+        }
         if let (Some(username), Some(password)) = (&relay.username, &relay.password) {
             builder = builder.credentials(Credentials::Plain {
                 username: username.clone(),
@@ -257,8 +284,27 @@ async fn send(
         .rsplit_once('@')
         .context("recipient domain is missing")?
         .1;
+    let secure_resolver = if transport.dane {
+        let mut builder = TokioResolver::builder_tokio()?;
+        builder.options_mut().validate = true;
+        Some(builder.build()?)
+    } else {
+        None
+    };
+    let resolver = secure_resolver.as_ref().unwrap_or(resolver);
+    let mut authenticated = false;
     let mut hosts = match resolver.mx_lookup(domain).await {
         Ok(records) => {
+            if transport.dane {
+                ensure!(
+                    !records
+                        .answers()
+                        .iter()
+                        .any(|r| r.proof.is_bogus() || r.proof.is_indeterminate()),
+                    "MX DNSSEC validation failed"
+                );
+                authenticated = records.answers().iter().all(|r| r.proof.is_secure());
+            }
             let mut mx: Vec<_> = records
                 .answers()
                 .iter()
@@ -288,8 +334,39 @@ async fn send(
     if hosts.is_empty() {
         hosts.push(domain.to_string());
     }
+    let sts = if transport.sts {
+        crate::transport::fetch(app, resolver, domain).await?
+    } else {
+        Default::default()
+    };
     let mut last = None;
     for host in hosts.into_iter().take(10) {
+        if crate::config::domain(&host).is_err() {
+            continue;
+        }
+        let route = match crate::transport::Route::check(
+            resolver,
+            &host,
+            authenticated,
+            &sts,
+            app.config.outbound_require_tls || transport.strict_tls,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        if !route.matches && sts.mode == "enforce" {
+            if record_tls {
+                app.tls_outcome(domain, &host, &route, "validation-failure")
+                    .await;
+            }
+            last = Some(anyhow::anyhow!("MTA-STS MX mismatch"));
+            continue;
+        }
         let addresses = match resolver.lookup_ip(&host).await {
             Ok(values) => values,
             Err(error) => {
@@ -308,12 +385,27 @@ async fn send(
                 .helo_host(&settings.hostname)
                 .timeout(Duration::from_secs(30));
             builder.addr = SocketAddr::new(address, 25).to_string();
-            let client = match builder.connect().await {
+            if let Some(connector) = &route.connector {
+                builder.tls_connector = connector.clone();
+            }
+            let connected = builder.connect().await;
+            if record_tls {
+                let result = match &connected {
+                    Ok(_) if !route.matches => "validation-failure",
+                    Ok(_) => "success",
+                    Err(mail_send::Error::MissingStartTls) => "starttls-not-supported",
+                    Err(mail_send::Error::Tls(_)) if route.kind == "tlsa" => "tlsa-invalid",
+                    Err(mail_send::Error::Tls(_)) => "certificate-not-trusted",
+                    Err(_) => "validation-failure",
+                };
+                app.tls_outcome(domain, &host, &route, result).await;
+            }
+            let client = match connected {
                 Ok(client) => Ok(boxed(client)),
-                Err(mail_send::Error::MissingStartTls) if !app.config.outbound_require_tls => {
+                Err(mail_send::Error::MissingStartTls) if !route.strict => {
                     builder.connect_plain().await.map(boxed)
                 }
-                Err(mail_send::Error::Tls(_)) if !app.config.outbound_require_tls => builder
+                Err(mail_send::Error::Tls(_)) if !route.strict => builder
                     .clone()
                     .allow_invalid_certs()
                     .connect()

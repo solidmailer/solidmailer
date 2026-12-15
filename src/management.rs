@@ -193,6 +193,16 @@ impl App {
                 .fetch_one(&mut *tx)
                 .await?;
         crate::management_access::distinct_hostnames(&hostname, &webmail)?;
+        ensure!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM browser_names WHERE hostname=$1)"
+            )
+            .bind(&hostname)
+            .fetch_one(&mut *tx)
+            .await?,
+            crate::core::invalid("Hostname is already in use")
+        );
+        sqlx::query("UPDATE sts_domains SET revision=left(replace(gen_random_uuid()::text,'-',''),24) WHERE (SELECT hostname<>$1 FROM settings)").bind(&hostname).execute(&mut *tx).await?;
         sqlx::query("UPDATE domains SET dns_revision=gen_random_uuid(),dns_passed_at=NULL WHERE (SELECT hostname<>$1 FROM settings WHERE singleton)").bind(&hostname).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM server_alerts WHERE (SELECT notification_email<>$1 FROM settings WHERE singleton)").bind(&contact).execute(&mut *tx).await?;
         sqlx::query("UPDATE settings SET hostname=$1,timezone=$2,notification_email=$3,tls_mode=$4,

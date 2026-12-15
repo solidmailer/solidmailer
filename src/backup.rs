@@ -215,6 +215,9 @@ pub fn postgres_command(program: &str, database_url: &str) -> Result<Command> {
 
 /// Back up durable PostgreSQL data and the private configuration/certificate pair.
 pub async fn create(config: &Config, _config_path: &Path, output: &Path) -> Result<()> {
+    create_archive(config, output, false).await
+}
+pub(crate) async fn create_archive(config: &Config, output: &Path, indexed: bool) -> Result<()> {
     ensure!(!output.exists(), "Backup destination already exists");
     let parent = output
         .parent()
@@ -297,6 +300,27 @@ pub async fn create(config: &Config, _config_path: &Path, output: &Path) -> Resu
         status.status.success(),
         "PostgreSQL backup failed; check connectivity, privileges and client/server versions"
     );
+    let index = temporary.path().join("mail-index.jsonl");
+    if indexed {
+        use futures::TryStreamExt;
+        // A small recovery index from the exported snapshot avoids a second
+        // copy of the message bodies and requires no CREATE DATABASE grant.
+        let mut writer = std::io::BufWriter::new(
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&index)?,
+        );
+        let mut rows=sqlx::query_scalar::<_,String>("SELECT json_build_object('owner',m.owner_id,'address',u.email,'id',m.id,'blob',m.blob_id,
+            'received',m.received_at,'flags',mm.flags,'folder',b.name)::text FROM messages m JOIN users u ON u.id=m.owner_id
+            JOIN mailbox_messages mm ON mm.message_id=m.id JOIN mailboxes b ON b.id=mm.mailbox_id AND b.owner_id=m.owner_id")
+            .fetch(&mut *transaction);
+        while let Some(row) = rows.try_next().await? {
+            writeln!(writer, "{row}")?;
+        }
+        writer.flush()?;
+    }
     transaction.commit().await?;
     let mut dump = fs::File::open(&dump_path)?;
     let mut magic = [0; 5];
@@ -336,6 +360,16 @@ pub async fn create(config: &Config, _config_path: &Path, output: &Path) -> Resu
     }
     files.insert("database.dump".into(),serde_json::json!({"bytes":database.metadata()?.len(),"sha256":hex::encode(hash.finalize())}));
     archive.append_path_with_name(&dump_path, "database.dump")?;
+    if indexed {
+        let mut file = fs::File::open(&index)?;
+        let mut digest = Sha256::new();
+        let size = std::io::copy(&mut file, &mut digest)?;
+        files.insert(
+            "mail-index.jsonl".into(),
+            serde_json::json!({"bytes":size,"sha256":hex::encode(digest.finalize())}),
+        );
+        archive.append_path_with_name(index, "mail-index.jsonl")?;
+    }
     add(&mut archive,"manifest.json",serde_json::to_string_pretty(&serde_json::json!({"format":1,"solidmailer":crate::VERSION,"created_at":chrono::Utc::now(),"database":"PostgreSQL","contains_secrets":true,"files":files}))?.as_bytes())?;
     let mut file = archive.into_inner()?.finish()?;
     file.flush()?;

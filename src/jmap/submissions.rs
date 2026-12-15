@@ -384,25 +384,12 @@ pub async fn set(
             continue;
         }
         let mut item = tx.begin().await?;
-        let result=async {
-            let raw:Option<Vec<u8>>=sqlx::query_scalar("SELECT b.raw FROM messages m JOIN blobs b ON b.id=m.blob_id WHERE m.owner_id=$1 AND m.id=$2 AND m.blob_id=$3").bind(user.id).bind(prepared.email).bind(prepared.blob).fetch_optional(&mut *item).await?;
-            let raw=raw.ok_or_else(||invalid(&["emailId"]))?;
-            let raw=mail::without_bcc(&raw);
-            let raw=app.sign_message_tx(&mut item,&prepared.identity,raw).await?;
-            let permit=app.cpu_permit()?;
-            let (raw,metadata)=tokio::task::spawn_blocking(move||->Result<_>{let _permit=permit;let metadata=mail::metadata(&raw).map_err(|_|fail("invalidEmail"))?;Ok((raw,metadata))}).await??;
-            let id=Uuid::new_v4();
-            let mut status=Map::new();
-            for address in prepared.plan.local.values().flatten() {status.insert(address.clone(),json!({"smtpReply":"250 2.0.0 Delivered to local mailbox","delivered":"yes","displayed":"unknown"}));}
-            for address in &prepared.plan.remote {status.insert(address.clone(),json!({"smtpReply":"250 2.0.0 Queued for delivery","delivered":"queued","displayed":"unknown"}));}
-            let now=Utc::now();
-            let seq=core::change(&mut item,user.id,"EmailSubmission",&id.to_string(),"created").await?;
-            sqlx::query("INSERT INTO submissions(id,owner_id,email_id,thread_id,identity_address,envelope,send_at,delivery_status,change_seq) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(id).bind(user.id).bind(prepared.email).bind(prepared.thread).bind(&prepared.identity).bind(&prepared.envelope).bind(now).bind(json!(status)).bind(seq).execute(&mut *item).await?;
-            let outcome=delivery_store::persist(app,&mut item,&prepared.plan,&prepared.from,&raw,&metadata,Some(user.id),false,Some(id)).await?;
-            let mut created=json!({"id":id,"threadId":prepared.thread,"sendAt":mime::utc(now),"undoStatus":"final","deliveryStatus":status,"dsnBlobIds":[],"mdnBlobIds":[]});
-            if request.create.and_then(|map|map.get(&key)).and_then(|value|value.get("envelope")).is_none_or(Value::is_null) {created["envelope"]=prepared.envelope.clone();}
-            Ok::<_,anyhow::Error>((id,created,outcome))
-        }.await;
+        let generated = request
+            .create
+            .and_then(|map| map.get(&key))
+            .and_then(|value| value.get("envelope"))
+            .is_none_or(Value::is_null);
+        let result = commit_submission(app, &mut item, user, &prepared, generated).await;
         match result {
             Ok((id, value, outcome)) => {
                 item.commit().await?;
@@ -551,4 +538,62 @@ pub async fn set(
         Some(json!({"accountId":user.id,"update":update,"destroy":destroy}))
     };
     Ok((response.finish(user, "EmailSubmission", old, new), followup))
+}
+
+pub(crate) mod scheduled;
+async fn commit_submission(
+    app: &App,
+    item: &mut Transaction<'_, Postgres>,
+    user: &User,
+    prepared: &Prepared,
+    generated: bool,
+) -> Result<(Uuid, Value, delivery_store::Outcome)> {
+    ensure!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM scheduled_mail WHERE message_id=$1)"
+        )
+        .bind(prepared.email)
+        .fetch_one(&mut **item)
+        .await?,
+        fail("forbidden")
+    );
+    let raw:Option<Vec<u8>>=sqlx::query_scalar("SELECT b.raw FROM messages m JOIN blobs b ON b.id=m.blob_id WHERE m.owner_id=$1 AND m.id=$2 AND m.blob_id=$3").bind(user.id).bind(prepared.email).bind(prepared.blob).fetch_optional(&mut **item).await?;
+    let raw = raw.ok_or_else(|| invalid(&["emailId"]))?;
+    let raw = mail::without_bcc(&raw);
+    let raw = app.sign_message_tx(item, &prepared.identity, raw).await?;
+    let permit = app.cpu_permit()?;
+    let (raw, metadata) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        let metadata = mail::metadata(&raw).map_err(|_| fail("invalidEmail"))?;
+        Ok((raw, metadata))
+    })
+    .await??;
+    let id = Uuid::new_v4();
+    let mut status = Map::new();
+    for address in prepared.plan.local.values().flatten() {
+        status.insert(address.clone(),json!({"smtpReply":"250 2.0.0 Delivered to local mailbox","delivered":"yes","displayed":"unknown"}));
+    }
+    for address in &prepared.plan.remote {
+        status.insert(address.clone(),json!({"smtpReply":"250 2.0.0 Queued for delivery","delivered":"queued","displayed":"unknown"}));
+    }
+    let now = Utc::now();
+    let seq = core::change(item, user.id, "EmailSubmission", &id.to_string(), "created").await?;
+    sqlx::query("INSERT INTO submissions(id,owner_id,email_id,thread_id,identity_address,envelope,send_at,delivery_status,change_seq) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(id).bind(user.id).bind(prepared.email).bind(prepared.thread).bind(&prepared.identity).bind(&prepared.envelope).bind(now).bind(json!(status)).bind(seq).execute(&mut **item).await?;
+    let outcome = delivery_store::persist(
+        app,
+        item,
+        &prepared.plan,
+        &prepared.from,
+        &raw,
+        &metadata,
+        Some(user.id),
+        false,
+        Some(id),
+    )
+    .await?;
+    let mut created = json!({"id":id,"threadId":prepared.thread,"sendAt":mime::utc(now),"undoStatus":"final","deliveryStatus":status,"dsnBlobIds":[],"mdnBlobIds":[]});
+    if generated {
+        created["envelope"] = prepared.envelope.clone();
+    }
+    Ok::<_, anyhow::Error>((id, created, outcome))
 }

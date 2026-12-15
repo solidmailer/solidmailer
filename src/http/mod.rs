@@ -23,8 +23,10 @@ use uuid::Uuid;
 mod administration;
 mod console;
 mod directory;
+mod mail_security;
 pub(crate) mod management_access;
 mod operations;
+mod organizer;
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -222,6 +224,8 @@ pub fn router(state: HttpState) -> Router {
     router
         .merge(console::routes())
         .merge(operations::routes())
+        .merge(organizer::routes(state.app.config.max_message_bytes))
+        .merge(mail_security::routes())
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
         .route("/healthz", get(health))
@@ -234,7 +238,7 @@ pub fn router(state: HttpState) -> Router {
             "/api/login",
             post(login).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/api/logout", post(logout))
+        .route("/api/logout", post(mail_security::logout))
         .route("/api/me", get(me))
         .route("/api/sender", put(directory::sender))
         .route("/api/password", put(password))
@@ -570,6 +574,10 @@ async fn setup(State(state): State<HttpState>, request: Request) -> Result<Respo
 struct Login {
     email: String,
     password: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    add: bool,
 }
 async fn login(State(state): State<HttpState>, request: Request) -> Result<Response, ApiError> {
     require_secure(request.extensions(), &state)?;
@@ -579,42 +587,13 @@ async fn login(State(state): State<HttpState>, request: Request) -> Result<Respo
         .ok_or(CoreError::Forbidden)?
         .peer
         .ip();
+    let headers = request.headers().clone();
     let Json(input) = Json::<Login>::from_request(request, &state)
         .await
-        .map_err(|_| CoreError::Invalid("invalid login request".into()))?;
-    let user = state
-        .app
-        .authenticate_password_from(&input.email, &input.password, peer)
-        .await?
-        .ok_or(CoreError::Unauthorized)?;
-    session_response(&state, user).await
+        .map_err(|_| CoreError::Invalid("Invalid login request".into()))?;
+    mail_security::login(&state, &headers, input, peer).await
 }
 
-async fn session_response(state: &HttpState, user: User) -> Result<Response, ApiError> {
-    let token = state.app.create_session(user.id).await?;
-    let mut response = Json(json!({"user":state.app.profile(&user).await?})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&format!(
-            "solidmailer_session={token}; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Strict"
-        ))?,
-    );
-    Ok(response)
-}
-
-async fn logout(State(state): State<HttpState>, actor: Actor) -> Result<Response, ApiError> {
-    if let Some(token) = actor.session {
-        state.app.logout(&token).await?;
-    }
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static(
-            "solidmailer_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict",
-        ),
-    );
-    Ok(response)
-}
 async fn me(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     Ok(Json(state.app.profile(&actor.user).await?))
 }
@@ -627,17 +606,14 @@ struct Password {
 async fn password(
     State(state): State<HttpState>,
     actor: Actor,
+    axum::Extension(t): axum::Extension<Transport>,
     Json(input): Json<Password>,
 ) -> Result<StatusCode, ApiError> {
     let current = input.current_password.ok_or(CoreError::Unauthorized)?;
-    if state
+    state
         .app
-        .authenticate_password(&actor.user.email, &current)
-        .await?
-        .is_none()
-    {
-        return Err(CoreError::Unauthorized.into());
-    }
+        .confirm_mail_password(&actor.user, &current, t.peer.ip())
+        .await?;
     state
         .app
         .set_password(&actor.user, actor.user.id, input.password)

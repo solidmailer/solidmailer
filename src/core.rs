@@ -374,7 +374,7 @@ impl App {
             return Ok(None);
         }
         let owner = sqlx::query_scalar::<_, Uuid>(
-            "SELECT owner_id FROM sessions WHERE token_hash=$1 AND expires_at>now()",
+            "WITH seen AS (UPDATE sessions SET last_seen=now() WHERE token_hash=$1 AND expires_at>now() AND last_seen<now()-interval '5 minutes') SELECT owner_id FROM sessions WHERE token_hash=$1 AND expires_at>now()",
         )
         .bind(auth::digest(secret))
         .fetch_optional(&self.pool)
@@ -857,6 +857,8 @@ impl App {
                     "MIME-Version",
                     "Content-Type",
                     "Content-Transfer-Encoding",
+                    "TLS-Report-Domain",
+                    "TLS-Report-Submitter",
                 ])
                 .sign(&raw)?
                 .to_header();

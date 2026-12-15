@@ -33,7 +33,7 @@ pub(crate) fn mime_part(part: mail_parser::MessagePart<'_>, root: Uuid) -> Resul
     super::mime::part(part, &super::types::BlobId::whole(root), &properties, 0)
 }
 
-fn context(app: &App) -> Context {
+pub(super) fn context(app: &App) -> Context {
     Context {
         created: Map::new(),
         responses: Vec::new(),

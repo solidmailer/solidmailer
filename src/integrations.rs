@@ -414,6 +414,21 @@ pub(crate) async fn validate_key(
     key: Option<&crate::credentials::Key>,
 ) -> Result<()> {
     crate::two_factor::validate_key(connection, key).await?;
+    crate::tls::validate_key(connection, key).await?;
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('service_secrets') IS NOT NULL")
+        .fetch_one(&mut *connection)
+        .await?
+    {
+        for (purpose, secret) in
+            sqlx::query_as::<_, (String, Vec<u8>)>("SELECT purpose,value FROM service_secrets")
+                .fetch_all(&mut *connection)
+                .await?
+        {
+            let _ = key
+                .ok_or_else(|| anyhow::anyhow!("Restore the matching service key"))?
+                .unprotect(&purpose, &secret)?;
+        }
+    }
     let exists: bool =
         sqlx::query_scalar("SELECT to_regclass('external_integrations') IS NOT NULL")
             .fetch_one(&mut *connection)

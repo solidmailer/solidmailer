@@ -20,7 +20,11 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+mod sites;
+pub use sites::Action;
+pub(crate) use sites::validate_key;
 pub struct TlsManager {
+    sites: RwLock<Arc<sites::Sites>>,
     config: Config,
     server: RwLock<ActiveConfig>,
     loaded_path: RwLock<PathBuf>,
@@ -74,6 +78,7 @@ impl TlsManager {
         Ok(Arc::new(Self {
             config: config.clone(),
             server: RwLock::new(server),
+            sites: RwLock::new(Arc::new(HashMap::new())),
             loaded_path: RwLock::new(actual),
             writing: Mutex::new(()),
             challenges: RwLock::new(HashMap::new()),
@@ -94,6 +99,13 @@ impl TlsManager {
         let mut config = (*active.configuration).clone();
         if http {
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let sites = self.sites.read().await.clone();
+            if !sites.is_empty() {
+                config.cert_resolver = Arc::new(sites::Resolver {
+                    sites,
+                    default: config.cert_resolver.clone(),
+                });
+            }
         }
         (Arc::new(config), active.channel_binding)
     }
@@ -256,7 +268,17 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
     let mut retry_at = tokio::time::Instant::now();
     loop {
         let work = async {
-            let settings = app.settings().await?;
+            let mut settings = app.settings().await?;
+            if !settings.webmail_hostname.is_empty()
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM host_certificates WHERE hostname=$1)",
+                )
+                .bind(&settings.webmail_hostname)
+                .fetch_one(&app.pool)
+                .await?
+            {
+                settings.webmail_hostname.clear();
+            }
             if !settings.configured || settings.tls_mode != "automatic" {
                 return Ok::<_, anyhow::Error>(false);
             }
@@ -322,6 +344,9 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
                     );
             }
         }
+        if let Err(e) = tls.renew_site(&app).await {
+            tracing::warn!(error=%e,"Additional HTTPS certificate renewal pending");
+        }
         tokio::select! { _=tokio::time::sleep(Duration::from_secs(60))=>{}, _=app.configured.notified()=>{} }
     }
 }
@@ -335,7 +360,7 @@ pub async fn finalize_order(
     issued: Result<(String, String)>,
 ) -> Result<bool> {
     let current: (String, String, String) = sqlx::query_as(
-        "SELECT hostname,tls_mode,webmail_hostname FROM settings WHERE singleton FOR UPDATE",
+        "SELECT hostname,tls_mode,CASE WHEN EXISTS(SELECT 1 FROM host_certificates WHERE hostname=webmail_hostname) THEN '' ELSE webmail_hostname END FROM settings WHERE singleton FOR UPDATE",
     )
     .fetch_one(&mut **transaction)
     .await?;

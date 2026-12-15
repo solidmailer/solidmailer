@@ -23,6 +23,7 @@ pub(crate) async fn validate_key(
     connection: &mut sqlx::PgConnection,
     key: Option<&Key>,
 ) -> Result<()> {
+    crate::mail_security::validate_key(connection, key).await?;
     if sqlx::query_scalar::<_, bool>("SELECT to_regclass('console_factors') IS NOT NULL")
         .fetch_one(&mut *connection)
         .await?
@@ -49,7 +50,7 @@ fn totp(seed: &[u8], step: i64) -> String {
     format!("{:06}", value % 1_000_000)
 }
 
-fn matches(seed: &[u8], code: &str, now: i64, last: i64) -> Option<i64> {
+pub(crate) fn matches(seed: &[u8], code: &str, now: i64, last: i64) -> Option<i64> {
     let mut matched = None;
     if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
         for step in (now - 1)..=(now + 1) {
@@ -60,7 +61,7 @@ fn matches(seed: &[u8], code: &str, now: i64, last: i64) -> Option<i64> {
     }
     matched
 }
-fn step() -> i64 {
+pub(crate) fn step() -> i64 {
     chrono::Utc::now().timestamp() / 30
 }
 

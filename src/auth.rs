@@ -34,7 +34,7 @@ impl Principal {
                 .bind(self.user.id).bind(credential).fetch_optional(pool).await?
         } else {
             sqlx::query_scalar(
-                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2",
+                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2 AND NOT EXISTS(SELECT 1 FROM mail_factors WHERE owner_id=$1 AND pending_until IS NULL)",
             )
             .bind(self.user.id)
             .bind(&self.user.email)
@@ -56,7 +56,7 @@ impl Principal {
             .await?
         } else {
             sqlx::query_scalar(
-                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2 FOR SHARE",
+                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2 AND NOT EXISTS(SELECT 1 FROM mail_factors WHERE owner_id=$1 AND pending_until IS NULL) FOR SHARE",
             )
             .bind(self.user.id)
             .bind(&self.user.email)

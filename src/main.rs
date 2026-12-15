@@ -46,6 +46,25 @@ enum Command {
     SetupToken,
     /// Print server, storage and queue status as JSON.
     Status,
+    /// Drain connections and restart the installed service.
+    Restart,
+    /// Monitor server health, maintain PostgreSQL or configure alerts.
+    #[command(subcommand)]
+    System(SystemCommand),
+    /// Schedule, run, verify and recover encrypted backups.
+    #[command(subcommand)]
+    Snapshots(SnapshotCommand),
+    /// Transfer messages, accounts, contacts and calendars.
+    #[command(subcommand)]
+    Migrate(MigrationCommand),
+    /// Verify and decrypt an encrypted backup offline.
+    UnlockBackup {
+        source: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Inspect DNS records, TLS and database status.
     Doctor,
     /// Manage independent server administrators and local access recovery.
@@ -73,6 +92,9 @@ enum Command {
     /// Monitor delivery and configure queue retries and sending limits.
     #[command(subcommand)]
     Traffic(TrafficCommand),
+    /// TLS policies, daily reporting and optional delivery relay.
+    #[command(subcommand)]
+    Transport(TransportCommand),
     /// Manage authentication checks, Rspamd, spam reports and quarantine.
     #[command(subcommand)]
     Spam(SpamCommand),
@@ -132,6 +154,10 @@ enum AdminCommand {
 }
 #[derive(Subcommand)]
 enum UserCommand {
+    /// Recover a locked-out mailbox locally and sign out browser sessions.
+    ResetTotp {
+        email: String,
+    },
     /// Choose the primary address or a permitted alias for new webmail messages.
     Sender {
         email: String,
@@ -317,6 +343,110 @@ enum TrafficCommand {
     },
 }
 #[derive(Subcommand)]
+enum MigrationCommand {
+    Status,
+    Import {
+        #[arg(value_enum)]
+        format: solidmailer::migration::Format,
+        file: PathBuf,
+        #[arg(long)]
+        mailbox: Option<String>,
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+        #[arg(long)]
+        resume: Option<uuid::Uuid>,
+    },
+    Export {
+        #[arg(value_parser=["mbox","eml"])]
+        format: String,
+        output: PathBuf,
+        #[arg(long)]
+        mailbox: String,
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+    },
+    Imap {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 993)]
+        port: u16,
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        mailbox: String,
+        #[arg(long, default_value = "INBOX")]
+        source_folder: String,
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        resume: Option<uuid::Uuid>,
+    },
+}
+#[derive(Subcommand)]
+enum SnapshotCommand {
+    Status,
+    Configure {
+        file: PathBuf,
+    },
+    Create,
+    Verify {
+        snapshot: uuid::Uuid,
+    },
+    Restore {
+        snapshot: uuid::Uuid,
+        mailbox: String,
+    },
+}
+#[derive(Subcommand)]
+enum SystemCommand {
+    Hosts,
+    ConsoleHost {
+        #[arg(default_value = "")]
+        hostname: String,
+        #[arg(long)]
+        management_port_only: bool,
+    },
+    Site {
+        file: PathBuf,
+    },
+    RemoveSite {
+        hostname: String,
+    },
+    Certificates,
+    Certificate {
+        hostname: String,
+        file: PathBuf,
+    },
+    Monitor,
+    Analyze,
+    Notifications,
+    Updates,
+    Channels {
+        file: PathBuf,
+    },
+    TestDelivery {
+        email: String,
+    },
+}
+#[derive(Subcommand)]
+enum TransportCommand {
+    Status,
+    Configure {
+        file: PathBuf,
+    },
+    Publish {
+        domain: String,
+        #[arg(value_parser=["testing","enforce","none"])]
+        mode: String,
+        #[arg(long, default_value_t = 86400)]
+        max_age: i32,
+        #[arg(long)]
+        reports: bool,
+    },
+}
+#[derive(Subcommand)]
 enum SpamCommand {
     Status,
     Reputation {
@@ -426,6 +556,10 @@ fn main() -> Result<()> {
             | Command::ManagementAccess(_)
             | Command::Webmail(_)
             | Command::Traffic(_)
+            | Command::Transport(_)
+            | Command::System(_)
+            | Command::Snapshots(_)
+            | Command::Migrate(_)
             | Command::Spam(_)
             | Command::Recover { .. }
     );
@@ -453,6 +587,9 @@ fn main() -> Result<()> {
                     UserCommand::Add { password_stdin, .. }
                     | UserCommand::Password { password_stdin, .. },
                 ) => inputs.password = Some(new_password(*password_stdin)?),
+                Command::Migrate(MigrationCommand::Imap { password_stdin, .. }) => {
+                    inputs.password = Some(imap_password(*password_stdin)?)
+                }
                 Command::Webmail(WebmailCommand::Set {
                     username: Some(_),
                     password_stdin,
@@ -570,6 +707,14 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
             )
             .await?;
         }
+        Command::UnlockBackup {
+            source,
+            key,
+            output,
+        } => solidmailer::snapshots::unlock(&source, &key, &output)?,
+        Command::Restart => {
+            solidmailer::update::restart(&load_config(&cli.config, &inputs)?).await?
+        }
         Command::Rollback => {
             let config = load_config(&cli.config, &inputs)?;
             solidmailer::update::rollback(&config).await?;
@@ -610,6 +755,15 @@ async fn account(app: &App, email: &str) -> Result<User> {
     .fetch_optional(&app.pool)
     .await?
     .context("Account not found")
+}
+
+fn imap_password(stdin: bool) -> Result<String> {
+    if !stdin {
+        return Ok(rpassword::prompt_password("Source IMAP password: ")?);
+    }
+    let mut value = String::new();
+    io::stdin().take(2051).read_to_string(&mut value)?;
+    Ok(value.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn new_password(stdin: bool) -> Result<String> {
@@ -688,6 +842,181 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 app.set_admin_active_locally(&username, false).await?
             }
         },
+        Command::Migrate(command) => {
+            let actor = administrator(&app).await?;
+            let result = match command {
+                MigrationCommand::Status => json!(app.migrations(&actor).await?),
+                MigrationCommand::Import {
+                    format,
+                    file,
+                    mailbox,
+                    folder,
+                    resume,
+                } => {
+                    let owner = if let Some(address) = mailbox {
+                        Some(account(&app, &address).await?.id)
+                    } else {
+                        None
+                    };
+                    json!({"job":app.migrate_file(&actor,owner,format,&file,&folder,resume).await?})
+                }
+                MigrationCommand::Export {
+                    format,
+                    output,
+                    mailbox,
+                    folder,
+                } => {
+                    let owner = account(&app, &mailbox).await?;
+                    json!({"count":app.export_mail(&actor,owner.id,&folder,&output,format=="mbox").await?})
+                }
+                MigrationCommand::Imap {
+                    host,
+                    port,
+                    username,
+                    mailbox,
+                    source_folder,
+                    folder,
+                    password_stdin,
+                    resume,
+                } => {
+                    let owner = account(&app, &mailbox).await?;
+                    let password = match inputs.password.take() {
+                        Some(p) => p,
+                        None => imap_password(password_stdin)?,
+                    };
+                    let source = solidmailer::migration::ImapSource {
+                        host,
+                        port,
+                        username,
+                        password: zeroize::Zeroizing::new(password),
+                        folder: source_folder,
+                    };
+                    json!({"job":app.migrate_imap(&actor,owner.id,source,&folder,resume).await?})
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Snapshots(command) => {
+            use solidmailer::snapshots::Request as Task;
+            let actor = administrator(&app).await?;
+            match command {
+                SnapshotCommand::Status => (),
+                SnapshotCommand::Configure { file } => {
+                    app.backup_schedule(&actor, serde_json::from_slice(&std::fs::read(file)?)?)
+                        .await?
+                }
+                action => {
+                    let task = match action {
+                        SnapshotCommand::Create => Task::Create,
+                        SnapshotCommand::Verify { snapshot } => Task::Verify { snapshot },
+                        SnapshotCommand::Restore { snapshot, mailbox } => {
+                            Task::Restore { snapshot, mailbox }
+                        }
+                        _ => unreachable!(),
+                    };
+                    app.queue_backup(&actor, task).await?;
+                    app.run_backup_jobs().await?;
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.backup_status(&actor).await?)?
+            );
+        }
+        Command::System(command) => {
+            let actor = administrator(&app).await?;
+            let result = match command {
+                SystemCommand::Hosts => app.browser_hosts(&actor).await?,
+                SystemCommand::ConsoleHost {
+                    hostname,
+                    management_port_only,
+                } => {
+                    app.set_console_host(
+                        &actor,
+                        solidmailer::hosts::ConsoleHost {
+                            hostname,
+                            public_https: !management_port_only,
+                        },
+                    )
+                    .await?;
+                    app.browser_hosts(&actor).await?
+                }
+                SystemCommand::Site { file } => {
+                    app.save_web_host(&actor, serde_json::from_slice(&std::fs::read(file)?)?)
+                        .await?;
+                    app.browser_hosts(&actor).await?
+                }
+                SystemCommand::RemoveSite { hostname } => {
+                    app.remove_web_host(&actor, &hostname).await?;
+                    app.browser_hosts(&actor).await?
+                }
+                SystemCommand::Certificates => {
+                    solidmailer::tls::TlsManager::open(&app.config)
+                        .await?
+                        .certificates(&app, &actor)
+                        .await?
+                }
+                SystemCommand::Certificate { hostname, file } => {
+                    let tls = solidmailer::tls::TlsManager::open(&app.config).await?;
+                    tls.certificate_action(
+                        &app,
+                        &actor,
+                        &hostname,
+                        serde_json::from_slice(&std::fs::read(file)?)?,
+                    )
+                    .await?;
+                    tls.certificates(&app, &actor).await?
+                }
+                SystemCommand::Analyze => {
+                    app.maintain_database(&actor).await?;
+                    app.monitor(&actor).await?
+                }
+                SystemCommand::Monitor => app.monitor(&actor).await?,
+                SystemCommand::Updates => solidmailer::update::catalog().await?,
+                SystemCommand::Notifications => app.notification_center(&actor).await?,
+                SystemCommand::Channels { file } => {
+                    app.set_channels(&actor, serde_json::from_slice(&std::fs::read(file)?)?)
+                        .await?;
+                    app.notification_center(&actor).await?
+                }
+                SystemCommand::TestDelivery { email } => {
+                    app.test_delivery(&actor, &email).await?;
+                    json!({"queued":true})
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Transport(command) => {
+            let actor = administrator(&app).await?;
+            match command {
+                TransportCommand::Status => (),
+                TransportCommand::Configure { file } => {
+                    app.set_transport(&actor, serde_json::from_slice(&std::fs::read(file)?)?)
+                        .await?
+                }
+                TransportCommand::Publish {
+                    domain,
+                    mode,
+                    max_age,
+                    reports,
+                } => {
+                    app.set_domain_policy(
+                        &actor,
+                        &domain,
+                        solidmailer::transport::DomainPolicy {
+                            mode,
+                            max_age,
+                            reports,
+                        },
+                    )
+                    .await?
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.transport_status(&actor).await?)?
+            );
+        }
         Command::Spam(command) => {
             let actor = administrator(&app).await?;
             let result = match command {
@@ -1031,6 +1360,7 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                         .await?;
                     println!("Created {} ({})", user.email, user.id);
                 }
+                UserCommand::ResetTotp { email } => app.reset_mail_factor(&admin, &email).await?,
                 UserCommand::Password {
                     email,
                     password_stdin,

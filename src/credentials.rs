@@ -50,8 +50,20 @@ impl Key {
         Ok(zeroize::Zeroizing::new(seed))
     }
     pub fn seal_integration(&self, secret: &[u8]) -> Result<Vec<u8>> {
+        self.protect("cloudflare", secret)
+    }
+    pub fn open_integration(&self, stored: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.unprotect("cloudflare", stored)
+    }
+    pub fn protect(&self, purpose: &str, secret: &[u8]) -> Result<Vec<u8>> {
         ensure!(
-            !secret.is_empty() && secret.len() <= 4096,
+            !secret.is_empty()
+                && secret.len()
+                    <= if purpose.starts_with("tls.host.") {
+                        65536
+                    } else {
+                        4096
+                    },
             "Invalid integration token length"
         );
         let mut nonce = [0u8; 12];
@@ -62,16 +74,21 @@ impl Key {
                 &Nonce::from(nonce),
                 Payload {
                     msg: secret,
-                    aad: b"solidmailer.integration.cloudflare.v1",
+                    aad: format!("solidmailer.integration.{purpose}.v1").as_bytes(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("Cannot protect integration token"))?;
         Ok([nonce.as_slice(), encrypted.as_slice()].concat())
     }
 
-    pub fn open_integration(&self, stored: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    pub fn unprotect(&self, purpose: &str, stored: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         ensure!(
-            (29..=4124).contains(&stored.len()),
+            (29..=if purpose.starts_with("tls.host.") {
+                65564
+            } else {
+                4124
+            })
+                .contains(&stored.len()),
             "Invalid encrypted integration token"
         );
         let secret = self
@@ -80,7 +97,7 @@ impl Key {
                 &Nonce::from(<[u8; 12]>::try_from(&stored[..12])?),
                 Payload {
                     msg: &stored[12..],
-                    aad: b"solidmailer.integration.cloudflare.v1",
+                    aad: format!("solidmailer.integration.{purpose}.v1").as_bytes(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("Integration token key does not match the database"))?;

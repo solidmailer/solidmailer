@@ -1077,3 +1077,98 @@ async fn standalone_webmail_cli_and_obsolete_certificate_order() {
     assert_eq!(f.app.settings().await.unwrap().webmail_hostname, "");
     f.close().await;
 }
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn branded_alias_admin_binding_and_sni() {
+    use solidmailer::{
+        hosts::{ConsoleHost, WebHost},
+        tls::Action,
+    };
+    let f = Fixture::new().await;
+    f.admin().await;
+    let op = f.operator().await;
+    let app = &f.app;
+    let tls = TlsManager::open(&app.config).await.unwrap();
+    let r = solidmailer::http::router(HttpState {
+        app: app.clone(),
+        tls: tls.clone(),
+    });
+    let site = "inbox.example.test";
+    app.save_web_host(
+        &op,
+        WebHost {
+            hostname: site.into(),
+            domain: Some("example.test".into()),
+            title: "North".into(),
+            logo: String::new(),
+            background: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let get = |host: &'static str, path: &'static str| {
+        request_host(&r, "GET", (host, path), None, None, Value::Null, true)
+    };
+    assert_eq!(get(site, "/api/branding").await.body["title"], "North");
+    assert_eq!(get(site, "/admin/").await.status, 404);
+    assert_eq!(get(site, "/").await.status, 200);
+    let name = "admin.example.test";
+    app.set_console_host(
+        &op,
+        ConsoleHost {
+            hostname: name.into(),
+            public_https: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(get("mail.example.test", "/admin/").await.status, 404);
+    assert_eq!(get(name, "/admin/").await.status, 200);
+    app.set_console_host(
+        &op,
+        ConsoleHost {
+            hostname: name.into(),
+            public_https: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(get("admin.example.test:8443", "/admin/").await.status, 404);
+    assert_eq!(get(site, "/").await.status, 200);
+    let pair = rcgen::generate_simple_self_signed(vec![site.to_owned()]).unwrap();
+    let cert = pair.cert.der().clone();
+    let request = || Action {
+        action: "import".into(),
+        accept_acme_terms: false,
+        certificate: pair.cert.pem(),
+        private_key: pair.signing_key.serialize_pem(),
+    };
+    assert!(
+        tls.certificate_action(app, &op, name, request())
+            .await
+            .is_err()
+    );
+    tls.certificate_action(app, &op, site, request())
+        .await
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls.server_config(true).await);
+    let (a, b) = tokio::io::duplex(128 * 1024);
+    let (server, client) = tokio::join!(
+        acceptor.accept(a),
+        connector.connect(rustls::pki_types::ServerName::try_from(site).unwrap(), b)
+    );
+    client.unwrap();
+    server.unwrap();
+    assert_eq!(
+        tls.certificates(app, &op).await.unwrap()["history"][0]["hostname"],
+        site
+    );
+    f.close().await;
+}

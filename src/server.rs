@@ -38,6 +38,7 @@ enum Protocol {
 pub async fn run(app: Arc<App>) -> Result<()> {
     let _logs = crate::logging::Guard(crate::logging::start(app.clone()).await);
     let manager = TlsManager::open(&app.config).await?;
+    manager.load_sites(&app).await?;
     let state = HttpState {
         app: app.clone(),
         tls: manager.clone(),
@@ -77,11 +78,17 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     let mut tasks = JoinSet::new();
     for (protocol, listener) in listeners {
         tracing::info!(?protocol,address=%listener.local_addr()?,"listener ready");
+        let management = matches!(protocol, Protocol::Https)
+            && config.management_https_bind != config.https_bind
+            && listener.local_addr().ok() == config.management_https_bind;
         tasks.spawn(listen(
             app.clone(),
             manager.clone(),
             if matches!(protocol, Protocol::Acme) {
                 acme.clone()
+            } else if management {
+                http.clone()
+                    .layer(axum::Extension(http::management_access::ManagementListener))
             } else {
                 http.clone()
             },
@@ -93,6 +100,9 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     let renewal = tokio::spawn(tls::maintain(app.clone(), manager));
     let delivery = tokio::spawn(crate::delivery::worker(app.clone()));
     let cleanup = tokio::spawn(housekeeping(app.clone()));
+    let scheduled = tokio::spawn(crate::jmap::scheduled_worker(app.clone()));
+    let backups = tokio::spawn(crate::snapshots::worker(app.clone()));
+    let monitor = tokio::spawn(provider_loop(app.clone()));
     let outcome = tokio::select! {
         signal=shutdown_signal()=>signal,
         ended=tasks.join_next()=>match ended {Some(Ok(Err(error)))=>Err(error),Some(Err(error))=>Err(error.into()),_=>Err(anyhow::anyhow!("A listener stopped unexpectedly"))},
@@ -111,7 +121,10 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     renewal.abort();
     delivery.abort();
     cleanup.abort();
-    let _ = tokio::join!(renewal, delivery, cleanup);
+    scheduled.abort();
+    backups.abort();
+    monitor.abort();
+    let _ = tokio::join!(renewal, delivery, cleanup, monitor, backups, scheduled);
     app.pool.close().await;
     outcome
 }
@@ -243,7 +256,7 @@ async fn housekeeping(app: Arc<App>) {
     loop {
         interval.tick().await;
         let result=async {
-            sqlx::raw_sql("DELETE FROM console_sessions WHERE expires_at<=now(); DELETE FROM console_factors WHERE pending_until<=now(); DELETE FROM console_recovery WHERE expires_at<=now()").execute(&app.pool).await?;
+            sqlx::raw_sql("DELETE FROM mail_logins WHERE created_at<now()-interval '90 days'; DELETE FROM mail_factors WHERE pending_until<=now(); DELETE FROM console_sessions WHERE expires_at<=now(); DELETE FROM console_factors WHERE pending_until<=now(); DELETE FROM console_recovery WHERE expires_at<=now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM browser_access_sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
@@ -255,14 +268,27 @@ async fn housekeeping(app: Arc<App>) {
             sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.collect_blobs().await?;
             app.trim_tracking().await?;
+            sqlx::query("DELETE FROM certificate_history WHERE created_at<now()-interval '365 days'").execute(&app.pool).await?;
             app.trim_spam().await?;
             sqlx::query("DELETE FROM dkim_rotation WHERE retire_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM aggregate_reports WHERE received_at<now()-interval '90 days'").execute(&app.pool).await?;
             app.server_alerts().await?;
+            app.tls_maintenance().await?;
             Ok::<_,anyhow::Error>(())
         }.await;
         if let Err(error) = result {
             tracing::warn!(error=%error,"scheduled cleanup failed");
+        }
+    }
+}
+
+async fn provider_loop(app: Arc<App>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if app.notify_providers().await.is_err() {
+            tracing::warn!("Notification service unavailable");
         }
     }
 }

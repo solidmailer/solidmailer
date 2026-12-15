@@ -41,16 +41,20 @@ type Tx<'a> = Transaction<'a, Postgres>;
 impl App {
     pub async fn rules(&self, actor: &User, owner: Uuid) -> Result<Rules> {
         let mut tx = self.pool.begin().await?;
-        Scope::load(&mut tx, actor, false)
-            .await?
-            .account(&mut tx, owner)
-            .await?;
+        if actor.id != owner {
+            Scope::load(&mut tx, actor, false)
+                .await?
+                .account(&mut tx, owner)
+                .await?;
+        }
         let rules = load(&mut tx, owner).await?.unwrap_or_default();
         tx.commit().await?;
         Ok(rules)
     }
     pub async fn set_rules(&self, actor: &User, owner: Uuid, rules: Rules) -> Result<()> {
-        self.require_operator(actor).await?;
+        if actor.id != owner {
+            self.require_operator(actor).await?;
+        }
         ensure!(
             rules.sieve.len() <= 16384
                 && rules.vacation.len() <= 8192
@@ -65,10 +69,15 @@ impl App {
         );
         validate(&rules.sieve)?;
         let mut tx = self.pool.begin().await?;
-        let email = Scope::load(&mut tx, actor, true)
-            .await?
-            .account(&mut tx, owner)
-            .await?;
+        let email = if actor.id == owner {
+            core::lock_owner(&mut tx, owner).await?;
+            actor.email.clone()
+        } else {
+            Scope::load(&mut tx, actor, true)
+                .await?
+                .account(&mut tx, owner)
+                .await?
+        };
         sqlx::query("INSERT INTO mail_rules(owner_id,sieve,vacation,subject,starts_at,ends_at,days) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(owner_id) DO UPDATE SET sieve=$2,vacation=$3,subject=$4,starts_at=$5,ends_at=$6,days=$7")
             .bind(owner).bind(rules.sieve).bind(rules.vacation).bind(rules.subject).bind(rules.starts_at).bind(rules.ends_at).bind(rules.days).execute(&mut *tx).await?;
         directory::audit(&mut tx, actor, "mail.rules.updated", &email).await?;

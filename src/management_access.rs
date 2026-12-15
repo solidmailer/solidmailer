@@ -204,6 +204,8 @@ impl PreparedWebmail {
         server: &str,
     ) -> Result<WebmailStatus> {
         distinct_hostnames(server, &self.hostname)?;
+        ensure!(sqlx::query_scalar::<_,bool>("SELECT $1='' OR ($1<>admin_hostname AND NOT EXISTS(SELECT 1 FROM sts_domains WHERE 'mta-sts.'||domain=$1)) FROM settings")
+          .bind(&self.hostname).fetch_one(&mut **tx).await?,invalid("Hostname is already in use"));
         self.gate.save(tx, Portal::Webmail).await?;
         let changed = sqlx::query(
             "UPDATE settings SET webmail_hostname=$1,updated_at=now(),
@@ -265,7 +267,8 @@ impl App {
         Ok(sqlx::query_as(
             "SELECT enabled,username,password_hash,version FROM browser_access
                 WHERE portal=$1 AND ($1='management' OR
-                    EXISTS(SELECT 1 FROM settings WHERE singleton AND webmail_hostname=$2))",
+                    EXISTS(SELECT 1 FROM settings WHERE singleton AND webmail_hostname=$2)
+                    OR EXISTS(SELECT 1 FROM webmail_hosts w LEFT JOIN domains d ON d.name=w.domain WHERE w.hostname=$2 AND (w.domain IS NULL OR d.active)))",
         )
         .bind(portal.name())
         .bind(hostname)

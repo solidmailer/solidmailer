@@ -14,7 +14,7 @@ use uuid::Uuid;
 type Tx<'a> = Transaction<'a, Postgres>;
 
 impl App {
-    async fn notice(
+    pub(crate) async fn notice(
         &self,
         tx: &mut Tx<'_>,
         to: &str,
@@ -166,7 +166,12 @@ impl App {
         Ok(())
     }
 
-    async fn alert(&self, actor: Option<&User>, category: &str, body: &str) -> Result<()> {
+    pub(crate) async fn alert(
+        &self,
+        actor: Option<&User>,
+        category: &str,
+        body: &str,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if let Some(user) = actor {
             lock_admin(&mut tx, user).await?;
@@ -175,24 +180,48 @@ impl App {
             sqlx::query_scalar("SELECT notification_email FROM settings WHERE singleton FOR SHARE")
                 .fetch_one(&mut *tx)
                 .await?;
-        ensure!(
-            !address.is_empty(),
-            invalid("Save an alert email address first")
-        );
+        let event = match category {
+            "Certificate error" => "certificates",
+            "Storage warning" => "storage",
+            "Delivery failures" => "delivery",
+            "Backup error" => "backup",
+            "Update available" => "updates",
+            _ => "services",
+        };
+        let (email, external, enabled): (bool, bool, bool) =
+            sqlx::query_as("SELECT email,provider<>'off',$1=ANY(categories) FROM operations")
+                .bind(event)
+                .fetch_one(&mut *tx)
+                .await?;
+        if actor.is_none() && !enabled {
+            return Ok(());
+        }
         let interval = if actor.is_some() { 60 } else { 86400 };
         if sqlx::query("INSERT INTO server_alerts(category,sent_at) VALUES($1,now()) ON CONFLICT(category) DO UPDATE SET sent_at=now() WHERE server_alerts.sent_at<now()-make_interval(secs=>$2)").bind(category).bind(f64::from(interval)).execute(&mut *tx).await?.rows_affected()==0 {
             ensure!(actor.is_none(),CoreError::RateLimited);
             return Ok(())
         }
-        let notices = self
-            .notice(
+        sqlx::query(
+            "INSERT INTO notifications(category,title,body,external_status) VALUES($1,$2,$3,$4)",
+        )
+        .bind(event)
+        .bind(category)
+        .bind(body)
+        .bind(if external { "pending" } else { "off" })
+        .execute(&mut *tx)
+        .await?;
+        let notices = if email && !address.is_empty() {
+            self.notice(
                 &mut tx,
                 &address,
                 &format!("solidMailer • {category}"),
                 body,
                 false,
             )
-            .await?;
+            .await?
+        } else {
+            vec![]
+        };
         tx.commit().await?;
         for (id, seq) in notices {
             self.notify(id, seq, "Email");
@@ -209,10 +238,10 @@ impl App {
     }
     pub async fn server_alerts(&self) -> Result<()> {
         let settings = self.settings().await?;
-        if !settings.configured || settings.notification_email.is_empty() {
+        if !settings.configured {
             return Ok(());
         }
-        if settings.tls_status == "error" {
+        if settings.tls_status == "error" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM host_certificates WHERE status='error' OR expires_at<now()+interval '10 days')").fetch_one(&self.pool).await? {
             self.alert(None,"Certificate error","Automatic certificate issuance failed. Review the TLS status in the administration panel.").await?;
         }
         let usage = rustix::fs::statvfs(&self.config.data_dir)?;

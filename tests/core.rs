@@ -15,10 +15,20 @@ mod native_http;
 #[path = "support/credential_sessions.rs"]
 mod credential_sessions;
 
+#[path = "support/migration.rs"]
+mod migration;
+#[path = "support/operations.rs"]
+mod operations;
+#[path = "support/scheduled.rs"]
+mod scheduled;
 #[path = "support/screening.rs"]
 mod screening;
+#[path = "support/snapshots.rs"]
+mod snapshots;
 #[path = "support/traffic.rs"]
 mod traffic;
+#[path = "support/transport.rs"]
+mod transport;
 
 #[path = "support/console.rs"]
 mod console;

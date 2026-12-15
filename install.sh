@@ -438,7 +438,7 @@ PY
 install -d -m 755 /usr/local/bin
 ln -s /opt/solidmailer/current/solidmailer /usr/local/bin/solidmailer
 # pg_dump must be the same major version as the database for CLI backups/updates.
-if [ "$sm_pg_bin" != /usr/bin ]; then ln -s "$sm_pg_bin/pg_dump" "$sm_root/pg_dump"; fi
+if [ "$sm_pg_bin" != /usr/bin ]; then ln -s "$sm_pg_bin/pg_dump" "$sm_root/pg_dump"; ln -s "$sm_pg_bin/pg_restore" "$sm_root/pg_restore"; fi
 if [ "$sm_manager" = systemd ]; then
     cat > /etc/systemd/system/solidmailer.service <<'UNIT'
 [Unit]

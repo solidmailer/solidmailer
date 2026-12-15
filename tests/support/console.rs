@@ -542,3 +542,114 @@ async fn profile_address_changes_and_password_updates_invalidate_old_access() {
     );
     f.close().await;
 }
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn mailbox_totp_revocation_and_app_password() {
+    use solidmailer::tls::TlsManager;
+    let f = Fixture::new().await;
+    let a = f.admin().await;
+    let op = f.operator().await;
+    let app = &f.app;
+    let auth = app.create_session(a.id).await.unwrap();
+    let old = app.create_session(a.id).await.unwrap();
+    let router = router(HttpState {
+        app: app.clone(),
+        tls: TlsManager::open(&app.config).await.unwrap(),
+    });
+    let pass = "correct admin test password";
+    let origin = Some("https://mail.example.test");
+    let (status, _, start) = http_request(
+        &router,
+        "POST",
+        "/api/mail/factor/start",
+        Some(&auth),
+        origin,
+        json!({"password":pass}),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200, "{start:?}");
+    let secret = start["secret"].as_str().unwrap();
+    let otp = code(secret, 0);
+    assert_eq!(
+        http_request(
+            &router,
+            "POST",
+            "/api/mail/factor/finish",
+            Some(&auth),
+            origin,
+            json!({"code":otp}),
+            true
+        )
+        .await
+        .0,
+        200
+    );
+    assert!(app.session(&old).await.unwrap().is_none());
+    assert!(app.session(&auth).await.unwrap().is_some());
+    assert!(app.authenticate(&a.email, pass).await.unwrap().is_none());
+    let (_, application) = app.create_app_password(a.id, "Calendar").await.unwrap();
+    assert!(
+        app.authenticate(&a.email, &application)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let login = |c: String| json!({"email":a.email,"password":pass,"code":c});
+    let (_, headers, challenge) = http_request(
+        &router,
+        "POST",
+        "/api/login",
+        None,
+        origin,
+        login(String::new()),
+        true,
+    )
+    .await;
+    assert_eq!(challenge["challenge"], "totp");
+    assert!(!headers.contains_key("set-cookie"));
+    assert_eq!(
+        http_request(
+            &router,
+            "POST",
+            "/api/login",
+            None,
+            origin,
+            login(otp),
+            true
+        )
+        .await
+        .0,
+        401
+    );
+    let (status, headers, _) = http_request(
+        &router,
+        "POST",
+        "/api/login",
+        None,
+        origin,
+        login(code(secret, 1)),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(headers.contains_key("set-cookie"));
+    let devices = app.devices(&a, &auth).await.unwrap();
+    let id = devices["history"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    app.revoke_device(&a, id).await.unwrap();
+    assert_eq!(
+        app.devices(&a, &auth).await.unwrap()["active"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    app.reset_mail_factor(&op, &a.email).await.unwrap();
+    assert!(app.authenticate(&a.email, pass).await.unwrap().is_some());
+    f.close().await;
+}

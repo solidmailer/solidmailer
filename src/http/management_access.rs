@@ -74,6 +74,9 @@ fn mail_path(path: &str) -> bool {
                 | "/app.css"
                 | "/assets/mark.svg"
                 | "/api/status"
+                | "/api/branding"
+                | "/manifest.webmanifest"
+                | "/sw.js"
                 | "/jmap"
                 | "/jmap/"
                 | "/jmap/events"
@@ -98,6 +101,17 @@ pub(crate) fn matches_host(headers: &HeaderMap, hostname: &str) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct WebmailOnly;
 
+#[derive(Clone, Copy)]
+pub struct ManagementListener;
+pub fn hostname(headers: &HeaderMap) -> String {
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<axum::http::uri::Authority>().ok())
+        .map(|s| s.host().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 pub(super) async fn browser_access(
     State(state): State<HttpState>,
     mut request: Request,
@@ -107,18 +121,37 @@ pub(super) async fn browser_access(
     let api = path.starts_with("/api/");
     let admin_page = path.starts_with("/admin/");
     let admin_api = path == "/api/admin" || path.starts_with("/api/admin/");
-    let webmail: String =
-        match sqlx::query_scalar("SELECT webmail_hostname FROM settings WHERE singleton")
-            .fetch_one(&state.app.pool)
-            .await
-        {
-            Ok(name) => name,
-            Err(error) => return ApiError::from(error).into_response(),
-        };
     if request.headers().get_all(header::HOST).iter().count() > 1 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let standalone = matches_host(request.headers(), &webmail);
+    let host = hostname(request.headers());
+    let management = request.extensions().get::<ManagementListener>().is_some();
+    let (webmail,console,public,alias,configured):(String,String,bool,Option<bool>,bool)=match sqlx::query_as(
+        "SELECT webmail_hostname,admin_hostname,admin_on_https,(SELECT w.domain IS NULL OR d.active FROM webmail_hosts w LEFT JOIN domains d ON d.name=w.domain WHERE w.hostname=$1),configured FROM settings WHERE singleton"
+    ).bind(&host).fetch_one(&state.app.pool).await{Ok(v)=>v,Err(e)=>return ApiError::from(e).into_response()};
+    let is_console = !console.is_empty() && host == console;
+    if configured
+        && !management
+        && (admin_page || admin_api || path == "/admin" || path == "/api/setup" || path == "/setup")
+        && (!public || (!console.is_empty() && !is_console))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if is_console && !management {
+        if !public {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if path == "/" {
+            return Redirect::temporary("/admin/").into_response();
+        }
+        if mail_api(path) || path.starts_with("/jmap") || path.starts_with("/dav/") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    if alias == Some(false) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let standalone = matches_host(request.headers(), &webmail) || alias == Some(true);
     let gate = if standalone {
         if !mail_path(path) {
             return StatusCode::NOT_FOUND.into_response();
@@ -156,7 +189,7 @@ pub(super) async fn browser_access(
             request.extensions().get::<Transport>().copied(),
             portal,
             entry,
-            &webmail,
+            if standalone { &host } else { &webmail },
         )
         .await
         {

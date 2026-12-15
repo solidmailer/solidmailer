@@ -76,6 +76,12 @@ pub fn relevant(record: &Record, content: &str) -> bool {
     if record.kind != "TXT" {
         return true;
     }
+    if record.name.starts_with("_mta-sts.") {
+        return content.starts_with("v=STSv1");
+    }
+    if record.name.starts_with("_smtp._tls.") {
+        return content.starts_with("v=TLSRPTv1");
+    }
     if record.name.starts_with("_dmarc.") {
         return content.to_ascii_lowercase().starts_with("v=dmarc1");
     }
@@ -93,6 +99,9 @@ pub fn matches(record: &Record, content: &str, priority: Option<u16>) -> bool {
                 && priority == record.priority
         }
         "A" | "AAAA" => content.parse::<IpAddr>().ok() == record.content.parse::<IpAddr>().ok(),
+        "TXT" if record.name.starts_with("_mta-sts.") || record.name.starts_with("_smtp._tls.") => {
+            tags(content) == tags(&record.content)
+        }
         "TXT" if record.name.starts_with("_dmarc.") => {
             let values = tags(content);
             values
@@ -209,16 +218,40 @@ impl App {
             .bind(&domain).fetch_optional(&self.pool).await? {
             records.push(Record{kind:"TXT".into(), name:format!("{selector}._domainkey.{domain}"),content:format!("v=DKIM1; k=rsa; p={key}"),priority:None});
         }
+        let publish: Option<(String, bool)> =
+            sqlx::query_as("SELECT revision,reports FROM sts_domains WHERE domain=$1")
+                .bind(&domain)
+                .fetch_optional(&self.pool)
+                .await?;
+        let mut names = vec![hostname.clone(), settings.webmail_hostname.clone()];
+        let sites:Vec<String>=sqlx::query_scalar("SELECT hostname FROM browser_names WHERE right(hostname,length($1)+1)='.'||$1 AND hostname<>$2").bind(&domain).bind(&hostname).fetch_all(&self.pool).await?;
+        names.extend(sites);
+        if let Some((revision, reports)) = publish {
+            records.push(Record {
+                kind: "TXT".into(),
+                name: format!("_mta-sts.{domain}"),
+                content: format!("v=STSv1; id={revision}"),
+                priority: None,
+            });
+            if reports {
+                records.push(Record {
+                    kind: "TXT".into(),
+                    name: format!("_smtp._tls.{domain}"),
+                    content: format!("v=TLSRPTv1; rua=mailto:tlsrpt@{domain}"),
+                    priority: None,
+                });
+            }
+            names.push(format!("mta-sts.{domain}"));
+        }
         let identity = self.dns_identity().await?;
+        names.sort();
+        names.dedup();
         for (kind, ip) in [
             ("A", identity.ipv4.map(|v| v.to_string())),
             ("AAAA", identity.ipv6.map(|v| v.to_string())),
         ] {
             if let Some(content) = ip {
-                for name in [&hostname, &settings.webmail_hostname]
-                    .into_iter()
-                    .filter(|name| !name.is_empty())
-                {
+                for name in names.iter().filter(|name| !name.is_empty()) {
                     records.push(Record {
                         kind: kind.into(),
                         name: name.clone(),

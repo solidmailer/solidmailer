@@ -655,6 +655,43 @@ fn atomic_json(root: &Path, state: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+pub async fn restart(config: &Config) -> Result<()> {
+    Service::detect()?.run("restart").await?;
+    healthy(config, crate::VERSION).await
+}
+/// Only a verified manifest can make a version compatible. Render GitHub
+/// release notes as plain text in the panel.
+pub async fn catalog() -> Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    let client = client()?;
+    let releases: Vec<Value> = serde_json::from_slice(
+        &small(
+            &client,
+            &format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=10"),
+            2 * 1024 * 1024,
+        )
+        .await?,
+    )?;
+    let mut versions = Vec::new();
+    for r in releases
+        .iter()
+        .filter(|r| r["draft"] == false && r["prerelease"] == false)
+    {
+        let Some(tag) = r["tag_name"].as_str() else {
+            continue;
+        };
+        if let Some(version) = tag.strip_prefix('v').and_then(|v| Version::parse(v).ok()) {
+            versions.push(json!({"version":version.to_string(),"published":r["published_at"],"changelog":r["body"].as_str().unwrap_or("").chars().take(16384).collect::<String>()}));
+        }
+    }
+    let latest = available(None).await?;
+    Ok(
+        json!({"installed":crate::VERSION,"schema":DATABASE_SCHEMA,"target":target()?,"latest":latest.manifest.version,
+        "newer":Version::parse(&latest.manifest.version)?>Version::parse(crate::VERSION)?,
+        "compatible":latest.manifest.database_schema==DATABASE_SCHEMA,"versions":versions}),
+    )
+}
+
 enum Service {
     Systemd,
     OpenRc,

@@ -106,6 +106,7 @@ impl App {
     }
 
     pub(crate) async fn receive_aggregate(&self, raw: &[u8], recipients: &[String]) -> Result<()> {
+        self.receive_tls_report(raw, recipients).await?;
         let targets: Vec<_> = recipients
             .iter()
             .filter_map(|v| v.strip_prefix("dmarc@"))
@@ -149,7 +150,7 @@ impl Summary {
     }
 }
 const MAX: u64 = 4 * 1024 * 1024;
-fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= MAX as usize, "Large report");
     let reader: Box<dyn Read + '_> = if bytes.starts_with(&[31, 139]) {
         Box::new(flate2::read::GzDecoder::new(bytes))
