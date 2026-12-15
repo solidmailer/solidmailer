@@ -39,21 +39,32 @@ struct Fixture {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL, Node.js and the Playwright Chromium browser"]
 async fn web_panel_works_in_a_real_browser() {
-    browser_test(false).await;
+    browser_test("full").await;
 }
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Chromium"]
 async fn web_panel_mobile_domainless_setup() {
-    browser_test(true).await;
+    browser_test("domainless").await;
 }
-async fn browser_test(domainless: bool) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Chromium"]
+async fn web_panel_standalone_webmail() {
+    browser_test("webmail").await;
+}
+async fn browser_test(scenario: &str) {
     use solidmailer::{
         http::{HttpState, Transport},
         net::Wire,
         tls::TlsManager,
     };
     use tokio::io::AsyncWriteExt;
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    if scenario == "webmail" {
+        Arc::get_mut(&mut fixture.app).unwrap().config.https_bind =
+            Some(listener.local_addr().unwrap());
+    }
     let token =
         std::fs::read_to_string(fixture.app.config.data_dir.join("bootstrap-token")).unwrap();
     let tls = TlsManager::open(&fixture.app.config).await.unwrap();
@@ -91,8 +102,6 @@ async fn browser_test(domainless: bool) {
             }
         },
     ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
@@ -112,7 +121,7 @@ async fn browser_test(domainless: bool) {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let input = serde_json::json!({"domainless":domainless,"token":token.trim(),"operatorPassword":"correct browser operator password","adminPassword":"correct browser admin password","userPassword":"correct browser user password"});
+    let input = serde_json::json!({"scenario":scenario,"token":token.trim(),"operatorPassword":"correct browser operator password","adminPassword":"correct browser admin password","userPassword":"correct browser user password"});
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
@@ -131,7 +140,7 @@ async fn browser_test(domainless: bool) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if domainless {
+    if scenario != "full" {
         fixture.close().await;
         return;
     }
@@ -177,6 +186,7 @@ impl Fixture {
     }
     fn setup() -> Setup {
         Setup {
+            webmail: None,
             hostname: "mail.example.test".into(),
             domain: "example.test".into(),
             admin_username: "operator".into(),
@@ -5784,7 +5794,7 @@ async fn recovered_database_refuses_an_old_app_but_allows_a_fresh_process() {
         "an old App reconnected across recovery and can apply cached native IDs"
     );
     let reopened = App::open(config).await.unwrap();
-    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM management_access_sessions")
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM browser_access_sessions")
         .fetch_one(&reopened.pool)
         .await
         .unwrap();

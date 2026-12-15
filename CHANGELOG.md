@@ -2,6 +2,12 @@
 
 ## Unreleased · fresh installations
 
+- Offer a dedicated webmail hostname in the setup wizard and **Admin → Webmail**.
+  Redirect the original root to the standalone client while keeping setup and
+  administration on the server. Add optional, independent webmail Basic Auth,
+  mailbox sign-in and local CLI controls. See [standalone webmail](docs/WEBMAIL.md).
+- Include the new hostname in automatic certificate requests, manual certificate
+  checks, public DNS diagnostics and Cloudflare record previews.
 - Set up an independent server administrator, hostname and time zone. Adding
   mail domains and mailboxes can wait until after setup.
 - Choose automatic Let’s Encrypt without a contact address, manual import or

@@ -23,7 +23,7 @@ use uuid::Uuid;
 mod administration;
 mod console;
 mod directory;
-mod management_access;
+pub(crate) mod management_access;
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -269,6 +269,12 @@ pub fn router(state: HttpState) -> Router {
                 .put(management_access::update)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/admin/webmail",
+            get(management_access::webmail_status)
+                .put(management_access::update_webmail)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/admin/identity", put(identity))
         .route("/api/admin/tls", post(install_tls))
         .route("/api/admin/users", get(users).post(create_user))
@@ -396,6 +402,7 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
             "/api/login"
                 | "/api/setup"
                 | "/api/admin/management-access"
+                | "/api/admin/webmail"
                 | "/api/admin/logs/settings"
                 | "/api/admin/dns-identity"
         ) {
@@ -535,7 +542,7 @@ async fn health(State(state): State<HttpState>) -> Result<StatusCode, ApiError> 
 async fn status(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
     let settings = state.app.settings().await?;
     Ok(Json(
-        json!({"configured":settings.configured,"hostname":settings.hostname,"version":crate::VERSION,"source":crate::SOURCE_URL}),
+        json!({"configured":settings.configured,"hostname":settings.hostname,"webmail_hostname":settings.webmail_hostname,"version":crate::VERSION,"source":crate::SOURCE_URL}),
     ))
 }
 
@@ -728,12 +735,13 @@ async fn install_tls(
     }
     let mut tx = state.app.pool.begin().await?;
     crate::management::lock_admin(&mut tx, &actor.user).await?;
-    let hostname: String = sqlx::query_scalar("SELECT hostname FROM settings WHERE singleton")
-        .fetch_one(&mut *tx)
-        .await?;
+    let (hostname, webmail): (String, String) =
+        sqlx::query_as("SELECT hostname,webmail_hostname FROM settings WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
     state
         .tls
-        .install(&input.certificate, &input.private_key, &hostname)
+        .install_for_hosts(&input.certificate, &input.private_key, &hostname, &webmail)
         .await
         .map_err(crate::core::invalid)?;
     sqlx::query(

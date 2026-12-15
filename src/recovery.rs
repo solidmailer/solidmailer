@@ -92,8 +92,8 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         .await?
         .rows_affected();
     sqlx::raw_sql(
-        "DELETE FROM console_sessions; DELETE FROM console_factors WHERE pending_until IS NOT NULL; DELETE FROM console_recovery; DELETE FROM management_access_sessions;
-         UPDATE management_access SET version=gen_random_uuid() WHERE singleton;",
+        "DELETE FROM console_sessions; DELETE FROM console_factors WHERE pending_until IS NOT NULL; DELETE FROM console_recovery; DELETE FROM browser_access_sessions;
+         UPDATE browser_access SET version=gen_random_uuid();",
     )
     .execute(&mut *tx)
     .await?;

@@ -1,48 +1,101 @@
 use super::{Actor, ApiError, HttpState, Transport};
 use crate::{
     core::CoreError,
-    management_access::{COOKIE_NAME, SESSION_SECONDS, Update},
+    management_access::{Portal, SESSION_SECONDS, Update, WebmailStatus, WebmailUpdate},
 };
 use axum::{
     Extension, Json,
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 
-fn token(headers: &HeaderMap) -> Option<&str> {
+fn token(headers: &HeaderMap, portal: Portal) -> Option<&str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|value| value.trim().split_once('='))
-        .find_map(|(name, value)| (name == COOKIE_NAME).then_some(value))
+        .find_map(|(name, value)| (name == portal.cookie()).then_some(value))
 }
 
-fn cookie(value: Option<&str>) -> HeaderValue {
+fn cookie(portal: Portal, value: Option<&str>) -> HeaderValue {
+    let name = portal.cookie();
     HeaderValue::from_str(&format!(
-        "{COOKIE_NAME}={}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Strict",
+        "{name}={}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Strict",
         value.unwrap_or(""),
         if value.is_some() { SESSION_SECONDS } else { 0 },
     ))
-    .expect("management tokens contain only hex digits")
+    .expect("browser tokens contain only hex digits")
 }
 
-fn challenge() -> Response {
+fn challenge(portal: Portal) -> Response {
+    let (realm, message) = match portal {
+        Portal::Management => (
+            "Basic realm=\"solidMailer Management\", charset=\"UTF-8\"",
+            "Management access requires its separate username and password.",
+        ),
+        Portal::Webmail => (
+            "Basic realm=\"solidMailer Webmail\", charset=\"UTF-8\"",
+            "Webmail requires the shared browser username and password before account sign-in.",
+        ),
+    };
     (
         StatusCode::UNAUTHORIZED,
-        [(
-            header::WWW_AUTHENTICATE,
-            "Basic realm=\"solidMailer Management\", charset=\"UTF-8\"",
-        )],
-        "Management access requires its separate username and password.",
+        [(header::WWW_AUTHENTICATE, realm)],
+        message,
     )
         .into_response()
 }
+
+/// The only browser UI and data paths on the standalone origin. Native
+/// discovery, DAV, setup and administration belong on the mail server.
+fn mail_api(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/login"
+            | "/api/logout"
+            | "/api/me"
+            | "/api/sender"
+            | "/api/password"
+            | "/api/credentials"
+    ) || path.starts_with("/api/credentials/")
+}
+fn mail_path(path: &str) -> bool {
+    mail_api(path)
+        || matches!(
+            path,
+            "/" | "/app.js"
+                | "/app.css"
+                | "/assets/mark.svg"
+                | "/api/status"
+                | "/jmap"
+                | "/jmap/"
+                | "/jmap/events"
+        )
+        || path.starts_with("/jmap/upload/")
+        || path.starts_with("/jmap/download/")
+}
+
+pub(crate) fn matches_host(headers: &HeaderMap, hostname: &str) -> bool {
+    !hostname.is_empty()
+        && headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok())
+            .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+            .is_some_and(|host| {
+                host.host()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(hostname)
+            })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WebmailOnly;
 
 pub(super) async fn browser_access(
     State(state): State<HttpState>,
@@ -51,52 +104,107 @@ pub(super) async fn browser_access(
 ) -> Response {
     let path = request.uri().path();
     let api = path.starts_with("/api/");
-    let portal = path.starts_with("/admin/");
-    let protected_api = path == "/api/admin" || path.starts_with("/api/admin/");
+    let admin_page = path.starts_with("/admin/");
+    let admin_api = path == "/api/admin" || path.starts_with("/api/admin/");
+    let webmail: String =
+        match sqlx::query_scalar("SELECT webmail_hostname FROM settings WHERE singleton")
+            .fetch_one(&state.app.pool)
+            .await
+        {
+            Ok(name) => name,
+            Err(error) => return ApiError::from(error).into_response(),
+        };
+    if request.headers().get_all(header::HOST).iter().count() > 1 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let standalone = matches_host(request.headers(), &webmail);
+    let gate = if standalone {
+        if !mail_path(path) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if !request
+            .extensions()
+            .get::<Transport>()
+            .is_some_and(|transport| transport.secure)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Some((Portal::Webmail, path == "/"))
+    } else {
+        if !webmail.is_empty() {
+            if path == "/"
+                && matches!(
+                    *request.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                )
+            {
+                return Redirect::temporary(&state.app.config.webmail_url(&webmail))
+                    .into_response();
+            }
+            if mail_api(path) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+        (admin_page || admin_api).then_some((Portal::Management, admin_page))
+    };
     let mut issued = None;
-    if portal || protected_api {
+    if let Some((portal, entry)) = gate {
         match authorize(
             &state,
             request.headers(),
             request.extensions().get::<Transport>().copied(),
             portal,
+            entry,
+            &webmail,
         )
         .await
         {
             Ok(Access::Allowed) => {}
-            Ok(Access::Issued(value)) => issued = Some(value),
-            Ok(Access::Challenge) => return challenge(),
+            Ok(Access::Issued(value)) => issued = Some(cookie(portal, Some(&value))),
+            Ok(Access::Challenge) => return challenge(portal),
             Ok(Access::Required) => {
+                let (code, message) = match portal {
+                    Portal::Management => (
+                        "management_access_required",
+                        "Open /admin/ and unlock management access before continuing.",
+                    ),
+                    Portal::Webmail => (
+                        "webmail_access_required",
+                        "Open webmail again to unlock browser access.",
+                    ),
+                };
                 return (
                     StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "management_access_required",
-                        "message": "Open /admin/ and unlock management access before continuing.",
-                    })),
+                    Json(json!({"error":code,"message":message})),
                 )
                     .into_response();
             }
             Err(error) => return error.into_response(),
         }
-        // The portal's Basic credentials belong to the outer gate. API calls
-        // retain their independent account Authorization header.
-        if portal {
+        // Browsers resend a root Basic credential to subpaths. It must never
+        // be treated as mailbox credentials by JMAP, uploads or event streams.
+        if entry
+            || (standalone
+                && request
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .is_some_and(|value| !value.as_bytes().starts_with(b"Bearer ")))
+        {
             request.headers_mut().remove(header::AUTHORIZATION);
         }
     }
+    if standalone {
+        request.extensions_mut().insert(WebmailOnly);
+    }
     let mut response = next.run(request).await;
-    if api && response.status() == StatusCode::UNAUTHORIZED {
-        // Browser APIs also support Bearer sessions. A Basic challenge here
-        // opens a browser dialog before the application's login can appear.
+    if (api || standalone) && response.status() == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static("Bearer realm=\"solidMailer\""),
         );
     }
     if let Some(value) = issued {
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, cookie(Some(&value)));
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
 }
@@ -112,9 +220,14 @@ async fn authorize(
     state: &HttpState,
     headers: &HeaderMap,
     transport: Option<Transport>,
-    portal: bool,
+    portal: Portal,
+    entry: bool,
+    routed_hostname: &str,
 ) -> Result<Access, ApiError> {
-    let policy = state.app.management_access_policy().await?;
+    let policy = state
+        .app
+        .browser_policy_for_host(portal, routed_hostname)
+        .await?;
     if !policy.enabled {
         return Ok(Access::Allowed);
     }
@@ -122,12 +235,12 @@ async fn authorize(
     if !transport.secure {
         return Err(CoreError::Forbidden.into());
     }
-    if let Some(token) = token(headers)
-        && state.app.management_session(token).await?
+    if let Some(token) = token(headers, portal)
+        && state.app.browser_session(&policy, token).await?
     {
         return Ok(Access::Allowed);
     }
-    if !portal {
+    if !entry {
         return Ok(Access::Required);
     }
     let Some(value) = headers.get(header::AUTHORIZATION) else {
@@ -147,7 +260,7 @@ async fn authorize(
         return Ok(
             match state
                 .app
-                .unlock_management(&policy, username, password.to_owned(), transport.peer.ip())
+                .unlock_browser(&policy, username, password.to_owned(), transport.peer.ip())
                 .await?
             {
                 Some(value) => Access::Issued(value),
@@ -185,8 +298,45 @@ pub(super) async fn update(
         .set_management_access(Some(&actor.user), input)
         .await?;
     let mut response = Json(change.status).into_response();
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, cookie(change.session.as_deref()));
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        cookie(Portal::Management, change.session.as_deref()),
+    );
     Ok(response)
+}
+
+pub(super) async fn webmail_status(
+    State(state): State<HttpState>,
+    actor: Actor,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.app.require_admin(&actor.user).await?;
+    let status = state.app.webmail_access().await?;
+    let url = if status.hostname.is_empty() {
+        state
+            .app
+            .config
+            .webmail_url(&state.app.settings().await?.hostname)
+    } else {
+        state.app.config.webmail_url(&status.hostname)
+    };
+    Ok(Json(
+        json!({"hostname":status.hostname,"url":url,"enabled":status.enabled,"username":status.username}),
+    ))
+}
+pub(super) async fn update_webmail(
+    State(state): State<HttpState>,
+    Extension(transport): Extension<Transport>,
+    actor: Actor,
+    Json(input): Json<WebmailUpdate>,
+) -> Result<Json<WebmailStatus>, ApiError> {
+    if !transport.secure {
+        return Err(CoreError::Forbidden.into());
+    }
+    state.app.require_admin(&actor.user).await?;
+    Ok(Json(
+        state
+            .app
+            .set_webmail_access(Some(&actor.user), input)
+            .await?,
+    ))
 }

@@ -15,12 +15,14 @@ interface Status {
   hostname: string;
   version: string;
 }
-const managementPortal = location.pathname === '/admin/';
+const webmailOnly = import.meta.env.MODE === 'webmail';
+if (webmailOnly) document.title = 'Webmail · solidMailer';
+const managementPortal = !webmailOnly && location.pathname === '/admin/';
 const profilePath = managementPortal ? '/api/admin/me' : '/api/me';
 const profilePage = managementPortal ? '#admin/profile' : '/#settings';
 function currentRoute() {
   const route = location.hash.slice(1) || (managementPortal ? 'admin/overview' : 'mail');
-  if (!managementPortal && route.startsWith('admin/')) {
+  if (!webmailOnly && !managementPortal && route.startsWith('admin/')) {
     location.replace(`/admin/#${route}`);
   }
   return route;
@@ -30,6 +32,7 @@ function App() {
   const [user, setUser] = useState<User | null>();
   const [error, setError] = useState('');
   const [route, setRoute] = useState(currentRoute);
+  const [webmailRequired, setWebmailRequired] = useState(false);
   const [managementRequired, setManagementRequired] = useState(false);
   const [toast, setToast] = useState<{ message: string; error: boolean }>();
   const account = useRef<User | null | undefined>(undefined);
@@ -44,6 +47,7 @@ function App() {
     account.current = next;
     setUser(next);
     setError('');
+    setWebmailRequired(false);
     setManagementRequired(false);
     if (clearToast) setToast(undefined);
   }
@@ -65,7 +69,7 @@ function App() {
         changeAccount(null);
         return;
       }
-      if (location.pathname === '/setup') {
+      if (!webmailOnly && location.pathname === '/setup') {
         location.replace('/admin/#admin/overview');
         return;
       }
@@ -90,6 +94,10 @@ function App() {
     const managementExpired = (event: Event) => {
       if (isCurrentSession((event as CustomEvent<number>).detail)) setManagementRequired(true);
     };
+    const webmailExpired = (event: Event) => {
+      if (isCurrentSession((event as CustomEvent<number>).detail)) setWebmailRequired(true);
+    };
+    window.addEventListener('solidmailer:webmail-required', webmailExpired);
     window.addEventListener('hashchange', hash);
     window.addEventListener('solidmailer:unauthorized', expired);
     window.addEventListener('solidmailer:management-required', managementExpired);
@@ -104,6 +112,7 @@ function App() {
         .catch(() => undefined);
     }, 60000);
     return () => {
+      window.removeEventListener('solidmailer:webmail-required', webmailExpired);
       window.removeEventListener('hashchange', hash);
       window.removeEventListener('solidmailer:unauthorized', expired);
       window.removeEventListener('solidmailer:management-required', managementExpired);
@@ -117,7 +126,8 @@ function App() {
     return () => clearTimeout(timer);
   }, [toast]);
   const page = route.split('/')[0];
-  const operator = user?.role === 'admin' || Boolean(user?.managed_domains?.length);
+  const operator =
+    !webmailOnly && (user?.role === 'admin' || Boolean(user?.managed_domains?.length));
   const administration = managementPortal;
   return (
     <>
@@ -125,7 +135,10 @@ function App() {
         <div className="boot">
           <Brand />
           <Notice error>{error}</Notice>
-          <button className="button" onClick={() => void load()}>
+          <button
+            className="button"
+            onClick={() => (webmailRequired ? location.reload() : void load())}
+          >
             Reconnect
           </button>
         </div>
@@ -136,7 +149,7 @@ function App() {
         </div>
       ) : !status.configured || !user ? (
         <Authentication
-          setup={!status.configured}
+          setup={!webmailOnly && !status.configured}
           portal={managementPortal}
           ready={(account) => {
             changeAccount(account);
@@ -199,13 +212,21 @@ function App() {
               <Brand />
               <span className="server-label">
                 <span className="status-dot" />
-                {status.hostname}
+                {webmailOnly ? location.hostname : status.hostname}
               </span>
               <a href={profilePage} className="account-label">
                 {user.display_name || user.username || user.email}
               </a>
             </header>
             <main className="app-main">
+              {webmailOnly && webmailRequired && (
+                <Notice error>
+                  Browser access expired. Copy any unsaved text before reloading.{' '}
+                  <button className="text-button" onClick={() => location.reload()}>
+                    Unlock webmail
+                  </button>
+                </Notice>
+              )}
               {administration && managementRequired && (
                 <Notice error>
                   Unlock management access to continue administering your server.{' '}
@@ -214,7 +235,7 @@ function App() {
                   </button>
                 </Notice>
               )}
-              {administration ? (
+              {!webmailOnly && administration ? (
                 <Admin
                   route={route}
                   user={user}

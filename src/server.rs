@@ -210,8 +210,21 @@ async fn challenge(State(state): State<HttpState>, Path(token): Path<String>) ->
     }
 }
 
-async fn redirect(State(state): State<HttpState>) -> Response {
+async fn redirect(State(state): State<HttpState>, headers: axum::http::HeaderMap) -> Response {
     match state.app.settings().await {
+        Ok(settings)
+            if settings.configured
+                && http::management_access::matches_host(&headers, &settings.webmail_hostname) =>
+        {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(
+                    header::LOCATION,
+                    state.app.config.webmail_url(&settings.webmail_hostname),
+                )],
+            )
+                .into_response()
+        }
         Ok(settings) if settings.configured => (
             StatusCode::PERMANENT_REDIRECT,
             [(header::LOCATION, format!("https://{}/", settings.hostname))],
@@ -232,7 +245,7 @@ async fn housekeeping(app: Arc<App>) {
         let result=async {
             sqlx::raw_sql("DELETE FROM console_sessions WHERE expires_at<=now(); DELETE FROM console_factors WHERE pending_until<=now(); DELETE FROM console_recovery WHERE expires_at<=now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM management_access_sessions WHERE expires_at<now()").execute(&app.pool).await?;
+            sqlx::query("DELETE FROM browser_access_sessions WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;

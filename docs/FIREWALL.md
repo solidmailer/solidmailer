@@ -53,3 +53,12 @@ After setup, use `https://YOUR_VPS_IP:8443/` for webmail and
 `https://YOUR_VPS_IP:8443/admin/` for administration.
 For the setup token and certificate fingerprint checks, follow the
 [installation guide](INSTALL.md).
+
+### Dedicated webmail in the development build
+
+[Standalone webmail](WEBMAIL.md) uses the existing HTTPS listener. Allow
+TCP 443 for webmail users and TCP 80 for automatic certificate validation
+of both names. No additional listener is required. The server address and
+webmail address share the same VPS IP, so a port rule allowing 443 also
+allows connections to the server hostname on that port. Administration is
+unavailable on the dedicated webmail hostname.

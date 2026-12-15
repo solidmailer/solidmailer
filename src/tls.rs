@@ -122,6 +122,15 @@ impl TlsManager {
     }
 
     pub async fn install(&self, certificate: &str, key: &str, hostname: &str) -> Result<()> {
+        self.install_for_hosts(certificate, key, hostname, "").await
+    }
+    pub async fn install_for_hosts(
+        &self,
+        certificate: &str,
+        key: &str,
+        hostname: &str,
+        webmail: &str,
+    ) -> Result<()> {
         let _lock = self.writing.lock().await;
         let server = active_config(certificate.as_bytes(), key.as_bytes())?;
         let information = certificate_info(certificate.as_bytes())?;
@@ -137,6 +146,14 @@ impl TlsManager {
                 .any(|name| name_matches(name, hostname)),
             "certificate does not cover the configured server hostname"
         );
+        ensure!(
+            webmail.is_empty()
+                || information
+                    .names
+                    .iter()
+                    .any(|name| name_matches(name, webmail)),
+            "certificate must also cover the webmail hostname {webmail}"
+        );
         install_pair(&self.config.data_dir.join("tls"), certificate, key)?;
         *self.server.write().await = server;
         *self.loaded_path.write().await =
@@ -144,7 +161,7 @@ impl TlsManager {
         Ok(())
     }
 
-    pub async fn obtain(&self, hostname: &str) -> Result<(String, String)> {
+    async fn obtain(&self, hostname: &str, webmail: &str) -> Result<(String, String)> {
         ensure!(
             self.config.acme_bind.is_some(),
             "automatic TLS requires an HTTP-01 listener"
@@ -168,7 +185,7 @@ impl TlsManager {
             write_private(&path, &serde_json::to_vec(&credentials)?)?;
             account
         };
-        let names = [Identifier::Dns(hostname.to_string())];
+        let names = order_names(hostname, webmail);
         let mut order = account.new_order(&NewOrder::new(&names)).await?;
         let mut tokens = Vec::new();
         let result = async {
@@ -208,6 +225,14 @@ impl TlsManager {
     }
 }
 
+fn order_names(hostname: &str, webmail: &str) -> Vec<Identifier> {
+    [hostname, webmail]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| Identifier::Dns(name.to_owned()))
+        .collect()
+}
+
 /// A session lock on a dedicated connection survives an ACME network wait
 /// without holding a runtime pool slot or an idle transaction open.
 pub async fn try_order_lock(app: &App) -> Result<Option<sqlx::PgConnection>> {
@@ -240,6 +265,11 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
                     .info()
                     .map(|info| {
                         info.not_after < chrono::Utc::now().timestamp() + 30 * 86400
+                            || (!settings.webmail_hostname.is_empty()
+                                && !info
+                                    .names
+                                    .iter()
+                                    .any(|name| name_matches(name, &settings.webmail_hostname)))
                             || !info
                                 .names
                                 .iter()
@@ -255,9 +285,11 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             let Some(mut coordination) = try_order_lock(&app).await? else {
                 return Ok(false);
             };
-            let issued =
-                tokio::time::timeout(Duration::from_secs(300), tls.obtain(&settings.hostname))
-                    .await;
+            let issued = tokio::time::timeout(
+                Duration::from_secs(300),
+                tls.obtain(&settings.hostname, &settings.webmail_hostname),
+            )
+            .await;
             // A timeout cancels obtain before its normal challenge cleanup.
             tls.challenges.write().await.clear();
             let issued = issued
@@ -302,15 +334,30 @@ pub async fn finalize_order(
     expected: &crate::model::Settings,
     issued: Result<(String, String)>,
 ) -> Result<bool> {
-    let current: (String, String) =
-        sqlx::query_as("SELECT hostname,tls_mode FROM settings WHERE singleton FOR UPDATE")
-            .fetch_one(&mut **transaction)
-            .await?;
-    if current != (expected.hostname.clone(), "automatic".to_string()) {
+    let current: (String, String, String) = sqlx::query_as(
+        "SELECT hostname,tls_mode,webmail_hostname FROM settings WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    if current
+        != (
+            expected.hostname.clone(),
+            "automatic".to_string(),
+            expected.webmail_hostname.clone(),
+        )
+    {
         return Ok(false);
     }
     let result = match issued {
-        Ok((certificate, key)) => tls.install(&certificate, &key, &expected.hostname).await,
+        Ok((certificate, key)) => {
+            tls.install_for_hosts(
+                &certificate,
+                &key,
+                &expected.hostname,
+                &expected.webmail_hostname,
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
     match result {
@@ -453,6 +500,16 @@ fn write_private(path: &Path, content: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_orders_include_only_configured_names() {
+        let mail = "mx.example.net";
+        let client = "webmail.example.org";
+        assert_eq!(order_names(mail, ""), vec![Identifier::Dns(mail.into())]);
+        assert_eq!(
+            order_names(mail, client),
+            vec![Identifier::Dns(mail.into()), Identifier::Dns(client.into())]
+        );
+    }
     #[test]
     fn wildcard_covers_exactly_one_label() {
         assert!(name_matches("*.example.com", "mail.example.com"));

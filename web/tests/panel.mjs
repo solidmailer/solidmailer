@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, expect } from '@playwright/test';
 import { domainless } from './onboarding.mjs';
+import { standaloneWebmail } from './webmail.mjs';
 import { verifySessionRaces } from './session.mjs';
 import { verifyManagementAccess } from './management-access.mjs';
 import { verifyAdministration } from './administration.mjs';
@@ -15,14 +16,24 @@ assert(Number.isInteger(port) && port > 1024 && port <= 65535);
 const base = `https://127.0.0.1:${port}`;
 const artifacts = process.env.SOLIDMAILER_BROWSER_ARTIFACTS || path.resolve('test-results');
 await fs.mkdir(artifacts, { recursive: true, mode: 0o700 });
-const browser = await chromium.launch({ args: ['--disable-dev-shm-usage'] });
+const browser = await chromium.launch({
+  args: ['--disable-dev-shm-usage', '--host-resolver-rules=MAP webmail.example.test 127.0.0.1'],
+});
 const context = await browser.newContext({
   ignoreHTTPSErrors: true,
   viewport: { width: 1440, height: 1000 },
   acceptDownloads: true,
 });
 const page = await context.newPage();
-if (fixture.domainless) {
+if (fixture.scenario === 'webmail') {
+  try {
+    await standaloneWebmail(browser, page, base, fixture, artifacts);
+  } finally {
+    await browser.close();
+  }
+  process.exit(0);
+}
+if (fixture.scenario === 'domainless') {
   try {
     await domainless(page, base, fixture, artifacts);
   } finally {

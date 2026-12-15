@@ -96,7 +96,7 @@ pub(crate) async fn connect_on(config: &Config, migration: &mut PgConnection) ->
 }
 
 pub async fn settings(pool: &PgPool) -> Result<Settings> {
-    Ok(sqlx::query_as::<_, Settings>("SELECT configured, hostname, primary_domain, timezone, notification_email, tls_mode, tls_status, tls_error FROM settings WHERE singleton = true")
+    Ok(sqlx::query_as::<_, Settings>("SELECT configured, hostname, webmail_hostname, primary_domain, timezone, notification_email, tls_mode, tls_status, tls_error FROM settings WHERE singleton = true")
         .fetch_one(pool).await?)
 }
 

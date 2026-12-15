@@ -286,6 +286,18 @@ impl Config {
         Ok(())
     }
 
+    pub fn webmail_url(&self, hostname: &str) -> String {
+        let port = self
+            .https_bind
+            .or(self.management_https_bind)
+            .map(|a| a.port())
+            .unwrap_or(443);
+        if port == 443 {
+            format!("https://{hostname}/")
+        } else {
+            format!("https://{hostname}:{port}/")
+        }
+    }
     pub fn tls_certificate(&self) -> PathBuf {
         self.data_dir.join("tls/current/certificate.pem")
     }

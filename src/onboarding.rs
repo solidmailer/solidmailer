@@ -142,6 +142,10 @@ impl App {
             Some(email)
         };
         let _slot = self.auth_slots.acquire().await?;
+        let webmail = match request.webmail {
+            Some(input) => Some(input.prepare().await?),
+            None => None,
+        };
         let password = auth::hash_password(request.password)
             .await
             .map_err(invalid)?;
@@ -196,6 +200,9 @@ impl App {
             )
             .await?;
             service_addresses(&mut tx, &domain, mid).await?;
+        }
+        if let Some(webmail) = webmail {
+            webmail.save(&mut tx, &hostname).await?;
         }
         let status = match request.tls_mode.as_str() {
             "automatic" => "pending",

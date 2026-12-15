@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { WebmailFields, webmailSettings } from './webmail';
+const webmailOnly = import.meta.env.MODE === 'webmail';
 import { api, RequestError } from './api';
 import type { User } from './api';
 import { ActionForm, Brand, Field, Icon, Notice, text } from './ui';
@@ -76,12 +78,13 @@ export function Code() {
     </Field>
   );
 }
-function Login({ portal, ready }: { portal: boolean; ready: Ready }) {
+function Login({ portal: admin, ready }: { portal: boolean; ready: Ready }) {
+  const portal = !webmailOnly && admin;
   const [factor, setFactor] = useState(false);
   const [reset, setReset] = useState<'off' | 'request' | 'reset'>('off');
   const [changed, setChanged] = useState(false);
   const [login, setLogin] = useState('');
-  const recovery = reset !== 'off';
+  const recovery = portal && reset !== 'off';
   return (
     <>
       <h2>{recovery ? 'Recover access' : portal ? 'Administration' : 'Welcome back.'}</h2>
@@ -205,9 +208,11 @@ function Login({ portal, ready }: { portal: boolean; ready: Ready }) {
             {recovery ? 'Back to sign in' : 'Forgot password?'}
           </button>
         )}
-        <a className="text-button" href={portal ? '/' : '/admin/'}>
-          {portal ? 'Open webmail' : 'Administration'} <Icon name="chevron" size={14} />
-        </a>
+        {!webmailOnly && (
+          <a className="text-button" href={portal ? '/' : '/admin/'}>
+            {portal ? 'Open webmail' : 'Administration'} <Icon name="chevron" size={14} />
+          </a>
+        )}
       </div>
       {recovery && (
         <p className="hint">
@@ -227,6 +232,7 @@ function SetupWizard() {
   const [domain, setDomain] = useState('');
   const host =
     location.hostname.includes('.') && !/^[\d.]+$/.test(location.hostname) ? location.hostname : '';
+  const [server, setServer] = useState(host);
   const steps = ['Identity', 'Administrator', 'Security', 'Mail domain'];
   const titles = [
     'Name your server',
@@ -251,6 +257,7 @@ function SetupWizard() {
         }
         action={async (data) => {
           const password = String(data.get('password') || '');
+          if (step === 0) webmailSettings(data, server);
           if (step === 1 && password !== data.get('confirm'))
             throw new Error('The passwords do not match.');
           if (step < 3) {
@@ -262,6 +269,7 @@ function SetupWizard() {
           await api('/api/setup', 'POST', {
             claim_token: text(data, 'claim_token'),
             hostname: text(data, 'hostname'),
+            webmail: webmailSettings(data, server),
             timezone: text(data, 'timezone'),
             admin_username: text(data, 'admin_username'),
             admin_name: text(data, 'admin_name'),
@@ -307,7 +315,8 @@ function SetupWizard() {
           <Field label="Server hostname" help="Point this DNS name directly to your server.">
             <input
               name="hostname"
-              defaultValue={host}
+              value={server}
+              onChange={(event) => setServer(event.target.value)}
               placeholder="mail.example.net"
               required={step === 0}
               autoCapitalize="none"
@@ -315,6 +324,7 @@ function SetupWizard() {
             />
           </Field>
           <TimeZone />
+          <WebmailFields server={server} />
         </div>
         <div hidden={step !== 1}>
           <AdminName required={step === 1} />
@@ -356,8 +366,8 @@ function SetupWizard() {
           {mode === 'automatic' ? (
             <>
               <p className="hint">
-                Let’s Encrypt checks the server hostname over public TCP port 80. No mailbox is
-                required.
+                Let’s Encrypt checks the server and any separate webmail hostname over public TCP
+                port 80. No mailbox is required.
               </p>
               <label className="checkbox">
                 <input type="checkbox" name="accept_acme_terms" required={step === 2} />I accept the{' '}
@@ -496,10 +506,10 @@ export function Authentication({
           </span>
           {location.protocol !== 'https:' ? (
             <Notice error>Open this panel using HTTPS before entering credentials.</Notice>
-          ) : setup ? (
+          ) : !webmailOnly && setup ? (
             <SetupWizard />
           ) : (
-            <Login portal={portal} ready={ready} />
+            <Login portal={!webmailOnly && portal} ready={ready} />
           )}
           <p className="auth-footer">
             solidMailer <span>·</span>{' '}

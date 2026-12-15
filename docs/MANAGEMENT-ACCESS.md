@@ -6,6 +6,10 @@ In the development build, administrators have a separate sign-in with
 [optional per-user two-factor authentication](ADMINISTRATION.md). The shared
 management password remains an independent option for the whole portal.
 
+A dedicated [webmail hostname](WEBMAIL.md) has a separate, optional password
+in **Admin → Webmail**. Changing either password leaves the other portal's
+settings and browser unlocks in place.
+
 The optional management gate adds a separate browser Basic Auth username and
 password before administration. It is disabled by default. After passing the
 gate, you still sign in with a solidMailer administrator account.

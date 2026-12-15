@@ -194,6 +194,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
       ensureSession(version);
       if (response.status === 401)
         window.dispatchEvent(new CustomEvent('solidmailer:unauthorized', { detail: version }));
+      if (data.error === 'webmail_access_required')
+        window.dispatchEvent(new CustomEvent('solidmailer:webmail-required', { detail: version }));
       if (data.error === 'management_access_required')
         window.dispatchEvent(
           new CustomEvent('solidmailer:management-required', { detail: version }),

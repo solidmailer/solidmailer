@@ -177,7 +177,8 @@ impl App {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(CoreError::NotFound)?;
-        let hostname = self.settings().await?.hostname;
+        let settings = self.settings().await?;
+        let hostname = settings.hostname;
         let mut records = vec![
             Record {
                 kind: "MX".into(),
@@ -210,12 +211,17 @@ impl App {
             ("AAAA", identity.ipv6.map(|v| v.to_string())),
         ] {
             if let Some(content) = ip {
-                records.push(Record {
-                    kind: kind.into(),
-                    name: hostname.clone(),
-                    content,
-                    priority: None,
-                });
+                for name in [&hostname, &settings.webmail_hostname]
+                    .into_iter()
+                    .filter(|name| !name.is_empty())
+                {
+                    records.push(Record {
+                        kind: kind.into(),
+                        name: name.clone(),
+                        content: content.clone(),
+                        priority: None,
+                    });
+                }
             }
         }
         Ok(records)
@@ -235,7 +241,8 @@ impl App {
                 .await?
                 .ok_or(CoreError::NotFound)?;
         let desired = self.desired_dns(actor, domain).await?;
-        let hostname = self.settings().await?.hostname;
+        let settings = self.settings().await?;
+        let hostname = settings.hostname;
         let mut builder = TokioResolver::builder_tokio()?;
         builder.options_mut().timeout = Duration::from_secs(3);
         builder.options_mut().attempts = 1;
@@ -315,6 +322,30 @@ impl App {
             );
         }
         if identity.ipv4.is_none() && identity.ipv6.is_none() {
+            if !settings.webmail_hostname.is_empty() {
+                let mut observed = Vec::new();
+                for kind in [RecordType::A, RecordType::AAAA] {
+                    observed.extend(
+                        lookup(&resolver, &settings.webmail_hostname, kind)
+                            .await
+                            .unwrap_or_default(),
+                    );
+                }
+                checks.push(Check {
+                    kind: "Webmail address".into(),
+                    name: settings.webmail_hostname,
+                    status: if observed.is_empty() {
+                        "fail"
+                    } else {
+                        "warning"
+                    }
+                    .into(),
+                    expected: "Your public VPS IPv4 and/or IPv6 address".into(),
+                    observed,
+                    detail: "Set the expected public server IPs to verify the webmail hostname."
+                        .into(),
+                });
+            }
             checks.push(Check {kind:"Address".into(),name:hostname.clone(),status:if addresses.is_empty(){"fail"}else{"warning"}.into(),expected:"Your public VPS IPv4 and/or IPv6 address".into(),observed:addresses.iter().map(ToString::to_string).collect(),detail:"Set the expected public server IPs using DNS settings to verify address ownership.".into()});
         }
         if identity.ipv4.is_some() || identity.ipv6.is_some() {

@@ -23,18 +23,33 @@ async fn request(
     body: Value,
     secure: bool,
 ) -> Reply {
+    request_host(
+        router,
+        method,
+        ("mail.example.test", path),
+        authorization,
+        cookie,
+        body,
+        secure,
+    )
+    .await
+}
+
+async fn request_host(
+    router: &Router,
+    method: &str,
+    (host, path): (&str, &str),
+    authorization: Option<&str>,
+    cookie: Option<&str>,
+    body: Value,
+    secure: bool,
+) -> Reply {
+    let scheme = if secure { "https" } else { "http" };
     let mut request = axum::http::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "mail.example.test")
-        .header(
-            "origin",
-            if secure {
-                "https://mail.example.test"
-            } else {
-                "http://mail.example.test"
-            },
-        )
+        .header("host", host)
+        .header("origin", format!("{scheme}://{host}"))
         .header("content-type", "application/json");
     if let Some(value) = authorization {
         request = request.header("authorization", value);
@@ -212,13 +227,14 @@ async fn browser_management_gate_keeps_account_and_native_authentication_indepen
     assert_eq!(enabled.status, 200);
     assert_eq!(enabled.body, json!({"enabled":true,"username":"operator"}));
     let active = cookie(&enabled);
-    let hash: String = sqlx::query_scalar("SELECT password_hash FROM management_access")
-        .fetch_one(&fixture.app.pool)
-        .await
-        .unwrap();
+    let hash: String =
+        sqlx::query_scalar("SELECT password_hash FROM browser_access WHERE portal='management'")
+            .fetch_one(&fixture.app.pool)
+            .await
+            .unwrap();
     assert!(hash.starts_with("$argon2"));
     assert!(solidmailer::auth::verify_password("correct outer gate password".into(), hash).await);
-    let stored: String = sqlx::query_scalar("SELECT token_hash FROM management_access_sessions")
+    let stored: String = sqlx::query_scalar("SELECT token_hash FROM browser_access_sessions")
         .fetch_one(&fixture.app.pool)
         .await
         .unwrap();
@@ -446,7 +462,7 @@ async fn browser_management_gate_keeps_account_and_native_authentication_indepen
         .status,
         401
     );
-    sqlx::query("UPDATE management_access_sessions SET expires_at=now()-interval '1 second'")
+    sqlx::query("UPDATE browser_access_sessions SET expires_at=now()-interval '1 second'")
         .execute(&fixture.app.pool)
         .await
         .unwrap();
@@ -607,10 +623,457 @@ async fn management_gate_limits_password_failures_and_supports_local_recovery() 
             .status,
         200
     );
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM management_access_sessions")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM browser_access_sessions")
         .fetch_one(&fixture.app.pool)
         .await
         .unwrap();
     assert_eq!(count, 0);
     fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server and local TLS fixtures"]
+async fn standalone_webmail_routing_and_independent_browser_access() {
+    const HOST: &str = "webmail.example.test";
+    let f = Fixture::new().await;
+    f.admin().await;
+    let tls = TlsManager::open(&f.app.config).await.unwrap();
+    let state = HttpState {
+        app: f.app.clone(),
+        tls: tls.clone(),
+    };
+    let acme = solidmailer::server::acme_router(state.clone());
+    let router = solidmailer::http::router(state);
+    let admin = format!("Bearer {}", f.console_token().await);
+    let mailbox = basic("admin@example.test", "correct admin test password");
+    let gate = basic("guests", "correct guest test password");
+    let protected = json!({"hostname":HOST,"enabled":true,"username":"guests","password":"correct guest test password"});
+    for bad in [
+        json!({"hostname":"mail.example.test"}),
+        json!({"hostname":"127.0.0.1"}),
+        json!({"hostname":"webmail.*"}),
+        json!({"hostname":"https://webmail.example.test"}),
+        json!({"hostname":"","enabled":true}),
+        json!({"hostname":HOST,"enabled":true,"username":"guests"}),
+    ] {
+        assert_eq!(
+            request(
+                &router,
+                "PUT",
+                "/api/admin/webmail",
+                Some(&admin),
+                None,
+                bad,
+                true
+            )
+            .await
+            .status,
+            400
+        );
+    }
+    assert_eq!(
+        request(
+            &router,
+            "PUT",
+            "/api/admin/webmail",
+            Some(&mailbox),
+            None,
+            protected.clone(),
+            true
+        )
+        .await
+        .status,
+        403
+    );
+    let update = request(
+        &router,
+        "PUT",
+        "/api/admin/webmail",
+        Some(&admin),
+        None,
+        protected.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(update.status, 200);
+    assert_eq!(
+        update.body,
+        json!({"hostname":HOST,"enabled":true,"username":"guests"})
+    );
+    assert!(!update.headers.contains_key("set-cookie"));
+    let entry = request_host(
+        &router,
+        "GET",
+        ("WEBMAIL.EXAMPLE.TEST.:8443", "/"),
+        None,
+        None,
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(entry.status, 401);
+    assert!(
+        entry.headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("solidMailer Webmail")
+    );
+    for alias in ["mail.example.test", "127.0.0.1:8443"] {
+        let r = request_host(&router, "GET", (alias, "/"), None, None, Value::Null, true).await;
+        assert_eq!(r.status, 307);
+        assert_eq!(r.headers["location"], "https://webmail.example.test/");
+        assert_eq!(
+            request_host(
+                &router,
+                "GET",
+                (alias, "/admin/"),
+                None,
+                None,
+                Value::Null,
+                true
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            request_host(
+                &router,
+                "POST",
+                (alias, "/api/login"),
+                None,
+                None,
+                json!({}),
+                true
+            )
+            .await
+            .status,
+            404
+        );
+    }
+    let plain = request_host(&acme, "GET", (HOST, "/"), None, None, Value::Null, false).await;
+    assert_eq!(plain.headers["location"], "https://webmail.example.test/");
+    for path in [
+        "/admin",
+        "/admin/",
+        "/api/admin/overview",
+        "/setup",
+        "/api/setup",
+        "/dav/",
+        "/.well-known/jmap",
+    ] {
+        assert_eq!(
+            request_host(
+                &router,
+                "GET",
+                (HOST, path),
+                Some(&admin),
+                None,
+                Value::Null,
+                true
+            )
+            .await
+            .status,
+            404,
+            "{path}"
+        );
+    }
+    for path in [
+        "/app.js",
+        "/api/me",
+        "/api/login",
+        "/jmap",
+        "/jmap/upload/test",
+        "/jmap/events",
+    ] {
+        let reply = request_host(&router, "GET", (HOST, path), None, None, Value::Null, true).await;
+        assert_eq!(reply.status, 403, "{path}");
+        assert_eq!(reply.body["error"], "webmail_access_required");
+    }
+    let native = request(
+        &router,
+        "GET",
+        "/.well-known/jmap",
+        Some(&mailbox),
+        None,
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(native.status, 200);
+    let unlock = request_host(
+        &router,
+        "GET",
+        (HOST, "/"),
+        Some(&gate),
+        None,
+        Value::Null,
+        true,
+    )
+    .await;
+    assert_eq!(unlock.status, 200);
+    let web_cookie = cookie(&unlock);
+    assert!(web_cookie.starts_with("__Host-solidmailer_webmail_access="));
+    let login = request_host(
+        &router,
+        "POST",
+        (HOST, "/api/login"),
+        Some(&gate),
+        Some(&web_cookie),
+        json!({"email":"admin@example.test","password":"correct admin test password"}),
+        true,
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    let pair = format!("{web_cookie}; {}", cookie(&login));
+    assert_eq!(
+        request_host(
+            &router,
+            "GET",
+            (HOST, "/api/me"),
+            Some(&gate),
+            Some(&pair),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        200
+    );
+    let admin_gate = request(
+        &router,
+        "PUT",
+        "/api/admin/management-access",
+        Some(&admin),
+        None,
+        json!({"enabled":true,"username":"operators","password":"correct operator test password"}),
+        true,
+    )
+    .await;
+    let admin_cookie = cookie(&admin_gate);
+    assert_eq!(
+        request_host(
+            &router,
+            "GET",
+            (HOST, "/api/me"),
+            Some(&gate),
+            Some(&pair),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        request(
+            &router,
+            "GET",
+            "/api/admin/webmail",
+            Some(&admin),
+            Some(&web_cookie),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        request(
+            &router,
+            "PUT",
+            "/api/admin/webmail",
+            Some(&admin),
+            Some(&admin_cookie),
+            json!({"hostname":HOST,"enabled":true,"username":"guests"}),
+            true
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        request_host(
+            &router,
+            "GET",
+            (HOST, "/api/me"),
+            None,
+            Some(&pair),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        request_host(
+            &router,
+            "GET",
+            (HOST, "/"),
+            Some(&gate),
+            None,
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        request(
+            &router,
+            "GET",
+            "/api/admin/webmail",
+            Some(&admin),
+            Some(&admin_cookie),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        200
+    );
+    let actor = f.operator().await;
+    f.app
+        .set_dns_identity(
+            &actor,
+            solidmailer::dns::Identity {
+                ipv4: Some("192.0.2.1".parse().unwrap()),
+                ipv6: Some("2001:db8::1".parse().unwrap()),
+            },
+        )
+        .await
+        .unwrap();
+    let plan = f.app.desired_dns(&actor, "example.test").await.unwrap();
+    assert_eq!(
+        plan.iter()
+            .filter(|r| r.name == HOST && matches!(r.kind.as_str(), "A" | "AAAA"))
+            .count(),
+        2
+    );
+    assert!(
+        plan.iter()
+            .any(|r| r.kind == "MX" && r.content == "mail.example.test")
+    );
+    for valid in [false, true] {
+        let mut names = vec!["mail.example.test".to_owned()];
+        if valid {
+            names.push(HOST.into());
+        }
+        let generated = rcgen::generate_simple_self_signed(names).unwrap();
+        let reply=request(&router,"POST","/api/admin/tls",Some(&admin),Some(&admin_cookie),
+            json!({"certificate":generated.cert.pem(),"private_key":generated.signing_key.serialize_pem()}),true).await;
+        assert_eq!(reply.status, if valid { 204 } else { 400 });
+    }
+    let identity =
+        json!({"hostname":HOST,"timezone":"UTC","tls_mode":"later","notification_email":""});
+    assert_eq!(
+        request(
+            &router,
+            "PUT",
+            "/api/admin/identity",
+            Some(&admin),
+            Some(&admin_cookie),
+            identity,
+            true
+        )
+        .await
+        .status,
+        400
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server and local CLI"]
+async fn standalone_webmail_cli_and_obsolete_certificate_order() {
+    let f = Fixture::new().await;
+    let mut setup = Fixture::setup();
+    setup.tls_mode = "automatic".into();
+    setup.accept_acme_terms = true;
+    let secret = std::fs::read_to_string(f.app.config.data_dir.join("bootstrap-token")).unwrap();
+    f.app.complete_setup(secret.trim(), setup).await.unwrap();
+    let before = f.app.settings().await.unwrap();
+    let file = f._directory.path().join("cli.toml");
+    std::fs::write(&file, toml::to_string(&f.app.config).unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"));
+        cmd.env_remove("SOLIDMAILER_DATABASE_URL")
+            .arg("--config")
+            .arg(&file)
+            .arg("webmail")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    };
+    let mut child = run(&[
+        "set",
+        "WEBMAIL.example.test.",
+        "--username",
+        "members",
+        "--password-stdin",
+    ])
+    .spawn()
+    .unwrap();
+    use tokio::io::AsyncWriteExt;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"correct cli webmail test password\n")
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("correct cli webmail"));
+    assert!(f.app.webmail_access().await.unwrap().enabled);
+    let tls = TlsManager::open(&f.app.config).await.unwrap();
+    let mut tx = f.app.pool.begin().await.unwrap();
+    assert!(
+        !solidmailer::tls::finalize_order(
+            &mut tx,
+            &tls,
+            &before,
+            Err(anyhow::anyhow!("obsolete order"))
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let current = f.app.settings().await.unwrap();
+    assert_eq!(current.webmail_hostname, "webmail.example.test");
+    assert_eq!(current.tls_status, "pending");
+    assert!(current.tls_error.is_none());
+    assert!(
+        run(&["disable-gate"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!f.app.webmail_access().await.unwrap().enabled);
+    assert_eq!(
+        f.app.settings().await.unwrap().webmail_hostname,
+        "webmail.example.test"
+    );
+    assert!(
+        run(&["use-server"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(f.app.settings().await.unwrap().webmail_hostname, "");
+    f.close().await;
 }

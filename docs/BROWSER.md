@@ -11,6 +11,21 @@ Build with `pnpm --dir web install --frozen-lockfile --ignore-scripts` followed 
 `pnpm --dir web build`, then compile Rust. Run `pnpm --dir web format:check` to
 check source formatting. Build tools and dependencies are pinned in the lockfile.
 
+The build also emits a standalone mail client under `web/dist/webmail/`.
+When a [webmail hostname](WEBMAIL.md) is configured, its root and assets use
+that build. Mailbox account operations, JMAP, uploads and events stay on the
+same origin. The server hostname continues to serve the administration client
+and native protocols. Only the server hostname and VPS IP should be used for setup.
+
+Server administrators can read and write `/api/admin/webmail`. The optional
+`webmail` object in the first-run request uses the same fields as a PUT request.
+Use `hostname` for the dedicated name, `enabled` for Basic Auth and `username`
+and `password` for its shared credentials. An empty hostname and disabled gate
+restore the original root. A blank password keeps an enabled gate’s existing
+password. The responses omit secrets. The optional gate issues a dedicated
+host-only, Secure, HttpOnly cookie. An expired browser unlock returns
+`webmail_access_required` on data requests. Reopen the root to unlock it.
+
 The client uses the Rust management API for setup, accounts, aliases, domains,
 certificates, queue retries, passwords and credentials. Webmail and sender
 preferences use JMAP. SMTP and JMAP submission share the same transactional

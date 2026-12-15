@@ -1,7 +1,8 @@
-//! The browser application is built once, then embedded in the server binary.
-use crate::http::HttpState;
+//! Both browser clients are embedded in the binary. The webmail origin uses
+//! its own client with no setup wizard or administration workspace.
+use crate::http::{HttpState, management_access::WebmailOnly};
 use axum::{
-    Router,
+    Extension, Router,
     http::header,
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -16,24 +17,8 @@ pub fn routes() -> Router<HttpState> {
         .route("/setup", get(index))
         .route("/admin", get(|| async { Redirect::permanent("/admin/") }))
         .route("/admin/", get(index))
-        .route(
-            "/app.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("../web/dist/app.js"),
-                )
-            }),
-        )
-        .route(
-            "/app.css",
-            get(|| async {
-                asset(
-                    "text/css; charset=utf-8",
-                    include_bytes!("../web/dist/app.css"),
-                )
-            }),
-        )
+        .route("/app.js", get(script))
+        .route("/app.css", get(styles))
         .route(
             "/assets/mark.svg",
             get(|| async {
@@ -44,9 +29,34 @@ pub fn routes() -> Router<HttpState> {
             }),
         )
 }
-async fn index() -> Response {
+
+async fn index(webmail: Option<Extension<WebmailOnly>>) -> Response {
     asset(
         "text/html; charset=utf-8",
-        include_bytes!("../web/dist/index.html"),
+        if webmail.is_some() {
+            include_bytes!("../web/dist/webmail/index.html")
+        } else {
+            include_bytes!("../web/dist/index.html")
+        },
+    )
+}
+async fn script(webmail: Option<Extension<WebmailOnly>>) -> Response {
+    asset(
+        "text/javascript; charset=utf-8",
+        if webmail.is_some() {
+            include_bytes!("../web/dist/webmail/app.js")
+        } else {
+            include_bytes!("../web/dist/app.js")
+        },
+    )
+}
+async fn styles(webmail: Option<Extension<WebmailOnly>>) -> Response {
+    asset(
+        "text/css; charset=utf-8",
+        if webmail.is_some() {
+            include_bytes!("../web/dist/webmail/app.css")
+        } else {
+            include_bytes!("../web/dist/app.css")
+        },
     )
 }

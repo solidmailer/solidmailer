@@ -7,6 +7,7 @@ import type { User } from './api';
 import { AdminDirectory } from './admin-users';
 import { AdminDomains } from './admin-domains';
 import { ManagementAccess } from './admin-access';
+import { WebmailSettings } from './webmail';
 import { CloudflareConnection } from './admin-integrations';
 import { AdminLogs } from './admin-logs';
 import { AdminProtocols } from './admin-protocols';
@@ -53,6 +54,7 @@ const navigation = [
   ['aliases', 'link', 'Aliases'],
   ['forwarders', 'send', 'Forwarders'],
   ['queue', 'send', 'Delivery queue'],
+  ['webmail', 'mail', 'Webmail'],
   ['administrators', 'users', 'Server admins'],
   ['security', 'shield', 'Security'],
   ['profile', 'lock', 'My profile'],
@@ -137,6 +139,18 @@ export function Admin({
           <AdminLogs notify={notify} />
         ) : section === 'protocols' ? (
           <AdminProtocols />
+        ) : section === 'webmail' ? (
+          data.data && (
+            <WebmailSettings
+              server={data.data.settings.hostname}
+              tls={data.data.settings.tls_status}
+              mode={data.data.settings.tls_mode}
+              saved={() => {
+                setEpoch((value) => value + 1);
+                notify('Webmail settings saved.');
+              }}
+            />
+          )
         ) : section === 'security' ? (
           data.data && (
             <Security
@@ -372,8 +386,8 @@ function Security({
             {automatic && (
               <>
                 <p className="hint">
-                  The hostname must point to this server. Automatic HTTP validation needs public TCP
-                  port 80.
+                  Point the server and any separate webmail hostname here. Automatic HTTP validation
+                  needs public TCP port 80.
                 </p>
                 <label className="checkbox">
                   <input
@@ -428,8 +442,8 @@ function Security({
       <section className="card">
         <h2>Install a certificate</h2>
         <p className="muted">
-          Upload a PEM certificate chain and its matching private key. This switches certificate
-          management to manual mode.
+          Upload a PEM certificate chain covering the server and any separate webmail hostname, plus
+          its matching private key. This switches certificate management to manual mode.
         </p>
         <ActionForm
           action={async (data) => {

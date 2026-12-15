@@ -1,15 +1,38 @@
+//! Independent, optional browser gates for the two portals. Only a portal's
+//! active policy version can authorize its additional browser cookie.
 use crate::{
-    auth,
-    core::{App, CoreError},
+    auth, config,
+    core::{App, CoreError, invalid},
     management::lock_admin,
     model::User,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 pub const COOKIE_NAME: &str = "solidmailer_management_access";
 pub const SESSION_SECONDS: u32 = 12 * 60 * 60;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Portal {
+    Management,
+    Webmail,
+}
+impl Portal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Management => "management",
+            Self::Webmail => "webmail",
+        }
+    }
+    pub fn cookie(self) -> &'static str {
+        match self {
+            Self::Management => COOKIE_NAME,
+            Self::Webmail => "__Host-solidmailer_webmail_access",
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub struct Status {
@@ -26,6 +49,24 @@ pub struct Update {
     pub password: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebmailUpdate {
+    pub hostname: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub username: String,
+    pub password: Option<String>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct WebmailStatus {
+    pub hostname: String,
+    pub enabled: bool,
+    pub username: String,
+}
+
 pub struct Change {
     pub status: Status,
     pub session: Option<String>,
@@ -39,21 +80,198 @@ pub(crate) struct Policy {
     version: Uuid,
 }
 
+pub(crate) fn distinct_hostnames(server: &str, webmail: &str) -> Result<()> {
+    ensure!(
+        webmail.is_empty() || webmail != server,
+        invalid("Choose a webmail hostname different from the server hostname")
+    );
+    Ok(())
+}
+
+pub(crate) struct PreparedWebmail {
+    hostname: String,
+    gate: PreparedGate,
+}
+struct PreparedGate {
+    status: Status,
+    hash: Option<String>,
+}
+
+impl Update {
+    async fn prepare(self) -> Result<PreparedGate> {
+        if self.enabled {
+            ensure!(
+                !self.username.is_empty()
+                    && self.username.len() <= 128
+                    && self
+                        .username
+                        .bytes()
+                        .all(|byte| { byte.is_ascii_alphanumeric() || b"._-".contains(&byte) }),
+                invalid(
+                    "Use 1 to 128 letters, digits, dots, underscores or hyphens for the browser username"
+                )
+            );
+        }
+        let hash = match self
+            .password
+            .filter(|value| self.enabled && !value.is_empty())
+        {
+            Some(password) => Some(auth::hash_password(password).await.map_err(invalid)?),
+            None => None,
+        };
+        let username = if self.enabled {
+            self.username
+        } else {
+            String::new()
+        };
+        Ok(PreparedGate {
+            status: Status {
+                enabled: self.enabled,
+                username,
+            },
+            hash,
+        })
+    }
+}
+
+impl PreparedGate {
+    async fn save(&self, tx: &mut Transaction<'_, Postgres>, portal: Portal) -> Result<Uuid> {
+        let (version, previous): (Uuid, Option<String>) = sqlx::query_as(
+            "SELECT version,password_hash FROM browser_access WHERE portal=$1 FOR UPDATE",
+        )
+        .bind(portal.name())
+        .fetch_one(&mut **tx)
+        .await?;
+        let hash = if self.status.enabled {
+            Some(
+                self.hash
+                    .as_ref()
+                    .or(previous.as_ref())
+                    .ok_or_else(|| invalid("Set a password before enabling the browser prompt"))?,
+            )
+        } else {
+            None
+        };
+        sqlx::query("DELETE FROM browser_access_sessions WHERE access_version=$1")
+            .bind(version)
+            .execute(&mut **tx)
+            .await?;
+        Ok(sqlx::query_scalar(
+            "UPDATE browser_access SET enabled=$1, username=$2, password_hash=$3,
+                version=gen_random_uuid() WHERE portal=$4 RETURNING version",
+        )
+        .bind(self.status.enabled)
+        .bind(&self.status.username)
+        .bind(hash)
+        .bind(portal.name())
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+}
+
+impl WebmailUpdate {
+    pub(crate) async fn prepare(self) -> Result<PreparedWebmail> {
+        let hostname = if self.hostname.trim().is_empty() {
+            ensure!(
+                !self.enabled,
+                invalid("A webmail browser password requires its own hostname")
+            );
+            String::new()
+        } else {
+            let name = config::domain(&self.hostname).map_err(invalid)?;
+            ensure!(
+                matches!(url::Host::parse(&name),Ok(url::Host::Domain(ref domain)) if domain==&name),
+                invalid("Use a fully qualified webmail hostname")
+            );
+            name
+        };
+        let gate = Update {
+            enabled: self.enabled,
+            username: self.username,
+            password: self.password,
+        }
+        .prepare()
+        .await?;
+        Ok(PreparedWebmail { hostname, gate })
+    }
+}
+impl PreparedWebmail {
+    /// Caller holds the singleton settings lock. During setup the server name
+    /// is still pending, so use the name from the same setup request.
+    pub(crate) async fn save(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        server: &str,
+    ) -> Result<WebmailStatus> {
+        distinct_hostnames(server, &self.hostname)?;
+        self.gate.save(tx, Portal::Webmail).await?;
+        let changed = sqlx::query(
+            "UPDATE settings SET webmail_hostname=$1,updated_at=now(),
+                tls_status=CASE WHEN tls_mode='automatic' THEN 'pending'
+                  WHEN tls_mode='later' THEN 'deferred'
+                  WHEN $1='' AND tls_status='ready' THEN 'ready' ELSE 'manual' END,
+                tls_error=NULL WHERE singleton AND webmail_hostname<>$1",
+        )
+        .bind(&self.hostname)
+        .execute(&mut **tx)
+        .await?;
+        if changed.rows_affected() != 0 {
+            sqlx::query("UPDATE domains SET dns_revision=gen_random_uuid(),dns_passed_at=NULL")
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(WebmailStatus {
+            hostname: self.hostname,
+            enabled: self.gate.status.enabled,
+            username: self.gate.status.username,
+        })
+    }
+}
+
+async fn issue(tx: &mut Transaction<'_, Postgres>, version: Uuid) -> Result<String> {
+    let token = auth::token();
+    sqlx::query(
+        "INSERT INTO browser_access_sessions(token_hash,access_version,expires_at)
+            VALUES ($1,$2,now()+interval '12 hours')",
+    )
+    .bind(auth::digest(&token))
+    .bind(version)
+    .execute(&mut **tx)
+    .await?;
+    Ok(token)
+}
+
 impl App {
     pub async fn management_access(&self) -> Result<Status> {
-        let policy = self.management_access_policy().await?;
+        let policy = self.browser_policy_for_host(Portal::Management, "").await?;
         Ok(Status {
             enabled: policy.enabled,
             username: policy.username,
         })
     }
-
-    pub(crate) async fn management_access_policy(&self) -> Result<Policy> {
+    pub async fn webmail_access(&self) -> Result<WebmailStatus> {
         Ok(sqlx::query_as(
-            "SELECT enabled, username, password_hash, version FROM management_access WHERE singleton",
+            "SELECT webmail_hostname AS hostname,enabled,username FROM settings CROSS JOIN browser_access
+                WHERE singleton AND portal='webmail'")
+            .fetch_one(&self.pool).await?)
+    }
+    // Do not apply a replacement webmail policy to an in-flight request
+    // routed for a previous hostname.
+    pub(crate) async fn browser_policy_for_host(
+        &self,
+        portal: Portal,
+        hostname: &str,
+    ) -> Result<Policy> {
+        Ok(sqlx::query_as(
+            "SELECT enabled,username,password_hash,version FROM browser_access
+                WHERE portal=$1 AND ($1='management' OR
+                    EXISTS(SELECT 1 FROM settings WHERE singleton AND webmail_hostname=$2))",
         )
-        .fetch_one(&self.pool)
-        .await?)
+        .bind(portal.name())
+        .bind(hostname)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(CoreError::Conflict)?)
     }
 
     /// HTTP callers supply the administrator. The local operator CLI uses None.
@@ -62,103 +280,67 @@ impl App {
         actor: Option<&User>,
         input: Update,
     ) -> Result<Change> {
-        if input.enabled {
-            ensure!(
-                !input.username.is_empty()
-                    && input.username.len() <= 128
-                    && input.username.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
-                    }),
-                CoreError::Invalid(
-                    "management username must contain 1 to 128 letters, digits, dots, underscores or hyphens"
-                        .into()
-                )
-            );
-        }
-        let password_hash = if input.enabled {
-            match input.password.filter(|value| !value.is_empty()) {
-                Some(password) => Some(
-                    auth::hash_password(password)
-                        .await
-                        .map_err(|error| CoreError::Invalid(error.to_string()))?,
-                ),
-                None => None,
-            }
-        } else {
-            None
-        };
+        let _slot = self.auth_slots.acquire().await?;
+        let gate = input.prepare().await?;
         let mut tx = self.pool.begin().await?;
         if let Some(actor) = actor {
             lock_admin(&mut tx, actor).await?;
         }
-        let previous: Option<String> = sqlx::query_scalar(
-            "SELECT password_hash FROM management_access WHERE singleton FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let password_hash = if input.enabled {
-            password_hash.or(previous)
-        } else {
-            None
-        };
-        ensure!(
-            !input.enabled || password_hash.is_some(),
-            CoreError::Invalid("set a management password before enabling the gate".into())
-        );
-        let version = Uuid::new_v4();
-        sqlx::query(
-            "UPDATE management_access SET enabled=$1, username=$2, password_hash=$3, version=$4 WHERE singleton",
-        )
-        .bind(input.enabled)
-        .bind(&input.username)
-        .bind(password_hash)
-        .bind(version)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM management_access_sessions")
-            .execute(&mut *tx)
-            .await?;
-        let session = if input.enabled && actor.is_some() {
-            let token = auth::token();
-            sqlx::query(
-                "INSERT INTO management_access_sessions(token_hash, access_version, expires_at)
-                 VALUES ($1, $2, now() + interval '12 hours')",
-            )
-            .bind(auth::digest(&token))
-            .bind(version)
-            .execute(&mut *tx)
-            .await?;
-            Some(token)
+        let version = gate.save(&mut tx, Portal::Management).await?;
+        let session = if gate.status.enabled && actor.is_some() {
+            Some(issue(&mut tx, version).await?)
         } else {
             None
         };
         tx.commit().await?;
         Ok(Change {
-            status: Status {
-                enabled: input.enabled,
-                username: input.username,
-            },
+            status: gate.status,
             session,
         })
     }
 
-    pub(crate) async fn management_session(&self, token: &str) -> Result<bool> {
+    pub async fn set_webmail_access(
+        &self,
+        actor: Option<&User>,
+        input: WebmailUpdate,
+    ) -> Result<WebmailStatus> {
+        let _slot = self.auth_slots.acquire().await?;
+        let prepared = input.prepare().await?;
+        let mut tx = self.pool.begin().await?;
+        if let Some(actor) = actor {
+            lock_admin(&mut tx, actor).await?;
+        }
+        let server: String = sqlx::query_scalar(
+            "SELECT hostname FROM settings WHERE singleton AND configured FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| invalid("Complete server setup first"))?;
+        let status = prepared.save(&mut tx, &server).await?;
+        sqlx::query("INSERT INTO audit_log(actor_id,action) VALUES($1,'webmail.updated')")
+            .bind(actor.map(|user| user.id))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.configured.notify_one();
+        Ok(status)
+    }
+
+    pub(crate) async fn browser_session(&self, policy: &Policy, token: &str) -> Result<bool> {
         if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Ok(false);
         }
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM management_access_sessions s
-                JOIN management_access a ON a.version=s.access_version
-                WHERE a.enabled AND s.token_hash=$1 AND s.expires_at>now()
-            )",
+            "SELECT EXISTS(SELECT 1 FROM browser_access_sessions
+              WHERE token_hash=$1 AND access_version=$2 AND expires_at>now())",
         )
         .bind(auth::digest(token))
+        .bind(policy.version)
         .fetch_one(&self.pool)
         .await?)
     }
 
-    pub(crate) async fn unlock_management(
+    pub(crate) async fn unlock_browser(
         &self,
         policy: &Policy,
         username: &str,
@@ -166,6 +348,7 @@ impl App {
         peer: std::net::IpAddr,
     ) -> Result<Option<String>> {
         ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
+        let _slot = self.auth_slots.acquire().await?;
         let valid = policy.enabled
             && username == policy.username
             && match &policy.password_hash {
@@ -176,28 +359,21 @@ impl App {
             self.auth_rate.failed(peer);
             return Ok(None);
         }
-        let token = auth::token();
         let mut tx = self.pool.begin().await?;
-        let current: Uuid =
-            sqlx::query_scalar("SELECT version FROM management_access WHERE singleton FOR SHARE")
-                .fetch_one(&mut *tx)
-                .await?;
-        if current != policy.version {
-            // Credentials may have changed while Argon2 was running. Ask for
-            // the gate's current credentials without issuing an obsolete token.
+        // Never issue an old policy's cookie after a password or hostname change.
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT version FROM browser_access WHERE version=$1 AND enabled FOR SHARE",
+        )
+        .bind(policy.version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(version) = current else {
             return Ok(None);
-        }
-        sqlx::query("DELETE FROM management_access_sessions WHERE expires_at<=now()")
+        };
+        sqlx::query("DELETE FROM browser_access_sessions WHERE expires_at<=now()")
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "INSERT INTO management_access_sessions(token_hash, access_version, expires_at)
-             VALUES ($1, $2, now() + interval '12 hours')",
-        )
-        .bind(auth::digest(&token))
-        .bind(current)
-        .execute(&mut *tx)
-        .await?;
+        let token = issue(&mut tx, version).await?;
         tx.commit().await?;
         Ok(Some(token))
     }

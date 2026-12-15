@@ -50,13 +50,16 @@ on the VPS to retrieve it again before setup.
 
 1. **Identity** — Enter the token, a fully qualified server hostname such as
    `mx.infrastructure.net` and a time zone. Multiple unrelated domains can use
-   this same hostname.
+   this same hostname. Optionally select **Use a separate webmail hostname**,
+   enter a name such as `webmail.example.com` and choose whether to require
+   an extra webmail password. Point both names at the VPS before enabling
+   automatic TLS.
 2. **Administrator** — Choose a username such as `operator` and a password of
    at least 12 characters. Display name and external recovery email are optional.
    This account manages the server and has no inbox.
 3. **Security** — Choose automatic Let’s Encrypt, manual certificate import or
    **Configure later**. Automatic issuance needs a public address for the
-   hostname, inbound TCP 80 and acceptance of the terms. No certificate contact
+   configured hostnames, inbound TCP 80 and acceptance of the terms. No certificate contact
    address is required. Manual and deferred setup keep the temporary certificate
    until you install another one. Optionally enter an independent alert address.
 4. **Mail domain** — Finish with no mail domain, add a domain alone, or also
@@ -71,7 +74,10 @@ an authenticator. See [administration and recovery](ADMINISTRATION.md).
 Open `https://YOUR_VPS_IP:8443/admin/` for administration. A certificate for
 the server hostname causes a name warning when accessed by IP. Use
 `https://mx.infrastructure.net:8443/admin/` with the matching hostname for a
-trusted connection. Webmail at `/` uses a separate mailbox sign-in.
+trusted connection. Webmail uses a separate mailbox sign-in. If you choose a
+dedicated name, the server root redirects there. Use **Admin → Webmail** to
+change the hostname or the optional shared browser password. See the
+[standalone webmail guide](WEBMAIL.md) for DNS, certificates and CLI commands.
 
 Use the DNS records shown under **Administration → Domains** for MX, SPF, DKIM
 and DMARC. Set reverse DNS for the VPS IP with its hosting provider. Check that

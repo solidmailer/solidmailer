@@ -65,6 +65,9 @@ enum Command {
     /// Configure an optional extra password for the administration portal.
     #[command(subcommand)]
     ManagementAccess(ManagementAccessCommand),
+    /// Configure the standalone webmail hostname and its optional browser password.
+    #[command(subcommand)]
+    Webmail(WebmailCommand),
     /// Create a private PostgreSQL and server-configuration backup.
     Backup {
         #[arg(long)]
@@ -272,6 +275,24 @@ enum TlsCommand {
 }
 
 #[derive(Subcommand)]
+enum WebmailCommand {
+    /// Display the current webmail address and browser password status.
+    Status,
+    /// Use a dedicated hostname. Supplying a username sets a browser password.
+    Set {
+        hostname: String,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long, requires = "username")]
+        password_stdin: bool,
+    },
+    /// Remove the shared browser password while keeping the webmail hostname.
+    DisableGate,
+    /// Return webmail to the main server and remove the shared password.
+    UseServer,
+}
+
+#[derive(Subcommand)]
 enum ManagementAccessCommand {
     /// Print whether the additional management gate is enabled.
     Status,
@@ -324,6 +345,7 @@ fn main() -> Result<()> {
             | Command::Queue(_)
             | Command::Tls(_)
             | Command::ManagementAccess(_)
+            | Command::Webmail(_)
             | Command::Recover { .. }
     );
     if data_operation && rustix::process::geteuid().is_root() {
@@ -350,7 +372,12 @@ fn main() -> Result<()> {
                     UserCommand::Add { password_stdin, .. }
                     | UserCommand::Password { password_stdin, .. },
                 ) => inputs.password = Some(new_password(*password_stdin)?),
-                Command::ManagementAccess(ManagementAccessCommand::Enable {
+                Command::Webmail(WebmailCommand::Set {
+                    username: Some(_),
+                    password_stdin,
+                    ..
+                })
+                | Command::ManagementAccess(ManagementAccessCommand::Enable {
                     password_stdin,
                     ..
                 }) => {
@@ -578,6 +605,52 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 app.set_admin_active_locally(&username, false).await?
             }
         },
+        Command::Webmail(command) => {
+            use solidmailer::management_access::WebmailUpdate;
+            let current = app.webmail_access().await?;
+            let update = match command {
+                WebmailCommand::Status => None,
+                WebmailCommand::Set {
+                    hostname,
+                    username,
+                    password_stdin,
+                } => {
+                    let password = if username.is_some() {
+                        Some(match inputs.password.take() {
+                            Some(value) => value,
+                            None => new_password(password_stdin)?,
+                        })
+                    } else {
+                        None
+                    };
+                    ensure!(
+                        !hostname.trim().is_empty(),
+                        "Use webmail use-server to remove the standalone hostname"
+                    );
+                    Some(WebmailUpdate {
+                        hostname,
+                        enabled: username.is_some() || current.enabled,
+                        username: username.unwrap_or_else(|| current.username.clone()),
+                        password,
+                    })
+                }
+                WebmailCommand::DisableGate | WebmailCommand::UseServer => Some(WebmailUpdate {
+                    hostname: if matches!(command, WebmailCommand::UseServer) {
+                        String::new()
+                    } else {
+                        current.hostname.clone()
+                    },
+                    enabled: false,
+                    username: String::new(),
+                    password: None,
+                }),
+            };
+            let status = match update {
+                Some(input) => app.set_webmail_access(None, input).await?,
+                None => current,
+            };
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
         Command::ManagementAccess(command) => {
             let status = match command {
                 ManagementAccessCommand::Status => app.management_access().await?,
@@ -980,13 +1053,13 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                         ),
                     };
                     let mut tx = app.pool.begin().await?;
-                    let hostname: String = sqlx::query_scalar(
-                        "SELECT hostname FROM settings WHERE singleton FOR UPDATE",
+                    let (hostname, webmail): (String, String) = sqlx::query_as(
+                        "SELECT hostname,webmail_hostname FROM settings WHERE singleton FOR UPDATE",
                     )
                     .fetch_one(&mut *tx)
                     .await?;
                     manager
-                        .install(&certificate, &private_key, &hostname)
+                        .install_for_hosts(&certificate, &private_key, &hostname, &webmail)
                         .await?;
                     sqlx::query("UPDATE settings SET tls_mode='manual',tls_status='ready',tls_error=NULL WHERE singleton").execute(&mut *tx).await?;
                     tx.commit().await?;

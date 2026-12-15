@@ -31,6 +31,7 @@ impl User {
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Settings {
     pub configured: bool,
+    pub webmail_hostname: String,
     pub hostname: String,
     pub primary_domain: String,
     pub timezone: String,
@@ -87,6 +88,7 @@ pub struct DavNode {
 #[serde(deny_unknown_fields)]
 pub struct Setup {
     pub hostname: String,
+    pub webmail: Option<crate::management_access::WebmailUpdate>,
     #[serde(default = "utc")]
     pub timezone: String,
     pub admin_username: String,

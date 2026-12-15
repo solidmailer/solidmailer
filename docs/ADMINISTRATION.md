@@ -2,7 +2,8 @@
 
 For mailbox and domain operations, see [mailboxes and routing](MAILBOXES.md).
 Older `/#admin/...` bookmarks open the canonical `/admin/#admin/...` portal in
-versions that include the new management tools.
+the shared-host configuration. When webmail has a dedicated hostname, use the
+server’s direct `/admin/` URL.
 
 ## Administrator accounts in the development build
 
@@ -22,6 +23,14 @@ edit your display name, recovery address or password. A password change ends
 all administration sessions for that username. Mailbox application passwords
 cannot sign in to the panel. Domain grants are managed in **Domains → Manage
 domain → Administrators**. Removing a grant ends delegated panel sessions.
+
+### Webmail address and browser password
+
+**Admin → Webmail** is available to server administrators. Assign a hostname,
+set or rotate the optional shared browser password, or return to the server
+address. This controls the web client for all domains. Mail clients still
+connect to the server hostname. See [standalone webmail](WEBMAIL.md) for the
+DNS requirements, certificate settings and CLI.
 
 ### Optional two-factor authentication
 
@@ -70,7 +79,7 @@ or accept `--password-stdin` for automation. `solidmailer recover` without
 
 The overview links to TLS, domains, mailboxes, the two service addresses and
 public DNS checks. A successful DNS check counts for 24 hours. Changing the
-server hostname or DNS addresses clears the previous result. Run **Check DNS**
+server hostname, webmail hostname or expected DNS addresses clears the previous result. Run **Check DNS**
 for each domain after publishing changes.
 
 **Security → Identity & renewal** controls the server time zone and optional

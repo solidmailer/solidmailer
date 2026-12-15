@@ -17,7 +17,9 @@ in `/var/lib/solidmailer`, and PostgreSQL for durable messages and account state
 **Development branch** · The independent administrator and setup changes are
 unreleased and require a fresh database. The published v0.1.0 installer still
 provides the previous setup. See [server administration](docs/ADMINISTRATION.md)
-for sign-in, optional two-factor authentication and recovery.
+for sign-in, optional two-factor authentication and recovery. You can also use
+[standalone webmail](docs/WEBMAIL.md) at a separate hostname such as
+`webmail.example.com` with its own optional browser password.
 
 Manage addresses from **Admin → Domains → Add email**. See [mailboxes and
 routing](docs/MAILBOXES.md) for aliases, forwarding, Sieve, vacation replies
