@@ -12,6 +12,9 @@ pub async fn restore_server(
     apply: bool,
     floor: Option<u32>,
 ) -> Result<Option<recovery::Report>> {
+    // A standalone restore has no App or listener to initialize rustls.
+    // The archived certificate must be checked before either can start.
+    tls::ensure_crypto_provider();
     config.validate()?;
     let data = &config.data_dir;
     ensure!(

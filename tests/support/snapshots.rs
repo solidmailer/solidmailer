@@ -173,12 +173,27 @@ async fn full_restore_checks_an_empty_target_and_holds_pending_mail() {
     let mut url = url::Url::parse(&config.database_url).unwrap();
     url.set_path(&format!("/{database}"));
     config.database_url = url.to_string();
+    // A library call in this process would reuse the source App's TLS
+    // provider. Exercise the installed CLI's cold start with a real pair.
+    let destination = app.config.data_dir.join("restore-destination.toml");
+    std::fs::write(&destination, toml::to_string(&config).unwrap()).unwrap();
+    let dry_run = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+        .env_remove("SOLIDMAILER_DATABASE_URL")
+        .arg("--config")
+        .arg(destination)
+        .arg("restore")
+        .arg(&source)
+        .arg("--key")
+        .arg(&key)
+        .output()
+        .await
+        .unwrap();
     assert!(
-        restore_server(&config, &source, Some(&key), false, None)
-            .await
-            .unwrap()
-            .is_none()
+        dry_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stderr)
     );
+    assert!(String::from_utf8_lossy(&dry_run.stdout).contains("--apply"));
     assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
     let report = restore_server(&config, &source, Some(&key), true, None)
         .await
