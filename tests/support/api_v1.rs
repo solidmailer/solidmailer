@@ -628,3 +628,185 @@ async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
     );
     f.close().await;
 }
+
+async fn mail_method(
+    r: &Router,
+    key: &str,
+    owner: uuid::Uuid,
+    name: &str,
+    mut args: Value,
+) -> Value {
+    args["accountId"] = json!(owner);
+    let response = call(
+        r,
+        "POST",
+        "/api/v1/mail/jmap",
+        key,
+        json!({
+            "using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
+            "methodCalls":[[name,args,"test"]]
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(response["methodResponses"][0][0], name, "{response}");
+    response["methodResponses"][0][1].clone()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn required_folders_survive_api_and_jmap_edits() {
+    let f = Fixture::new().await;
+    let u = f.admin().await;
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    configure(&r, &admin, json!([]), 100, Value::Null).await;
+    let key = grant(&r, &admin, "webmail", Some(&u.email)).await;
+    let boxes = mail_method(&r, &key, u.id, "Mailbox/get", json!({})).await;
+    let folder = |role: &str| {
+        boxes["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["role"] == role)
+            .unwrap()
+    };
+    let sent = folder("sent")["id"].as_str().unwrap();
+    let junk = folder("junk")["id"].as_str().unwrap();
+    let drafts = folder("drafts")["id"].as_str().unwrap();
+    let trash = folder("trash")["id"].as_str().unwrap();
+    let failed = mail_method(
+        &r,
+        &key,
+        u.id,
+        "Mailbox/set",
+        json!({
+            "update":{drafts:{"role":null}},
+            "destroy":[junk,trash],"onDestroyRemoveEmails":true,
+            "create":{"project":{"name":"Project"}}
+        }),
+    )
+    .await;
+    let (status, _, _) = http_request(
+        &r,
+        "DELETE",
+        &format!("/api/v1/folders/{sent}"),
+        Some(&key),
+        None,
+        Value::Null,
+        true,
+    )
+    .await;
+    let (accepted, _, _) = http_request(
+        &r,
+        "POST",
+        "/api/v1/messages/send",
+        Some(&key),
+        None,
+        json!({"to":[u.email],"subject":"after folder edit","text":"Local"}),
+        true,
+    )
+    .await;
+    let project = failed["created"]["project"]["id"].as_str().unwrap();
+    let reassigned = mail_method(
+        &r,
+        &key,
+        u.id,
+        "Mailbox/set",
+        json!({
+            "update":{sent:{"role":null},project:{"role":"sent"}}
+        }),
+    )
+    .await;
+    f.close().await;
+    assert_eq!(
+        (status, accepted),
+        (403, 202),
+        "Deleting Sent must not disable delivery"
+    );
+    for role in ["inbox", "sent", "junk", "trash", "drafts"] {
+        assert_eq!(folder(role)["myRights"]["mayDelete"], false);
+    }
+    assert_eq!(failed["notUpdated"][drafts]["type"], "forbidden");
+    for id in [junk, trash] {
+        assert_eq!(failed["notDestroyed"][id]["type"], "forbidden");
+    }
+    assert_eq!(
+        reassigned["updated"].as_object().unwrap().len(),
+        2,
+        "{reassigned}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn moving_into_an_existing_membership_updates_sync_and_keeps_the_message() {
+    let f = Fixture::new().await;
+    let u = f.admin().await;
+    let r = service(&f).await;
+    let admin = f.console_token().await;
+    configure(&r, &admin, json!([]), 100, Value::Null).await;
+    let key = grant(&r, &admin, "webmail", Some(&u.email)).await;
+    let inbox = f.app.mailbox_named(u.id, "INBOX").await.unwrap().id;
+    let archive = f.app.mailbox_named(u.id, "Archive").await.unwrap().id;
+    let (id, _) = f
+        .app
+        .append(u.id, inbox, super::message(&u.email), vec![], None)
+        .await
+        .unwrap();
+    let added = mail_method(
+        &r,
+        &key,
+        u.id,
+        "Email/set",
+        json!({"update":{id.to_string():{
+            "mailboxIds":{inbox.to_string():true,archive.to_string():true}
+        }}}),
+    )
+    .await;
+    assert!(added["updated"].get(id.to_string()).is_some(), "{added}");
+    f.app
+        .store_flags(u.id, archive, id, "add", &["\\Deleted".into()])
+        .await
+        .unwrap();
+    let before = mail_method(
+        &r,
+        &key,
+        u.id,
+        "Email/get",
+        json!({"ids":[id],"properties":["mailboxIds"]}),
+    )
+    .await;
+    let path = "/api/v1/messages?folder=Archive";
+    let old_uid = read(&r, path, &key).await["items"][0]["uid"].clone();
+    call(
+        &r,
+        "POST",
+        &format!("/api/v1/messages/{id}/move"),
+        &key,
+        json!({"from_folder":inbox,"to_folder":archive}),
+        204,
+    )
+    .await;
+    let changes = mail_method(
+        &r,
+        &key,
+        u.id,
+        "Email/changes",
+        json!({"sinceState":before["state"]}),
+    )
+    .await;
+    let after = read(&r, path, &key).await;
+    let source = read(&r, "/api/v1/messages", &key).await;
+    f.close().await;
+    assert_eq!(changes["updated"], json!([id]));
+    assert_eq!(source["items"], json!([]));
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after["items"][0]["uid"], old_uid);
+    assert!(
+        !after["items"][0]["flags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("\\Deleted"))
+    );
+}

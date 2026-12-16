@@ -235,6 +235,9 @@ sync with connected clients.
 | `PUT /mail/resources?path=files/note.txt`, `DELETE /mail/resources?path=files/note.txt` | Send file bytes, vCard or iCalendar for PUT. Include `etag` in the query when replacing or deleting an existing resource. |
 | `POST /mail/import/contacts`, `POST /mail/import/calendar` | Import a vCard or iCalendar file as the request body. |
 
+Deleting a folder removes messages whose only copy is in that folder.
+[Required folders](MAILBOXES.md#required-folders) cannot be deleted.
+
 For searches, threads, identities, drafts, bulk changes and submissions,
 send JMAP method calls to `POST /mail/jmap`. Substitute the `id` from
 `GET /mail/me` for `ACCOUNT_UUID`.

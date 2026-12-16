@@ -8,6 +8,11 @@ use sqlx::{Postgres, Transaction};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
+// Delivery and webmail rely on these roles, even when a client renames a folder.
+pub(crate) fn required(role: Option<&str>) -> bool {
+    matches!(role, Some("inbox" | "sent" | "drafts" | "junk" | "trash"))
+}
+
 pub(crate) async fn create(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,

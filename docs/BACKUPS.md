@@ -77,7 +77,7 @@ and `solidmailer doctor` using the destination configuration before accepting ma
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
 
-Versions 0.2.0 through 0.2.2 use generation 6 for independent server administrators.
+Versions 0.2.0 through 0.2.3 use generation 6 for independent server administrators.
 Configured generation 5 databases cannot be
 upgraded or restored into this build. Restore older backups with a compatible
 version. Generation 6 recovery clears panel sessions, pending enrollments and

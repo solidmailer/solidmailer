@@ -19,8 +19,9 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [--version 0.2.2] [--database-url-file /private/file]
-                     [--release-dir /path/to/signed/release] [--no-start] [--without-rspamd]
+Usage: sh install_solidmailer.sh [--version 0.2.3] [--database-url-file /private/file]
+                                [--release-dir /path/to/signed/release]
+                                [--no-start] [--without-rspamd]
 
 Installs a verified release, PostgreSQL 19, local Rspamd scanning, a private
 service account and a systemd/OpenRC service. Complete setup in the web panel
@@ -255,7 +256,7 @@ install -m 644 "$sm_tmp/manifest.json.sig" "$sm_stage/manifest.json.sig"
 chmod 755 "$sm_stage/solidmailer" "$sm_stage"
 [ "$("$sm_stage/solidmailer" --version)" = "solidmailer $sm_version" ] || fail 'Release binary version mismatch'
 "$sm_stage/solidmailer" init --help | grep -q -- '--without-rspamd' ||
-    fail 'This release needs its matching install.sh. Download it from the same GitHub release.'
+    fail 'This release needs its matching install_solidmailer.sh. Download it from the same GitHub release.'
 
 # Install a PostgreSQL client on every host and a server only for a local database.
 case "$sm_family" in

@@ -187,4 +187,37 @@ client.unselect()
 assert client.delete("Saved-Inbox")[0] == "OK"
 assert client.delete("INBOX/Child")[0] == "OK"
 client.logout()
+# POP3 deletions refer to the original Inbox entries. An IMAP user can
+# refile a message and restore it to the Inbox while the POP3 session is open.
+client = imap()
+assert client.append("INBOX", None, None, raw)[0] == "OK"
+assert client.append("INBOX", None, None, second)[0] == "OK"
+assert client.select("INBOX")[1] == [b"2"]
+pop = poplib.POP3(host, pop_port, timeout=15)
+pop.stls(tls)
+pop.user(username)
+pop.pass_(password)
+assert pop.stat()[0] == 2
+pop.dele(1)
+pop.dele(2)
+assert client.create("Refile")[0] == "OK"
+assert client.uid("MOVE", client.uid("SEARCH", None, "ALL")[1][0].split()[0].decode(), "Refile")[0] == "OK"
+assert client.select("Refile")[1] == [b"1"]
+assert client.uid("MOVE", "1", "INBOX")[0] == "OK"
+pop.quit()
+assert client.select("INBOX")[1] == [b"1"], "Stale POP3 deletion removed restored mail"
+assert client.fetch("1", "BODY.PEEK[]")[1][0][1] == raw
+client.unselect()
+assert client.delete("Refile")[0] == "OK"
+for folder in ("Sent", "Drafts", "Trash", "Junk"):
+    assert client.delete(folder)[0] == "NO", folder
+# Expunge one complete thread without deleting another flagged UID.
+assert client.append("INBOX", None, None, raw.replace(b"native-client-test", b"expunge-thread"))[0] == "OK"
+assert client.select("INBOX")[1] == [b"2"]
+uids = client.uid("SEARCH", None, "ALL")[1][0].split()
+assert client.store("1:2", "+FLAGS", "(\\Deleted)")[0] == "OK"
+assert client.uid("EXPUNGE", uids[1].decode())[0] == "OK"
+assert client.uid("SEARCH", None, "ALL")[1] == [uids[0]]
+client.unselect()
+client.logout()
 print("SMTP, submission, IMAP and POP3 independent client checks passed")

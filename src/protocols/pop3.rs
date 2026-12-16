@@ -8,6 +8,36 @@ use anyhow::{Context, Result};
 use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
+#[derive(sqlx::FromRow)]
+struct Entry {
+    id: Uuid,
+    size: i64,
+    uid: i64,
+}
+
+async fn commit_deletions(app: &App, owner: Uuid, mailbox: Uuid, uids: &[i64]) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = app.pool.begin().await?;
+    crate::core::lock_owner(&mut tx, owner).await?;
+    // A move out of the Inbox and back preserves the message UUID but
+    // creates a new UID. Only commit deletions from this POP3 snapshot.
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT message_id FROM mailbox_messages WHERE mailbox_id=$1 AND uid=ANY($2)",
+    )
+    .bind(mailbox)
+    .bind(uids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let seq = crate::core::unlink_tx(&mut tx, owner, mailbox, &ids).await?;
+    tx.commit().await?;
+    if seq > 0 {
+        app.notify(owner, seq, "Email");
+    }
+    Ok(())
+}
+
 struct MaildropGuard {
     app: Arc<App>,
     owner: Uuid,
@@ -31,7 +61,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     let mut guard = None;
     let mut _snapshot_budget = None;
     let mut mailbox = Uuid::nil();
-    let mut entries: Vec<(Uuid, i64)> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
     let mut deleted: HashSet<usize> = HashSet::new();
     let mut failures = 0;
     loop {
@@ -143,7 +173,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                     let count:i64=sqlx::query_scalar("SELECT count(*) FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2").bind(mailbox).bind(user.id).fetch_one(&mut *tx).await?;
                     anyhow::ensure!((0..=100000).contains(&count),crate::core::CoreError::RateLimited);
                     let budget=app.snapshot_budget.clone().try_acquire_many_owned(count as u32).map_err(|_|crate::core::CoreError::RateLimited)?;
-                    let rows:Vec<(Uuid,i64)>=sqlx::query_as("SELECT m.id,m.size FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001").bind(mailbox).bind(user.id).fetch_all(&mut *tx).await?;
+                    let rows:Vec<Entry>=sqlx::query_as("SELECT m.id,m.size,mm.uid FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001").bind(mailbox).bind(user.id).fetch_all(&mut *tx).await?;
                     tx.commit().await?;
                     Ok::<_,anyhow::Error>((rows,budget))
                 }.await;
@@ -166,11 +196,11 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
             }
             "QUIT" => {
                 if let Some(user) = &account {
-                    let ids: Vec<_> = deleted
+                    let uids: Vec<_> = deleted
                         .iter()
-                        .filter_map(|index| entries.get(*index).map(|entry| entry.0))
+                        .filter_map(|index| entries.get(*index).map(|entry| entry.uid))
                         .collect();
-                    if let Err(error) = app.unlink(user.user.id, mailbox, &ids).await {
+                    if let Err(error) = commit_deletions(&app, user.user.id, mailbox, &uids).await {
                         tracing::error!(error=%error,"POP3 deletion commit failed");
                         wire.write(
                             "-ERR [SYS/TEMP] Cannot commit deletions; messages preserved\r\n",
@@ -189,7 +219,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                     .enumerate()
                     .filter(|(index, _)| !deleted.contains(index))
                     .fold((0, 0i64), |(count, size), (_, entry)| {
-                        (count + 1, size + entry.1)
+                        (count + 1, size + entry.size)
                     });
                 wire.write(format!("+OK {count} {size}\r\n")).await?;
             }
@@ -211,9 +241,9 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                         "+OK {} {}\r\n",
                         index + 1,
                         if command == "LIST" {
-                            entry.1.to_string()
+                            entry.size.to_string()
                         } else {
-                            entry.0.simple().to_string()
+                            entry.id.simple().to_string()
                         }
                     ))
                     .await?;
@@ -228,9 +258,9 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                             "{} {}\r\n",
                             index + 1,
                             if command == "LIST" {
-                                entry.1.to_string()
+                                entry.size.to_string()
                             } else {
-                                entry.0.simple().to_string()
+                                entry.id.simple().to_string()
                             }
                         ))
                         .await?;
@@ -263,7 +293,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                 let raw = match app
                     .raw_message(
                         account.as_ref().context("missing account")?.user.id,
-                        entries[index].0,
+                        entries[index].id,
                     )
                     .await
                 {
@@ -305,7 +335,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     Ok(())
 }
 
-fn parse_index(argument: &str, entries: &[(Uuid, i64)], deleted: &HashSet<usize>) -> Result<usize> {
+fn parse_index(argument: &str, entries: &[Entry], deleted: &HashSet<usize>) -> Result<usize> {
     let index = argument
         .parse::<usize>()?
         .checked_sub(1)

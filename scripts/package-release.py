@@ -92,9 +92,8 @@ def main():
         signature = args.output / "manifest.json.sig"
         subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(args.signing_key), "-rawin", "-in", str(manifest), "-out", str(signature)], check=True)
         subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(REPO / "assets/release-public-key.pem"), "-rawin", "-in", str(manifest), "-sigfile", str(signature)], check=True, stdout=subprocess.DEVNULL)
-    for name in ("install.sh", "release-public-key.pem"):
-        source = REPO / ("install.sh" if name == "install.sh" else "assets/release-public-key.pem")
-        with (args.output / name).open("xb") as output:
+    for source in (REPO / "install_solidmailer.sh", REPO / "assets/release-public-key.pem"):
+        with (args.output / source.name).open("xb") as output:
             output.write(source.read_bytes())
     files = sorted(path for path in args.output.iterdir() if path.is_file() and path.name != "SHA256SUMS")
     with (args.output / "SHA256SUMS").open("x") as output:

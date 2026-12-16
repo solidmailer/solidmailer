@@ -89,7 +89,7 @@ jobs:
       - name: Source and protocol checks
         run: |
           cargo fmt --package solidmailer --check
-          shellcheck install.sh
+          shellcheck install_solidmailer.sh
           cargo clippy --locked --all-targets
           cargo test --locked --lib
           cargo test --locked --test core -- --ignored --test-threads=2 --skip root_cli_imports_certificates_as_the_service_data_owner

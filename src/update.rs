@@ -362,25 +362,36 @@ pub async fn update(
         release.manifest.version,
         uuid::Uuid::new_v4()
     ));
+    // A failed update must not discard the last successful rollback target.
+    let prior = previous_state(root, &previous);
     service.run("stop").await?;
-    let outcome=async {
-        backup::create(config,config_path,&backup_path).await?;
+    if let Err(error) = backup::create(config, config_path, &backup_path).await {
+        // No switch has happened. In particular a full backup disk must not
+        // require creating a new symlink before the old server can restart.
+        service
+            .run("start")
+            .await
+            .context("Backup failed and the current service could not restart")?;
+        return Err(error.context(
+            "Backup failed before the version switch. The current service was restarted",
+        ));
+    }
+    let outcome = async {
         atomic_json(root,&serde_json::json!({"previous":previous,"next":release.manifest.version,"backup":backup_path,"phase":"switching"}))?;
-        activate(root,&release.manifest.version)?;service.run("start").await?;
-        healthy(config,&release.manifest.version).await?;Ok::<_,anyhow::Error>(())
+        activate(root,&release.manifest.version)?;
+        service.run("start").await?;
+        healthy(config,&release.manifest.version).await
     }.await;
     if let Err(error) = outcome {
-        let _ = service.run("stop").await;
-        activate(root, &previous)?;
-        let restored = service.run("start").await;
-        atomic_json(
-            root,
-            &serde_json::json!({"previous":previous,"failed":release.manifest.version,"backup":backup_path,"phase":"failed"}),
-        )?;
-        restored.context(
-            "Update failed and the previous service could not restart; inspect the service journal",
-        )?;
-        return Err(error.context("Update failed; the previous binary was restored"));
+        restore_service(&service, root, &previous, config)
+            .await
+            .context("Update failed and the previous service could not be restored")?;
+        let state = prior.unwrap_or_else(|| serde_json::json!({
+            "previous":previous,"failed":release.manifest.version,"backup":backup_path,"phase":"failed"
+        }));
+        atomic_json(root, &state)
+            .context("Previous service restored but the update state could not be saved")?;
+        return Err(error.context("Update failed. The previous binary was restored"));
     }
     atomic_json(
         root,
@@ -416,6 +427,7 @@ pub async fn rollback(config: &Config) -> Result<()> {
     let path = root
         .join("releases")
         .join(format!("v{}", Version::parse(previous)?));
+    check_directory(&path)?;
     let manifest = verified_manifest(
         &fs::read(path.join("manifest.json"))?,
         &fs::read(path.join("manifest.json.sig"))?,
@@ -433,17 +445,17 @@ pub async fn rollback(config: &Config) -> Result<()> {
     verify_file(&path.join("solidmailer"), &asset.binary_sha256)?;
     let service = Service::detect()?;
     service.run("stop").await?;
-    activate(root, previous)?;
     if let Err(error) = async {
+        activate(root, previous)?;
         service.run("start").await?;
         healthy(config, previous).await
     }
     .await
     {
-        let _ = service.run("stop").await;
-        activate(root, &current)?;
-        service.run("start").await?;
-        return Err(error.context("Rollback failed; the current release was restored"));
+        restore_service(&service, root, &current, config)
+            .await
+            .context("Rollback failed and the current service could not be restored")?;
+        return Err(error.context("Rollback failed. The current release was restored"));
     }
     atomic_json(
         root,
@@ -451,6 +463,35 @@ pub async fn rollback(config: &Config) -> Result<()> {
     )?;
     println!("Restored solidMailer {previous}");
     Ok(())
+}
+
+fn previous_state(root: &Path, current: &str) -> Option<serde_json::Value> {
+    let path = root.join("update-state.json");
+    let file = fs::symlink_metadata(&path).ok()?;
+    if !file.is_file() || file.len() > 64 * 1024 {
+        return None;
+    }
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let previous = state["previous"].as_str()?;
+    (state["phase"] == "complete"
+        && state["current"] == current
+        && previous != current
+        && Version::parse(previous).is_ok())
+    .then_some(state)
+}
+
+async fn restore_service(
+    service: &Service,
+    root: &Path,
+    version: &str,
+    config: &Config,
+) -> Result<()> {
+    if current_version(root).as_deref().ok() != Some(version) {
+        let _ = service.run("stop").await;
+        activate(root, version)?;
+    }
+    service.run("start").await?;
+    healthy(config, version).await
 }
 
 fn update_lock(root: &Path) -> Result<File> {
@@ -799,6 +840,21 @@ async fn ensure_schema(config: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn only_a_completed_switch_to_the_active_release_is_a_rollback_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(previous_state(root, "0.2.2").is_none());
+        let prior = serde_json::json!({"phase":"complete","previous":"0.2.1","current":"0.2.2","backup":"prior.tar.gz"});
+        atomic_json(root, &prior).unwrap();
+        assert_eq!(previous_state(root, "0.2.2"), Some(prior.clone()));
+        assert!(previous_state(root, "0.2.0").is_none());
+        let mut interrupted = prior.clone();
+        interrupted["phase"] = serde_json::json!("switching");
+        atomic_json(root, &interrupted).unwrap();
+        assert!(previous_state(root, "0.2.2").is_none());
+    }
+
     fn manifest() -> Manifest {
         Manifest {
             format: 1,

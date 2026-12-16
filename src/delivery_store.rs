@@ -10,6 +10,12 @@ use sqlx::{Acquire, Postgres, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+struct Forward {
+    owner: Uuid,
+    domain: String,
+    standalone: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Plan {
     pub trace: Uuid,
@@ -19,7 +25,9 @@ pub(crate) struct Plan {
     inboxes: BTreeMap<Uuid, Vec<String>>,
     direct: BTreeMap<Uuid, Vec<String>>,
     fallback: BTreeMap<Uuid, Vec<String>>,
-    forwards: BTreeMap<String, (Uuid, String, bool)>,
+    // The same target may have several consenting sources. Keep each until
+    // personal spam rules have run, then enqueue once per destination.
+    forwards: BTreeMap<String, Vec<Forward>>,
     reply_to: Option<Uuid>,
     reply_external: bool,
     vacations: bool,
@@ -55,8 +63,10 @@ impl Plan {
                 }
             }
         }
-        self.forwards
-            .retain(|_, (id, _, _)| !self.junk.contains(id));
+        self.forwards.retain(|_, routes| {
+            routes.retain(|route| !self.junk.contains(&route.owner));
+            !routes.is_empty()
+        });
         self.arc = v.arc;
         Ok(())
     }
@@ -111,11 +121,11 @@ pub(crate) async fn resolve(
                             .or_default()
                             .push(address.clone());
                     }
-                    plan.forwards.entry(to).or_insert((
+                    plan.forwards.entry(to).or_default().push(Forward {
                         owner,
-                        crate::directory::host(&source).to_owned(),
+                        domain: crate::directory::host(&source).to_owned(),
                         standalone,
-                    ));
+                    });
                 }
             }
         } else {
@@ -393,7 +403,11 @@ async fn deliver_local(
             });
         if looped {
             ensure!(
-                !plan.forwards.values().any(|t| t.2),
+                !plan
+                    .forwards
+                    .values()
+                    .flatten()
+                    .any(|route| route.standalone),
                 CoreError::Invalid("Forwarding loop".into())
             );
             for (id, addresses) in &plan.fallback {
@@ -405,7 +419,9 @@ async fn deliver_local(
                 format!("{}X-solidMailer-Forwarded: {hostname}\r\n", plan.arc).into_bytes();
             forwarded.extend_from_slice(raw);
             let fblob = app.write_blob(tx, &forwarded).await?;
-            for (to, (owner, domain, _)) in &plan.forwards {
+            for (to, routes) in &plan.forwards {
+                let Forward { owner, domain, .. } =
+                    routes.first().context("missing forwarding source")?;
                 if plan.remote.contains(to) {
                     continue;
                 }

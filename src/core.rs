@@ -1027,6 +1027,14 @@ impl App {
             .fetch_optional(&mut *tx)
             .await?;
             let uid = if let Some(uid) = existing {
+                // Removing one of two labels still changes JMAP mailboxIds.
+                // Keep the UID. Never lose a live copy to a pending expunge
+                // on the other membership when the labels merge.
+                let seq = change(&mut tx, owner, "Email", &id.to_string(), "updated").await?;
+                if !flags.iter().any(|flag| flag == "\\Deleted") {
+                    sqlx::query("UPDATE mailbox_messages SET flags=array_remove(flags,$1), modseq=$2 WHERE mailbox_id=$3 AND message_id=$4 AND $1=ANY(flags)")
+                        .bind("\\Deleted").bind(seq).bind(target).bind(target_id).execute(&mut *tx).await?;
+                }
                 uid
             } else {
                 let uid:i64=sqlx::query_scalar("UPDATE mailboxes SET uid_next=uid_next+1 WHERE id=$1 AND owner_id=$2 RETURNING uid_next-1").bind(target).bind(owner).fetch_one(&mut *tx).await?;
@@ -1279,7 +1287,10 @@ pub(crate) async fn delete_mailbox_tx(
             .fetch_optional(&mut **tx)
             .await?;
     let (name, role) = mailbox.ok_or(CoreError::NotFound)?;
-    ensure!(role.as_deref() != Some("inbox"), CoreError::Forbidden);
+    ensure!(
+        !crate::mailbox_store::required(role.as_deref()),
+        CoreError::Forbidden
+    );
     ensure!(
         !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE owner_id=$1 AND starts_with(name,$2))"

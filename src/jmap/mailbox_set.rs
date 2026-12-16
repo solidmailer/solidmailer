@@ -153,7 +153,7 @@ fn parse(
         subscribed,
     })
 }
-fn paths(graph: &Graph) -> Result<BTreeMap<Uuid, String>> {
+fn paths(graph: &Graph, required: &HashSet<&str>) -> Result<BTreeMap<Uuid, String>> {
     ensure!(graph.len() <= 1000, fail("overQuota"));
     fn path(
         id: Uuid,
@@ -185,9 +185,10 @@ fn paths(graph: &Graph) -> Result<BTreeMap<Uuid, String>> {
             invalid(&["name"])
         );
         if let Some(role) = &node.role {
-            ensure!(roles.insert(role), invalid(&["role"]));
+            ensure!(roles.insert(role.as_str()), invalid(&["role"]));
         }
     }
+    ensure!(required.is_subset(&roles), fail("forbidden"));
     Ok(cache)
 }
 fn node(row: &mailboxes::Mailbox) -> Node {
@@ -268,7 +269,10 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
             let id = resolve(key, context, &new).map_err(|_| fail("notFound"))?;
             ensure!(seen.insert(id), fail("invalidArguments"));
             if let Some(row) = by_id.get(&id) {
-                ensure!(row.role.as_deref() != Some("inbox"), fail("forbidden"));
+                ensure!(
+                    !crate::mailbox_store::required(row.role.as_deref()),
+                    fail("forbidden")
+                );
                 ensure!(remove_emails || row.total == 0, fail("mailboxHasEmail"));
                 ensure!(row.total <= 100000, fail("requestTooLarge"));
             } else {
@@ -291,7 +295,13 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
         )
     });
     operations.extend(destroys);
-    // Validate the final graph first so valid name/role swaps can pass.
+    // Validate the final graph first so atomic name and role transfers
+    // can succeed. Accounts already missing a role may still repair it.
+    let required = original
+        .values()
+        .filter_map(|row| row.role.as_deref())
+        .filter(|role| crate::mailbox_store::required(Some(role)))
+        .collect::<HashSet<_>>();
     let mut draft = original.clone();
     for operation in &operations {
         match operation {
@@ -303,7 +313,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
             }
         }
     }
-    let (graph, accepted) = if paths(&draft).is_ok() {
+    let (graph, accepted) = if paths(&draft, &required).is_ok() {
         (draft, operations)
     } else {
         let mut graph = original.clone();
@@ -320,7 +330,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
             let mut candidate = graph.clone();
             match operation
                 .apply(&mut candidate)
-                .and_then(|_| paths(&candidate))
+                .and_then(|_| paths(&candidate, &required))
             {
                 Ok(_) => {
                     graph = candidate;
@@ -331,7 +341,7 @@ pub async fn set(app: &App, user: &User, args: &Value, context: &mut Context) ->
         }
         (graph, accepted)
     };
-    let full_paths = paths(&graph)?;
+    let full_paths = paths(&graph, &required)?;
     sqlx::query("SET CONSTRAINTS mailboxes_owner_name,mailboxes_owner_role DEFERRED")
         .execute(&mut *tx)
         .await?;

@@ -44,6 +44,8 @@ mod management_access;
 
 #[path = "support/administration.rs"]
 mod administration;
+#[path = "support/delivery.rs"]
+mod delivery;
 #[path = "support/directory.rs"]
 mod directory;
 
@@ -3723,13 +3725,20 @@ async fn native_protocols_work_with_independent_clients() {
     .unwrap();
     listeners.abort_all();
     while listeners.join_next().await.is_some() {}
+    let last_thread_change: Option<String> = sqlx::query_scalar(
+        "SELECT operation FROM changes WHERE entity='Thread' ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_optional(&fixture.app.pool)
+    .await
+    .unwrap();
+    fixture.close().await;
     assert!(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    fixture.close().await;
+    assert_eq!(last_thread_change.as_deref(), Some("destroyed"));
 }
 
 async fn http_request(

@@ -1009,50 +1009,17 @@ async fn expunge(app: &App, owner: Uuid, selected: &Selected, set: Option<&str>)
             )
         })
         .transpose()?;
-    let mut latest = 0;
-    for (id, uid) in rows {
-        if range
-            .as_ref()
-            .is_some_and(|range| !syntax::in_set(uid as u32, range))
-        {
-            continue;
-        }
-        sqlx::query("DELETE FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2")
-            .bind(selected.mailbox.id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        let remains: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mailbox_messages WHERE message_id=$1)")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !remains {
-            sqlx::query("DELETE FROM messages WHERE id=$1 AND owner_id=$2")
-                .bind(id)
-                .bind(owner)
-                .execute(&mut *tx)
-                .await?;
-        }
-        latest = core::change(
-            &mut tx,
-            owner,
-            "Email",
-            &id.to_string(),
-            if remains { "updated" } else { "destroyed" },
-        )
-        .await?;
-    }
-    if latest > 0 {
-        latest = core::change(
-            &mut tx,
-            owner,
-            "Mailbox",
-            &selected.mailbox.id.to_string(),
-            "updated",
-        )
-        .await?;
-    }
+    let ids: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, uid)| {
+            range
+                .as_ref()
+                .is_none_or(|range| syntax::in_set(*uid as u32, range))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    // Use the same batch delete and thread journal as JMAP and POP3.
+    let latest = core::unlink_tx(&mut tx, owner, selected.mailbox.id, &ids).await?;
     tx.commit().await?;
     if latest > 0 {
         app.notify(owner, latest, "Email");

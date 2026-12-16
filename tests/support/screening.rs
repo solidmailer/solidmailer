@@ -38,15 +38,27 @@ async fn init_enables_rspamd_at_setup_unless_explicitly_skipped() {
 }
 
 async fn inbound(f: &Fixture, subject: &str) -> String {
+    inbound_to(f, subject, &["admin@example.test"]).await
+}
+
+async fn inbound_to(f: &Fixture, subject: &str, recipients: &[&str]) -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut stream = BufReader::new(TcpStream::connect(l.local_addr().unwrap()).await.unwrap());
     let app = f.app.clone();
     let tls = TlsManager::open(&app.config).await.unwrap();
     let (conn, peer) = l.accept().await.unwrap();
     let server = tokio::spawn(smtp::connection(app, tls, Wire::plain(conn, peer), false));
-    stream.write_all(format!("HELO remote.test\r\nMAIL FROM:<user@remote.test>\r\nRCPT TO:<admin@example.test>\r\nDATA\r\nFrom: user@remote.test\r\nTo: admin@example.test\r\nSubject: {subject}\r\nAuthentication-Results: other; spf=pass\r\nX-solidMailer-Score: -99\r\n\r\nhello\r\n.\r\nQUIT\r\n").as_bytes()).await.unwrap();
+    let rcpts = recipients
+        .iter()
+        .map(|email| format!("RCPT TO:<{email}>\r\n"))
+        .collect::<String>();
+    stream.write_all(format!("HELO remote.test\r\nMAIL FROM:<user@remote.test>\r\n{rcpts}DATA\r\nFrom: user@remote.test\r\nTo: admin@example.test\r\nSubject: {subject}\r\nAuthentication-Results: other; spf=pass\r\nX-solidMailer-Score: -99\r\n\r\nhello\r\n.\r\nQUIT\r\n").as_bytes()).await.unwrap();
     let mut line = String::new();
-    for code in ["220", "250", "250", "250", "354", ""] {
+    for code in ["220", "250", "250"]
+        .into_iter()
+        .chain(recipients.iter().map(|_| "250"))
+        .chain(["354", ""])
+    {
         line.clear();
         stream.read_line(&mut line).await.unwrap();
         assert!(line.starts_with(code), "{line}");
@@ -195,4 +207,94 @@ async fn rotation_and_aggregate_report() {
     assert_eq!(v["reports"].as_array().unwrap().len(), 1);
     assert_eq!(v["reports"][0]["passed"], 7);
     f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn one_junk_verdict_cannot_discard_another_recipients_forward() {
+    use solidmailer::{forwarding::Route, screening::Preferences};
+    let f = Fixture::new().await;
+    let first = f.admin().await;
+    let op = f.operator().await;
+    let second = f
+        .app
+        .create_user(
+            &op,
+            "second@example.test",
+            "Second",
+            "test password for mail".into(),
+            "user",
+            10485760,
+        )
+        .await
+        .unwrap();
+    let destination = "shared@outside.test";
+    for u in [&first, &second] {
+        f.app
+            .set_forwarder(
+                &op,
+                Route {
+                    address: u.email.clone(),
+                    keep_copy: false,
+                    standalone: false,
+                    destinations: vec![destination.into()],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // Both destinations have already consented in this fixture.
+    sqlx::query("UPDATE forward_targets SET verified=true,challenge=NULL WHERE destination=$1")
+        .bind(destination)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    f.app
+        .set_spam_preferences(
+            &first,
+            Preferences {
+                block_list: vec!["user@remote.test".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for rcpt in [
+        [first.email.as_str(), second.email.as_str()],
+        [second.email.as_str(), first.email.as_str()],
+    ] {
+        assert!(
+            inbound_to(&f, "Mixed recipients", &rcpt)
+                .await
+                .starts_with("250")
+        );
+    }
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT owner_id FROM queue WHERE automation='forward' AND recipient=$1",
+    )
+    .bind(destination)
+    .fetch_all(&f.app.pool)
+    .await
+    .unwrap();
+    let junk = f.app.mailbox_named(first.id, "Junk").await.unwrap();
+    f.app
+        .set_spam_preferences(&first, Preferences::default())
+        .await
+        .unwrap();
+    assert!(
+        inbound_to(&f, "Both accepted", &[&first.email, &second.email])
+            .await
+            .starts_with("250")
+    );
+    let jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM queue WHERE automation='forward' AND recipient=$1",
+    )
+    .bind(destination)
+    .fetch_one(&f.app.pool)
+    .await
+    .unwrap();
+    f.close().await;
+    assert_eq!(junk.total, 2);
+    assert_eq!(owners, vec![second.id, second.id]);
+    assert_eq!(jobs, 3);
 }

@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,25 +42,38 @@ pub async fn attempt_notice(app: &App) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn worker(app: Arc<App>) {
-    let resolver = match TokioResolver::builder_tokio().and_then(|builder| builder.build()) {
-        Ok(resolver) => resolver,
-        Err(error) => {
-            tracing::error!(error=%error,"outbound DNS initialization failed");
-            return;
+pub async fn worker(app: Arc<App>, shutdown: CancellationToken) {
+    let resolver = loop {
+        match TokioResolver::builder_tokio().and_then(|builder| builder.build()) {
+            Ok(resolver) => break resolver,
+            Err(error) => {
+                tracing::error!(error=%error,"outbound DNS initialization failed, retrying in 30 seconds");
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+            }
         }
     };
-    loop {
+    while !shutdown.is_cancelled() {
         if let Err(error) = attempt_notice(&app).await {
             tracing::warn!(error=%error,"delivery failure notification remains pending");
         }
-        match attempt(&app, &resolver).await {
-            Ok(true) => {}
-            Ok(false) => tokio::time::sleep(Duration::from_secs(2)).await,
+        // Stop taking new work, but let a claimed job record its SMTP result.
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let delay = match attempt(&app, &resolver).await {
+            Ok(true) => continue,
+            Ok(false) => 2,
             Err(error) => {
                 tracing::error!(error=%error,"outbound queue worker failed; stored messages remain queued");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                5
             }
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
         }
     }
 }
@@ -96,7 +110,9 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
         Err(_) => Err(anyhow::anyhow!("Delivery attempt timed out")),
     };
     match outcome {
-        Ok(()) => {
+        Ok(client) => {
+            // The final DATA reply completes delivery. A slow QUIT must never
+            // turn an accepted message into a timed-out attempt or hold its lease.
             record_outcome(
                 app,
                 id,
@@ -109,6 +125,7 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
             )
             .await?;
             tracing::info!(queue_id=%id,"outbound delivery completed");
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.quit()).await;
         }
         Err(error) => {
             let permanent=error.downcast_ref::<Permanent>().is_some() || error.downcast_ref::<mail_send::Error>().is_some_and(|error|matches!(error,mail_send::Error::UnexpectedReply(response) if response.code/100==5));
@@ -230,7 +247,7 @@ async fn send(
     recipient: &str,
     raw: &[u8],
     record_tls: bool,
-) -> Result<()> {
+) -> Result<SmtpClient<BoxConnection>> {
     let settings = app.settings().await?;
     let transport = app.transport().await?;
     let mut managed = transport.relay;
@@ -277,8 +294,7 @@ async fn send(
             Err(error) => return Err(error.into()),
         };
         client.send(Message::new(sender, [recipient], raw)).await?;
-        let _ = client.quit().await;
-        return Ok(());
+        return Ok(client);
     }
     let domain = recipient
         .rsplit_once('@')
@@ -415,10 +431,7 @@ async fn send(
             };
             match client {
                 Ok(mut client) => match client.send(Message::new(sender, [recipient], raw)).await {
-                    Ok(_) => {
-                        let _ = client.quit().await;
-                        return Ok(());
-                    }
+                    Ok(_) => return Ok(client),
                     Err(error) => {
                         let permanent = matches!(&error,mail_send::Error::UnexpectedReply(reply) if reply.code/100==5);
                         if permanent {

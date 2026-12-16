@@ -35,7 +35,7 @@ impl Mailbox {
     pub(super) fn value(&self) -> Value {
         json!({"id":self.id.to_string(),"name":if self.parent_id.is_some(){self.name.rsplit('/').next().unwrap_or(&self.name)}else{&self.name},"parentId":self.parent_id.map(|id|id.to_string()),"role":self.role,"sortOrder":self.sort_order,"isSubscribed":self.subscribed,
             "totalEmails":self.total,"unreadEmails":self.unread,"totalThreads":self.total_threads,"unreadThreads":self.unread_threads,
-            "myRights":{"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,"maySetSeen":true,"maySetKeywords":true,"mayCreateChild":true,"mayRename":self.role.as_deref()!=Some("inbox"),"mayDelete":self.role.as_deref()!=Some("inbox"),"maySubmit":true,"mayAdmin":false}})
+            "myRights":{"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,"maySetSeen":true,"maySetKeywords":true,"mayCreateChild":true,"mayRename":self.role.as_deref()!=Some("inbox"),"mayDelete":!crate::mailbox_store::required(self.role.as_deref()),"maySubmit":true,"mayAdmin":false}})
     }
 }
 pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Result<Value> {

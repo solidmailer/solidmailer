@@ -40,6 +40,19 @@ entries. The usage meter counts messages, DAV content and pending mail that
 has no local message copy. A domain's limit is the sum of its mailbox limits.
 Temporary uploads have a separate allowance.
 
+## Required folders
+
+Keep Inbox, Sent, Drafts, Junk and Trash available for delivery and webmail.
+Clients cannot delete these folders. You may rename any of them except Inbox.
+A JMAP client can transfer a role to another folder in a single `Mailbox/set`
+request that leaves all required roles assigned.
+
+When upgrading to v0.2.3, solidMailer creates empty folders for missing Sent,
+Drafts, Junk and Trash roles. If a custom folder already has that name, it
+keeps its mail and the new folder uses a numbered name such as `Sent (2)`.
+This repair cannot recover previously deleted messages. At the 1,000-folder
+limit, assign any missing roles to existing folders through JMAP.
+
 ## Manage a mailbox
 
 Choose **Mailboxes → Manage** to change the display name, quota, password
@@ -89,6 +102,10 @@ rejected.
 
 Use **Test → Send test email** to check a saved route once per minute.
 It follows normal local and external delivery rules.
+
+If multiple recipients forward to the same external address, solidMailer
+evaluates their Junk rules separately. It queues one copy for the shared
+destination if any eligible route remains.
 
 Each external recipient must consent. They receive an email with a code. Open
 **Forwarders → Verify** and enter the code. Codes expire after 24 hours.

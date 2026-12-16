@@ -98,7 +98,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         ));
     }
     let renewal = tokio::spawn(tls::maintain(app.clone(), manager));
-    let delivery = tokio::spawn(crate::delivery::worker(app.clone()));
+    let mut delivery = tokio::spawn(crate::delivery::worker(app.clone(), cancel.clone()));
     let cleanup = tokio::spawn(housekeeping(app.clone()));
     let scheduled = tokio::spawn(crate::jmap::scheduled_worker(app.clone()));
     let backups = tokio::spawn(crate::snapshots::worker(app.clone()));
@@ -108,8 +108,9 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         ended=tasks.join_next()=>match ended {Some(Ok(Err(error)))=>Err(error),Some(Err(error))=>Err(error.into()),_=>Err(anyhow::anyhow!("A listener stopped unexpectedly"))},
     };
     tracing::info!("stopping listeners and waiting for active connections");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     cancel.cancel();
-    if tokio::time::timeout(Duration::from_secs(30), async {
+    if tokio::time::timeout_at(deadline, async {
         while tasks.join_next().await.is_some() {}
     })
     .await
@@ -119,12 +120,19 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         while tasks.join_next().await.is_some() {}
     }
     renewal.abort();
-    delivery.abort();
+    if tokio::time::timeout_at(deadline, &mut delivery)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Outbound delivery exceeded the shutdown deadline");
+        delivery.abort();
+        let _ = delivery.await;
+    }
     cleanup.abort();
     scheduled.abort();
     backups.abort();
     monitor.abort();
-    let _ = tokio::join!(renewal, delivery, cleanup, monitor, backups, scheduled);
+    let _ = tokio::join!(renewal, cleanup, monitor, backups, scheduled);
     app.pool.close().await;
     outcome
 }

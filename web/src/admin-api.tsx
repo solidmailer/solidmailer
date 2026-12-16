@@ -113,7 +113,7 @@ export function AdminApi({ notify }: { notify: Notify }) {
       <Title
         action={
           <a
-            href="https://github.com/solidmailer/solidmailer/blob/v0.2.2/docs/API.md"
+            href="https://github.com/solidmailer/solidmailer/blob/v0.2.3/docs/API.md"
             target="_blank"
             rel="noreferrer"
           >

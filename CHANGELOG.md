@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.3 · 2026-12-16
+
+- Rename the Linux installer to `install_solidmailer.sh`. Existing installations
+  still use `sudo solidmailer update`.
+- Record SMTP acceptance before closing the session. A slow QUIT response can
+  no longer trigger a retry. Allow in-flight deliveries to finish within the
+  existing shutdown deadline and retry DNS initialization after startup errors.
+- Apply each recipient's Junk rules before combining external forwards to the
+  same address.
+- Keep a message restored by IMAP when an older POP3 session commits deletions.
+  Synchronize thread deletions after IMAP expunge and folder changes after
+  moving mail into a folder that already contains it.
+- Protect required mail folders and [restore missing roles](docs/MAILBOXES.md#required-folders)
+  on upgrade. Existing folders and messages stay in place.
+- Preserve the last successful rollback target after a failed upgrade. Check
+  the rollback directory before stopping the service.
+
 ## v0.2.2 · 2026-12-16
 
 - Add a [management API](docs/API.md) at `/api/v1` for server status, domain
@@ -21,7 +38,7 @@
 
 - Fresh installs include local Rspamd scanning by default. Omit the old
   `--with-rspamd` flag from install scripts. Use `--without-rspamd` with
-  `install.sh` or `solidmailer init` to skip scanning.
+  the installer or `solidmailer init` to skip scanning.
 - Updating from v0.2.0 keeps database generation 6, installed packages and
   existing spam settings unchanged.
 

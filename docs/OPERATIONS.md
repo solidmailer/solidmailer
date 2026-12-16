@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.2
+# Operating solidMailer 0.2.3
 
 Start with **Overview** for the setup checklist, resource use and the previous
 24 hourly buckets. The main service runs the mail protocols, both browser
@@ -118,7 +118,7 @@ sudo solidmailer restart
 
 ## Move data
 
-Versions 0.2.0 through 0.2.2 share database generation 6. For a migration from
+Versions 0.2.0 through 0.2.3 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A
