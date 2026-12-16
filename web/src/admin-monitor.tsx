@@ -28,6 +28,7 @@ interface MonitorData {
   details: {
     postgres: string;
     connections: number;
+    cleanup: { count: number; bytes: number };
     pending: number;
     failed: number;
     quarantine: number;
@@ -112,6 +113,10 @@ export function Monitoring({ notify, compact = false }: { notify: Notify; compac
             </div>
             <details open={m.volumes.some((v) => v.warning)}>
               <summary>Storage · {m.storage_warning_percent}% warning</summary>
+              <small>
+                Pending cleanup · {m.details.cleanup.count} messages ·{' '}
+                {bytes(m.details.cleanup.bytes)}
+              </small>
               {m.volumes.map((v) => (
                 <div key={v.path} className="device">
                   <code>{v.path}</code>
@@ -434,6 +439,7 @@ interface Policy {
   retry_minutes: number;
   max_retry_minutes: number;
   expire_hours: number;
+  recovery_days: number;
   tracking_days: number;
   reserve_mib: number;
   storage_warning_percent: number;
@@ -535,6 +541,13 @@ export function TrafficConfig({ notify }: { notify: Notify }) {
               value={p.expire_hours}
               min={1}
               max={720}
+            />
+            <NumberField
+              name="recovery_days"
+              label="Failed mail recovery (days)"
+              value={p.recovery_days}
+              min={1}
+              max={90}
             />
             <NumberField
               name="tracking_days"

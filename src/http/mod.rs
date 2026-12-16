@@ -302,6 +302,7 @@ fn panel_actions(max: usize) -> Router<HttpState> {
         )
         .route("/admin/queue", get(queue))
         .route("/admin/queue/{id}/retry", post(retry_queue))
+        .route("/admin/queue/{id}/restore", post(restore_queue))
 }
 
 pub fn router(state: HttpState) -> Router {
@@ -702,7 +703,7 @@ async fn overview(State(state): State<HttpState>, actor: Actor) -> Result<Json<V
     let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
         .fetch_one(&state.app.pool)
         .await?;
-    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
+    let pending: i64 = sqlx::query_scalar("SELECT active FROM spool_total")
         .fetch_one(&state.app.pool)
         .await?;
     let bytes: i64 = sqlx::query_scalar("SELECT COALESCE(sum(size),0)::bigint FROM messages")
@@ -843,8 +844,34 @@ async fn remove_alias(
     state.app.remove_alias(&actor.user, &address).await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn queue(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(state.app.queue(&actor.user).await?)))
+#[derive(Deserialize)]
+struct QueueView {
+    view: Option<String>,
+    offset: Option<u32>,
+}
+async fn restore_queue(
+    State(state): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    state.app.restore_queue(&actor.user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn queue(
+    State(state): State<HttpState>,
+    actor: Actor,
+    axum::extract::Query(page): axum::extract::Query<QueueView>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(
+        state
+            .app
+            .queue_page(
+                &actor.user,
+                page.view.as_deref().unwrap_or("all"),
+                page.offset.unwrap_or_default()
+            )
+            .await?
+    )))
 }
 async fn retry_queue(
     State(state): State<HttpState>,

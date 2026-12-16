@@ -120,6 +120,9 @@ types = propfind(calendar, "<d:resourcetype/><c:supported-calendar-component-set
 assert types.find(f".//{{{CAL}}}calendar") is not None
 assert request("GET", calendar + "one.ics")[2] == event
 
+status, _, busy = request("REPORT",calendar,b'<c:free-busy-query xmlns:c="urn:ietf:params:xml:ns:caldav"><c:time-range start="20261212T000000Z" end="20261213T000000Z"/></c:free-busy-query>',{"Depth":"1","Content-Type":"application/xml"})
+assert status==200 and b"FREEBUSY:20261212T100000Z/20261212T110000Z" in busy and b"Meeting" not in busy,(status,busy)
+
 def report(path, name, inner, namespace=DAV):
     body = f'<r:{name} xmlns:r="{namespace}" xmlns:d="DAV:" xmlns:c="{CAL}" xmlns:a="{CARD}">{inner}</r:{name}>'.encode()
     status, _, data = request("REPORT", path, body, {"Depth": "1", "Content-Type": "application/xml"})

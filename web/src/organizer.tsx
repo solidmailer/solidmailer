@@ -26,6 +26,7 @@ export function Organizer({
   const title = events ? textLabel('Calendar') : files ? textLabel('Files') : textLabel('Contacts');
   const [path, setPath] = useState(directories[kind]);
   const [pages, setPages] = useState(['']);
+  const [availability, setAvailability] = useState(false);
   const [epoch, update] = useState(0);
   const [search, filter] = useState('');
   const [edit, setEdit] = useState<Item | null>();
@@ -80,6 +81,11 @@ export function Organizer({
       <div className="section-heading">
         <h1>{title}</h1>
         <div className="inline-actions">
+          {events && (
+            <button className="button" onClick={() => setAvailability(true)}>
+              Availability
+            </button>
+          )}
           <label className="button attachment-picker">
             <Icon name="paperclip" size={16} />
             {files ? 'Upload' : 'Import'}
@@ -237,6 +243,7 @@ export function Organizer({
           )}
         </div>
       </div>
+      {availability && <Availability close={() => setAvailability(false)} />}
       {edit !== undefined && (
         <Modal
           title={files ? 'New folder' : events ? 'Event' : 'Contact'}
@@ -259,16 +266,8 @@ export function Organizer({
                   'PUT',
                   new Blob([body]),
                 );
-                const guests = text(data, 'attendees');
-                if (events && guests) {
-                  const ics = body.replace('BEGIN:VEVENT', 'METHOD:REQUEST\r\nBEGIN:VEVENT');
-                  compose({
-                    to: guests,
-                    subject: text(data, 'title'),
-                    body: text(data, 'notes'),
-                    file: new File([ics], 'invitation.ics', { type: 'text/calendar' }),
-                  });
-                }
+                if (events && /^(ATTENDEE|ORGANIZER)[;:]/im.test(body))
+                  notify('Meeting saved. Changes queued for delivery.');
               }
               setEdit(undefined);
               refresh();
@@ -345,11 +344,26 @@ function RecordFields({ item, event }: { item: Item | null; event: boolean }) {
                   />
                 </Field>
               </div>
+              {item && item.content?.match(/^ATTENDEE[;:]/im) && (
+                <details>
+                  <summary>Guests</summary>
+                  {item.content
+                    .replace(/\r?\n[ \t]/g, '')
+                    .split(/\r?\n/)
+                    .filter((l) => /^ATTENDEE[;:]/i.test(l))
+                    .map((l, i) => (
+                      <div key={i}>
+                        {l.split(/:mailto:/i).at(-1)} ·{' '}
+                        {l.match(/PARTSTAT=([A-Z-]+)/i)?.[1] || textLabel('Awaiting response')}
+                      </div>
+                    ))}
+                </details>
+              )}
               <Field label="Location">
                 <input name="location" defaultValue={get('LOCATION')} />
               </Field>
               {!item && (
-                <Field label="Invite guests" help="Review the invitation email after saving.">
+                <Field label="Invite guests" help="Saving sends invitations to these guests.">
                   <input type="email" multiple name="attendees" />
                 </Field>
               )}
@@ -370,5 +384,73 @@ function RecordFields({ item, event }: { item: Item | null; event: boolean }) {
         </>
       )}
     </>
+  );
+}
+
+function Availability({ close }: { close: () => void }) {
+  const [day, setDay] = useState(localDate(new Date().toISOString()).slice(0, 10));
+  const [target, setTarget] = useState('');
+  const [epoch, update] = useState(0);
+  const availability = useLoad(async () => {
+    const start = new Date(day + 'T00:00:00'),
+      end = new Date(start);
+    end.setDate(end.getDate() + 1);
+    const params = new URLSearchParams({ start: start.toISOString(), end: end.toISOString() });
+    if (target) params.set('email', target);
+    return api<{ busy: [string, string][]; shared: boolean }>('/api/mail/availability?' + params);
+  }, [day, target, epoch]);
+  return (
+    <Modal title="Availability" close={close}>
+      <ActionForm
+        action={async (form) => {
+          setTarget(text(form, 'email'));
+          setDay(text(form, 'day'));
+        }}
+      >
+        <Field label="Day">
+          <input name="day" type="date" defaultValue={day} required />
+        </Field>
+        <Field label="Local mailbox">
+          <input name="email" placeholder="My calendar" type="email" defaultValue={target} />
+        </Field>
+        <button className="button primary">Check availability</button>
+      </ActionForm>
+      {availability.error ? (
+        <Notice error>Availability isn’t shared or could not be loaded.</Notice>
+      ) : availability.loading ? (
+        <Loading />
+      ) : (
+        availability.data && (
+          <>
+            <h3>{target || textLabel('My calendar')}</h3>
+            {availability.data.busy.length ? (
+              availability.data.busy.map(([start, end]) => (
+                <p key={start}>
+                  Busy · {date(start)} – {date(end)}
+                </p>
+              ))
+            ) : (
+              <p>Available all day</p>
+            )}
+            {!target && (
+              <ActionForm
+                action={async () => {
+                  await api('/api/mail/availability', 'PUT', {
+                    shared: !availability.data?.shared,
+                  });
+                  update((x) => x + 1);
+                }}
+              >
+                <button className="button">
+                  {availability.data.shared
+                    ? 'Stop sharing busy times'
+                    : 'Share busy times with local users'}
+                </button>
+              </ActionForm>
+            )}
+          </>
+        )
+      )}
+    </Modal>
   );
 }

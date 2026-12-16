@@ -44,6 +44,11 @@ interface Overview {
   version: string;
 }
 interface QueueItem {
+  until: string | null;
+  restored: boolean;
+  recoverable: boolean;
+  retryable: boolean;
+  retried: string | null;
   id: string;
   from: string;
   recipient: string;
@@ -515,13 +520,64 @@ function Security({
 }
 function Queue({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [epoch, setEpoch] = useState(0);
-  const data = useLoad(() => api<QueueItem[]>('/api/admin/queue'), [epoch]);
+  const [view, setView] = useState('all');
+  const [offset, setOffset] = useState(0);
+  const data = useLoad(
+    () => api<QueueItem[]>(`/api/admin/queue?view=${view}&offset=${offset}`),
+    [epoch, view, offset],
+  );
+  async function action(item: QueueItem, kind: 'retry' | 'restore') {
+    if (
+      kind === 'restore' &&
+      !confirm(textLabel('Restore the original message to the responsible inbox?'))
+    )
+      return;
+    if (
+      kind === 'retry' &&
+      item.retryable &&
+      !item.held &&
+      !confirm(textLabel('Start a new delivery attempt to this recipient?'))
+    )
+      return;
+    try {
+      await api(`/api/admin/queue/${item.id}/${kind}`, 'POST');
+      setEpoch((e) => e + 1);
+      notify(kind === 'restore' ? textLabel('Message restored.') : textLabel('Retry scheduled.'));
+    } catch (reason) {
+      notify(
+        reason instanceof Error ? reason.message : textLabel('Could not update the delivery.'),
+        true,
+      );
+    }
+  }
+
   return (
     <>
       <div className="section-heading">
         <div>
           <h1>Delivery queue</h1>
-          <p>Recent outgoing deliveries and scheduled retries.</p>
+          <div className="tabline">
+            {(
+              [
+                ['all', textLabel('Recent')],
+                ['active', textLabel('Pending')],
+                ['failed', textLabel('Failed deliveries')],
+                ['expired', textLabel('Expired')],
+              ] as const
+            ).map(([v, label]) => (
+              <button
+                key={v}
+                className={view === v ? 'button' : 'text-button'}
+                aria-pressed={view === v}
+                onClick={() => {
+                  setView(v);
+                  setOffset(0);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
         <button className="button" onClick={() => setEpoch(epoch + 1)}>
           <Icon name="refresh" size={17} />
@@ -552,10 +608,10 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                   </td>
                   <td>
                     <span
-                      className={`pill ${item.status === 'delivered' ? 'positive' : item.status === 'failed' ? 'negative' : ''}`}
+                      className={`pill ${item.status === 'delivered' ? 'positive' : item.status !== 'pending' ? 'negative' : ''}`}
                     >
                       {item.held
-                        ? item.status === 'failed'
+                        ? item.status !== 'pending'
                           ? 'failure notice held'
                           : 'held'
                         : item.status}
@@ -566,39 +622,45 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                     <span>
                       {item.status === 'pending' ? date(item.next_attempt) : date(item.created_at)}
                     </span>
+                    {item.until && item.recoverable && (
+                      <small>Recover until {date(item.until)}</small>
+                    )}
                     {item.error && <small className="queue-error">{item.error}</small>}
                   </td>
                   <td>
-                    {(item.status === 'pending' || item.held) && (
-                      <button
-                        className="text-button"
-                        onClick={async () => {
-                          try {
-                            await api(`/api/admin/queue/${item.id}/retry`, 'POST');
-                            setEpoch(epoch + 1);
-                            notify('Retry scheduled.');
-                          } catch (reason) {
-                            notify(
-                              reason instanceof Error
-                                ? reason.message
-                                : 'The retry could not be scheduled.',
-                              true,
-                            );
-                          }
-                        }}
-                      >
+                    {(item.status === 'pending' || item.held || item.retryable) && (
+                      <button className="text-button" onClick={() => action(item, 'retry')}>
                         {item.held
-                          ? item.status === 'failed'
+                          ? item.status !== 'pending'
                             ? 'Release failure notice'
                             : 'Release hold and retry'
                           : 'Retry now'}
                       </button>
                     )}
+                    {item.recoverable && !item.restored && (
+                      <button className="text-button" onClick={() => action(item, 'restore')}>
+                        Restore to inbox
+                      </button>
+                    )}
+                    {item.restored && <small>Restored</small>}
+                    {item.retried && <small>Retried</small>}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          <div className="tabline">
+            {offset > 0 && (
+              <button className="text-button" onClick={() => setOffset(offset - 1000)}>
+                Previous
+              </button>
+            )}
+            {data.data?.length === 1000 && (
+              <button className="text-button" onClick={() => setOffset(offset + 1000)}>
+                Next
+              </button>
+            )}
+          </div>
           {!data.data?.length && <Empty icon="send" title="Nothing waiting here." />}
         </div>
       )}

@@ -91,7 +91,7 @@ async fn one(app: &App, owner: Uuid, data: Vec<u8>, calendar: bool) -> Result<()
     .fetch_one(&app.pool)
     .await?;
     if !same {
-        app.dav_put(
+        app.write_resource(
             owner,
             &path,
             data,
@@ -100,6 +100,7 @@ async fn one(app: &App, owner: Uuid, data: Vec<u8>, calendar: bool) -> Result<()
                 if_none_match: Some("*".into()),
                 ..Default::default()
             },
+            false,
         )
         .await?;
     }

@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.4
+# Operating solidMailer 0.2.5
 
 Start with **Overview** for the setup checklist, resource use and the previous
 24 hourly buckets. The main service runs the mail protocols, both browser
@@ -50,8 +50,11 @@ During SMTP, the server checks local recipient storage at `RCPT TO`, including
 aliases and forwarding targets. A full destination gets `452 4.2.2`. The
 sender can continue with the other recipients. A declared `SIZE` allows an
 early check against that size. The final transaction checks actual storage
-again. A larger message, extra headers, concurrent mail or an omitted size can
-still cause the entire DATA transaction to be deferred without partial writes.
+again. When multiple destinations are involved, a late mailbox quota or
+forwarding allowance failure creates a separate local retry. The server
+commits successful copies and remaining jobs before acknowledging DATA.
+An unavailable database, exhausted spool or full server volume can still
+defer the complete transaction. A single full inbox also defers to the sender.
 
 Outbound delivery uses up to three concurrent workers by default, with one
 active delivery per recipient domain. The oldest turn gets priority after
@@ -64,7 +67,44 @@ write block and ten for the final reply. Workers renew leases during long
 deliveries. Delivery alerts flag mail waiting over an hour and overdue
 queues with no new attempts for ten minutes. Held recovery items are excluded.
 
+### Failed deliveries
+
+Open **Admin → Queue** and choose **Failed deliveries** or **Expired**.
+The lifetime defaults to 120 hours. Expiry is checked before starting a new
+attempt, including after downtime. The lifetime does not interrupt an SMTP
+transfer already in progress.
+
+- **Restore to inbox** copies the original message and attachments to the
+  responsible mailbox once. Free mailbox space first if the inbox is full.
+- **Retry now** starts a fresh lifetime for an eligible failed message.
+  Check the destination first. A remote server may have accepted a message
+  if its final reply was lost. Each failure permits one new job.
+- A held failure notice from backup recovery must be released separately.
+  Releasing the notice does not resend the failed message.
+
+Under **Server settings → Delivery & storage**, set the recovery window for
+new failures to 1–90 days (default 14). The recovery copy is held in the
+server spool even when the owner cannot receive a notice. Allow disk space
+for it. After the deadline the server removes the reference. Earlier releases
+that discarded the payload cannot reconstruct it. Completed queue and
+submission records age out according to tracking retention. An outstanding
+notice or recovery copy keeps its associated queue record until resolved.
+
+```sh
+sudo solidmailer queue list --view failed
+sudo solidmailer queue list --view expired
+sudo solidmailer queue restore JOB_UUID
+sudo solidmailer queue retry JOB_UUID
+sudo solidmailer traffic configure --recovery-days 14
+```
+
 ### Storage
+
+**Monitoring → Storage** reports the number and logical size of unreferenced
+mail objects awaiting cleanup. Every minute the server checks changed
+references in batches of 256, increasing the budget under storage pressure.
+PostgreSQL can reuse space after vacuum. The amount of disk space returned
+to the operating system can differ from the displayed size.
 
 **Monitoring → Storage** lists paths with free and total capacity. Paths
 on the same volume share free space. In **Server settings → Delivery &
@@ -159,7 +199,7 @@ sudo solidmailer restart
 
 ## Move data
 
-Versions 0.2.0 through 0.2.4 share database generation 6. For a migration from
+Versions 0.2.0 through 0.2.5 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

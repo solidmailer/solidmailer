@@ -19,6 +19,8 @@ struct Forward {
 #[derive(Default)]
 pub(crate) struct Plan {
     pub trace: Uuid,
+    pub independent: bool,
+    pub aligned: bool,
     pub local: BTreeMap<Uuid, Vec<String>>,
     pub remote: BTreeSet<String>,
     // Keep the original envelope separate from private delivery targets.
@@ -36,6 +38,9 @@ pub(crate) struct Plan {
     arc: String,
 }
 impl Plan {
+    pub(crate) fn multiple(&self) -> bool {
+        self.inboxes.len() + self.forwards.len() + self.remote.len() > 1
+    }
     pub(crate) fn release_locally(&mut self) {
         self.inboxes = self.local.clone();
         self.vacations = false;
@@ -198,10 +203,12 @@ pub(crate) async fn lock(
     plans: &[&Plan],
     sender: Option<Uuid>,
 ) -> Result<()> {
-    if plans
-        .iter()
-        .any(|plan| !plan.remote.is_empty() || !plan.forwards.is_empty() || plan.reply_external)
-    {
+    if plans.iter().any(|plan| {
+        plan.independent
+            || !plan.remote.is_empty()
+            || !plan.forwards.is_empty()
+            || plan.reply_external
+    }) {
         sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
             .execute(&mut **tx)
             .await?;
@@ -238,24 +245,6 @@ pub(crate) async fn persist(
     save_sent: bool,
     submission: Option<Uuid>,
 ) -> Result<Outcome> {
-    if !plan.remote.is_empty() {
-        let owner = sender.context("authenticated sender required")?;
-        let (pending, retained): (i64, i64) = sqlx::query_as(
-            "SELECT count(*) FILTER(WHERE status='pending'),count(*) FROM queue WHERE owner_id=$1",
-        )
-        .bind(owner)
-        .fetch_one(&mut **tx)
-        .await?;
-        let global: i64 = sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
-            .fetch_one(&mut **tx)
-            .await?;
-        ensure!(
-            pending + plan.remote.len() as i64 <= 10000
-                && retained + plan.remote.len() as i64 <= 100000
-                && global + plan.remote.len() as i64 <= 100000,
-            CoreError::Quota
-        );
-    }
     let local: Vec<_> = plan.local.values().flatten().cloned().collect();
     if let Some(owner) = sender {
         crate::traffic::reserve(
@@ -306,6 +295,7 @@ pub(crate) async fn persist(
         raw,
         parsed,
         &mut outcome,
+        sender.is_some() || plan.aligned,
     )
     .await?;
     if save_sent {
@@ -330,6 +320,9 @@ pub(crate) async fn persist(
     }
     if !plan.remote.is_empty() {
         let owner = sender.context("authenticated sender required")?;
+        // Local delivery may have queued forwards and deferred recipients
+        // earlier in this same transaction. Include them in admission.
+        capacity(tx, owner, plan.remote.len() as i64).await?;
         let delta = if crate::storage::holds(tx, owner, blob).await? {
             0
         } else {
@@ -403,6 +396,7 @@ async fn deliver_local(
     raw: &[u8],
     parsed: &mail::Metadata,
     out: &mut Outcome,
+    trusted: bool,
 ) -> Result<()> {
     use crate::{filters, forwarding};
     let mut inboxes = plan.inboxes.clone();
@@ -456,8 +450,9 @@ async fn deliver_local(
                         .execute(&mut **tx)
                         .await?;
                 }
-                let job = forwarding::enqueue(
-                    tx,
+                let mut part = tx.begin().await?;
+                let job = match forwarding::enqueue(
+                    &mut part,
                     *owner,
                     &reverse,
                     to,
@@ -466,51 +461,66 @@ async fn deliver_local(
                     "forward",
                     Some((plan.trace, &parsed.message_id)),
                 )
-                .await?;
+                .await
+                {
+                    Ok(job) => {
+                        part.commit().await?;
+                        job
+                    }
+                    Err(e) if plan.independent && temporary(&e) => {
+                        part.rollback().await?;
+                        capacity(tx, *owner, 1).await?;
+                        let job = Uuid::new_v4();
+                        sqlx::query("INSERT INTO queue(id,owner_id,recovery_blob,envelope_from,recipient,status,automation,trace_id,message_ref,last_error)
+                           VALUES($1,$2,$3,$4,$5,'local','forward',$6,left($7,512),'Waiting for forwarding allowance')")
+                         .bind(job).bind(owner).bind(fblob).bind(&reverse).bind(to).bind(plan.trace).bind(&parsed.message_id).execute(&mut **tx).await?;
+                        job
+                    }
+                    Err(e) => return Err(e),
+                };
+                sqlx::query("UPDATE queue SET original_id=$2 WHERE id=$1")
+                    .bind(job)
+                    .bind(blob)
+                    .execute(&mut **tx)
+                    .await?;
                 out.jobs.push(job);
             }
         }
     }
     for (owner, addresses) in &inboxes {
-        let rules = filters::load(tx, *owner).await?;
-        let fallback = || BTreeMap::from([("INBOX".to_owned(), Vec::new())]);
-        let folders = if plan.junk.contains(owner) {
-            let junk: String =
-                sqlx::query_scalar("SELECT name FROM mailboxes WHERE owner_id=$1 AND role='junk'")
-                    .bind(owner)
-                    .fetch_one(&mut **tx)
-                    .await?;
-            BTreeMap::from([(junk, Vec::new())])
-        } else if plan.released {
-            fallback()
-        } else if let Some(r) = rules.filter(|r| !r.sieve.is_empty()) {
-            filters::filing(&r.sieve, raw, from, addresses).unwrap_or_else(|_| {
-                tracing::warn!("Sieve evaluation failed, delivering to INBOX");
-                fallback()
-            })
-        } else {
-            fallback()
-        };
-        let mut delivered = BTreeSet::new();
-        for (folder, flags) in folders {
-            let mailbox:Uuid=sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND (name=$2 OR role='inbox') ORDER BY (name=$2) DESC LIMIT 1").bind(owner).bind(&folder).fetch_one(&mut **tx).await?;
-            if !delivered.insert(mailbox) {
-                continue;
+        let mut part = tx.begin().await?;
+        let junk = plan.junk.contains(owner);
+        match file_local(
+            &mut part,
+            owner,
+            addresses,
+            junk,
+            plan.released,
+            raw,
+            from,
+            blob,
+            parsed,
+        )
+        .await
+        {
+            Ok(notices) => {
+                if trusted && !junk && !notices.is_empty() {
+                    crate::dav::scheduling::incoming(app, &mut part, *owner, raw, &parsed.from)
+                        .await?;
+                }
+                part.commit().await?;
+                out.notices.extend(notices);
             }
-            let (message, _, seq) = core::append_tx(
-                tx,
-                *owner,
-                mailbox,
-                blob,
-                parsed,
-                raw.len() as i64,
-                &flags,
-                None,
-            )
-            .await?;
-            sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
-                .bind(owner).bind(mailbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;
-            out.notices.push((*owner, seq));
+            Err(e) if plan.independent && temporary(&e) => {
+                part.rollback().await?;
+                capacity(tx, *owner, 1).await?;
+                let job = Uuid::new_v4();
+                sqlx::query("INSERT INTO queue(id,owner_id,recovery_blob,envelope_from,recipient,status,automation,trace_id,message_ref,local_addresses,junk,schedule_trusted,last_error)
+                VALUES($1,$2,$3,$4,$5,'local','local',$6,left($7,512),$8,$9,$10,'Waiting for mailbox space')")
+                .bind(job).bind(owner).bind(blob).bind(from).bind(&addresses[0]).bind(plan.trace).bind(&parsed.message_id).bind(addresses).bind(junk).bind(trusted).execute(&mut **tx).await?;
+                out.jobs.push(job);
+            }
+            Err(e) => return Err(e),
         }
     }
     if plan.vacations && (plan.reply_to.is_some() || plan.reply_external) {
@@ -596,6 +606,134 @@ async fn deliver_local(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) async fn capacity(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    n: i64,
+) -> Result<()> {
+    let (active,global):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT active FROM spool_counts WHERE owner_id=$1),0),active FROM spool_total")
+    .bind(owner).fetch_one(&mut **tx).await?;
+    ensure!(
+        active + n <= 10_000 && global + n <= 100_000,
+        CoreError::Quota
+    );
+    Ok(())
+}
+
+fn temporary(error: &anyhow::Error) -> bool {
+    matches!(
+        core::classify_error(error),
+        Some(CoreError::Quota | CoreError::RateLimited)
+    ) && !error.is::<crate::storage::DiskReserve>()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn file_local(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &Uuid,
+    addresses: &[String],
+    junk: bool,
+    released: bool,
+    raw: &[u8],
+    from: &str,
+    blob: Uuid,
+    parsed: &mail::Metadata,
+) -> Result<Vec<(Uuid, i64)>> {
+    use crate::filters;
+    let mut notices = Vec::new();
+    let rules = filters::load(tx, *owner).await?;
+    let fallback = || BTreeMap::from([("INBOX".to_owned(), Vec::new())]);
+    let folders = if junk {
+        let junk: String =
+            sqlx::query_scalar("SELECT name FROM mailboxes WHERE owner_id=$1 AND role='junk'")
+                .bind(owner)
+                .fetch_one(&mut **tx)
+                .await?;
+        BTreeMap::from([(junk, Vec::new())])
+    } else if released {
+        fallback()
+    } else if let Some(r) = rules.filter(|r| !r.sieve.is_empty()) {
+        filters::filing(&r.sieve, raw, from, addresses).unwrap_or_else(|_| {
+            tracing::warn!("Sieve evaluation failed, delivering to INBOX");
+            fallback()
+        })
+    } else {
+        fallback()
+    };
+    let mut delivered = BTreeSet::new();
+    for (folder, flags) in folders {
+        let mailbox:Uuid=sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND (name=$2 OR role='inbox') ORDER BY (name=$2) DESC LIMIT 1").bind(owner).bind(&folder).fetch_one(&mut **tx).await?;
+        if !delivered.insert(mailbox) {
+            continue;
+        }
+        let (message, _, seq) = core::append_tx(
+            tx,
+            *owner,
+            mailbox,
+            blob,
+            parsed,
+            raw.len() as i64,
+            &flags,
+            None,
+        )
+        .await?;
+        sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
+                .bind(owner).bind(mailbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;
+        notices.push((*owner, seq));
+    }
+
+    Ok(notices)
+}
+
+pub(crate) async fn retry_local(app: &App, id: Uuid, lease: Uuid, owner: Uuid) -> Result<()> {
+    use sqlx::Row;
+    let mut tx = app.pool.begin().await?;
+    sqlx::query("SELECT singleton FROM settings WHERE singleton FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
+        .execute(&mut *tx)
+        .await?;
+    core::lock_owner(&mut tx, owner).await?;
+    let row=sqlx::query("SELECT q.*,b.raw FROM queue q JOIN blobs b ON q.recovery_blob=b.id WHERE q.id=$1 AND q.owner_id=$2 AND q.lease_token=$3 AND q.status='local' FOR UPDATE OF q")
+       .bind(id).bind(owner).bind(lease).fetch_one(&mut *tx).await?;
+    let raw: Vec<u8> = row.get("raw");
+    let blob: Uuid = row.get("recovery_blob");
+    let from: String = row.get("envelope_from");
+    let notices = if let Some(addresses) = row.get::<Option<Vec<String>>, _>("local_addresses") {
+        let parsed = mail::metadata(&raw)?;
+        let result = file_local(
+            &mut tx,
+            &owner,
+            &addresses,
+            row.get("junk"),
+            false,
+            &raw,
+            &from,
+            blob,
+            &parsed,
+        )
+        .await?;
+        if row.get::<bool, _>("schedule_trusted")
+            && !row.get::<bool, _>("junk")
+            && !result.is_empty()
+        {
+            crate::dav::scheduling::incoming(app, &mut tx, owner, &raw, &parsed.from).await?;
+        }
+        sqlx::query("UPDATE queue SET status='delivered',completed_at=now(),lease_token=NULL,lease_until=NULL,last_error=NULL WHERE id=$1").bind(id).execute(&mut *tx).await?;
+        result
+    } else {
+        crate::forwarding::admit(&mut tx, owner, &from, blob, raw.len() as i64, "forward").await?;
+        sqlx::query("UPDATE queue SET status='pending',blob_id=recovery_blob,recovery_blob=NULL,lease_token=NULL,lease_until=NULL,next_attempt=now(),last_error=NULL WHERE id=$1").bind(id).execute(&mut *tx).await?;
+        vec![]
+    };
+    tx.commit().await?;
+    for (owner, seq) in notices {
+        app.notify(owner, seq, "Email");
     }
     Ok(())
 }

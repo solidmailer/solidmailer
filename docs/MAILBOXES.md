@@ -119,6 +119,10 @@ a loop marker and uses an opaque return address in the source domain for
 nonempty sender paths. These addresses expire after ten days. Bounces go to
 the responsible local mailbox. This release does not implement full SRS
 interoperability or ARC sealing. Test with your intended receiving provider.
+If an external destination rejects or times out on the queued forward, the
+administrator can [restore the original](OPERATIONS.md#failed-deliveries)
+even when **Keep a copy** was off. An asynchronous bounce received after
+the destination accepted delivery is separate from this recovery window.
 The queue limits each owner to 2,000 automatic forwards and 30 verification
 messages per hour. Delivery can also fail at normal queue or storage limits.
 

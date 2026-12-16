@@ -97,8 +97,6 @@ impl App {
                 .bind(id).bind(owner).bind(p.blob).execute(&mut *tx).await?;
             if claimed.rows_affected()==0{return Ok::<_,anyhow::Error>(())}
             draft(&mut tx,owner,&p).await?;
-            let count:i64=sqlx::query_scalar("SELECT count(*) FROM submissions WHERE owner_id=$1").bind(owner).fetch_one(&mut *tx).await?;
-            ensure!(count<100000,CoreError::Quota);
             let (_,_,outcome)=commit_submission(self,&mut tx,&user,&p,true).await?;
             let sent:Uuid=sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='sent'").bind(owner).fetch_one(&mut *tx).await?;
             crate::jmap::email_store::update(self,&mut tx,owner,p.email,&json!({"mailboxIds":{sent.to_string():true},"keywords/$draft":null,"keywords/$seen":true}),&context).await?;

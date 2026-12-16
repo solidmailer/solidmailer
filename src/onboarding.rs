@@ -288,7 +288,7 @@ impl App {
         ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(
             SELECT 1 FROM users WHERE domain=$1 UNION ALL SELECT 1 FROM aliases WHERE split_part(address,'@',2)=$1
             UNION ALL SELECT 1 FROM forward_routes WHERE split_part(address,'@',2)=$1
-            UNION ALL SELECT 1 FROM queue WHERE (status='pending' OR notification_pending) AND (split_part(envelope_from,'@',2)=$1 OR split_part(recipient,'@',2)=$1))")
+            UNION ALL SELECT 1 FROM queue WHERE (status IN ('pending','local') OR notification_pending) AND (split_part(envelope_from,'@',2)=$1 OR split_part(recipient,'@',2)=$1))")
             .bind(&name).fetch_one(&mut *tx).await?,invalid("Remove mailboxes, aliases and forwarders and finish queued deliveries first"));
         ensure!(
             sqlx::query("DELETE FROM domains WHERE name=$1")

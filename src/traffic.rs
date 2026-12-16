@@ -22,12 +22,17 @@ pub struct Policy {
     pub retry_minutes: i32,
     pub max_retry_minutes: i32,
     pub expire_hours: i32,
+    #[serde(default = "recovery_days")]
+    pub recovery_days: i32,
     pub tracking_days: i32,
     pub reserve_mib: i32,
     #[serde(default = "warning_percent")]
     pub storage_warning_percent: i32,
 }
 
+fn recovery_days() -> i32 {
+    14
+}
 fn warning_percent() -> i32 {
     90
 }
@@ -41,7 +46,7 @@ impl Policy {
             invalid("Check the initial retry, maximum interval and queue lifetime")
         );
         ensure!(
-            (1..=365).contains(&self.tracking_days),
+            (1..=90).contains(&self.recovery_days) && (1..=365).contains(&self.tracking_days),
             invalid("Keep delivery history between 1 and 365 days")
         );
         ensure!(
@@ -226,14 +231,14 @@ impl App {
         lock_admin(&mut tx, actor).await?;
         sqlx::query(
             "UPDATE traffic_policy SET retry_minutes=$1,max_retry_minutes=$2,expire_hours=$3,
-            tracking_days=$4,reserve_mib=$5,storage_warning_percent=$6 WHERE singleton",
+            tracking_days=$4,reserve_mib=$5,storage_warning_percent=$6,recovery_days=$7 WHERE singleton",
         )
         .bind(input.retry_minutes)
         .bind(input.max_retry_minutes)
         .bind(input.expire_hours)
         .bind(input.tracking_days)
         .bind(input.reserve_mib)
-        .bind(input.storage_warning_percent)
+        .bind(input.storage_warning_percent).bind(input.recovery_days)
         .execute(&mut *tx)
         .await?;
         directory::audit(&mut tx, actor, "traffic.updated", "").await?;
@@ -353,9 +358,9 @@ impl App {
               AND happened_at>now()-interval '7 days' GROUP BY 1
               ORDER BY count(*) FILTER(WHERE status IN ('failed','deferred')) DESC,count(*) DESC LIMIT 50) d")
             .fetch_all(&self.pool).await?;
-        let queue:Value=sqlx::query_scalar("SELECT jsonb_build_object('pending',count(*) FILTER(WHERE status='pending'),
-          'held',count(*) FILTER(WHERE recovery_hold),'oldest',min(created_at) FILTER(WHERE status='pending'),
-          'due',count(*) FILTER(WHERE status='pending' AND next_attempt<=now() AND NOT recovery_hold)) FROM queue")
+        let queue:Value=sqlx::query_scalar("SELECT jsonb_build_object('pending',count(*) FILTER(WHERE status IN ('pending','local')),
+          'held',count(*) FILTER(WHERE recovery_hold),'oldest',min(created_at) FILTER(WHERE status IN ('pending','local')),
+          'due',count(*) FILTER(WHERE status IN ('pending','local') AND next_attempt<=now() AND NOT recovery_hold)) FROM queue")
             .fetch_one(&self.pool).await?;
         Ok(json!({"hours":hours,"destinations":destinations,"queue":queue}))
     }
@@ -377,6 +382,7 @@ mod tests {
             retry_minutes: 2,
             max_retry_minutes: 13,
             expire_hours: 30,
+            recovery_days: 14,
             tracking_days: 7,
             reserve_mib: 0,
             storage_warning_percent: 90,
@@ -388,5 +394,45 @@ mod tests {
         assert!(policy.validate().is_ok());
         policy.max_retry_minutes = 1;
         assert!(policy.validate().is_err());
+    }
+}
+
+impl App {
+    /// Completed submission records use the delivery history policy. Emit
+    /// tombstones under the same owner fence as EmailSubmission/set.
+    pub(crate) async fn prune_submissions(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let owners:Vec<Uuid>=sqlx::query_scalar("SELECT DISTINCT owner_id FROM (
+            SELECT owner_id FROM submissions s WHERE created_at<now()-make_interval(days=>(SELECT tracking_days FROM traffic_policy))
+            AND NOT EXISTS(SELECT FROM queue WHERE submission_id=s.id AND status IN ('pending','local'))
+            ORDER BY created_at LIMIT 1024) expired ORDER BY owner_id LIMIT 32").fetch_all(&mut *tx).await?;
+        let mut notices = Vec::new();
+        for owner in owners {
+            let exists = sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM users WHERE id=$1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if exists.is_none() {
+                continue;
+            }
+            let ids:Vec<Uuid>=sqlx::query_scalar("DELETE FROM submissions WHERE id IN (SELECT id FROM submissions s
+               WHERE owner_id=$1 AND created_at<now()-make_interval(days=>(SELECT tracking_days FROM traffic_policy))
+               AND NOT EXISTS(SELECT FROM queue WHERE submission_id=s.id AND status IN ('pending','local'))
+               ORDER BY created_at LIMIT 256) RETURNING id").bind(owner).fetch_all(&mut *tx).await?;
+            if !ids.is_empty() {
+                let seq:i64=sqlx::query_scalar("WITH deleted AS(INSERT INTO changes(owner_id,entity,object_id,operation)
+                  SELECT $1,'EmailSubmission',id::text,'destroyed' FROM unnest($2::uuid[]) AS u(id) RETURNING seq)
+                  UPDATE users SET change_seq=(SELECT max(seq) FROM deleted) WHERE id=$1 RETURNING change_seq")
+                    .bind(owner).bind(ids).fetch_one(&mut *tx).await?;
+                notices.push((owner, seq));
+            }
+        }
+        tx.commit().await?;
+        for (owner, seq) in notices {
+            self.notify(owner, seq, "EmailSubmission");
+        }
+        Ok(())
     }
 }

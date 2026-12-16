@@ -68,6 +68,22 @@ pub async fn execute(
         collection.collection,
         Status(StatusCode::METHOD_NOT_ALLOWED)
     );
+    if request.is(CAL, "free-busy-query") {
+        ensure!(
+            collection.content_type == "text/calendar",
+            Status(StatusCode::FORBIDDEN)
+        );
+        let window = filters::Window::parse(
+            request
+                .child(CAL, "time-range")
+                .context("Missing time range")?,
+        )?;
+        let spans =
+            super::availability::intervals(&mut tx, user.id, Some(path), &user.email, window)
+                .await?;
+        tx.commit().await?;
+        return Ok(super::availability::report(window, spans));
+    }
     let mut children: BTreeMap<&str, &Resource> = nodes
         .iter()
         .filter(|node| node.path != path)

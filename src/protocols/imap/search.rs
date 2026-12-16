@@ -9,6 +9,7 @@ use mail_parser::MessageParser;
 #[derive(Debug)]
 pub enum Search {
     All,
+    ModSeq(u64),
     Flag(String, bool),
     Recent(bool),
     Header(String, String),
@@ -81,6 +82,7 @@ impl Search {
         };
         Ok(match self {
             Self::All => true,
+            Self::ModSeq(n) => record.revision as u64 >= *n,
             Self::Flag(flag, present) => {
                 record
                     .flags
@@ -239,6 +241,20 @@ fn parse_key(arguments: &[Arg], offset: &mut usize, depth: usize) -> Result<Sear
     };
     Ok(match token.as_str() {
         "ALL" => Search::All,
+        "MODSEQ" => {
+            let mut v = value()?;
+            if v.starts_with('/') {
+                ensure!(
+                    matches!(
+                        value()?.to_ascii_lowercase().as_str(),
+                        "all" | "priv" | "shared"
+                    ),
+                    "Invalid modseq entry type"
+                );
+                v = value()?;
+            }
+            Search::ModSeq(v.parse()?)
+        }
         "SEEN" => Search::Flag("\\Seen".into(), true),
         "UNSEEN" => Search::Flag("\\Seen".into(), false),
         "ANSWERED" => Search::Flag("\\Answered".into(), true),

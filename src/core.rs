@@ -707,7 +707,7 @@ impl App {
         sender: Option<&User>,
         save_sent: bool,
     ) -> Result<Vec<Uuid>> {
-        self.deliver_traced(
+        self.deliver_transaction(
             envelope_from,
             recipients,
             raw,
@@ -715,6 +715,8 @@ impl App {
             save_sent,
             Uuid::new_v4(),
             None,
+            None,
+            false,
         )
         .await
     }
@@ -739,6 +741,7 @@ impl App {
             trace,
             screening,
             None,
+            true,
         )
         .await
     }
@@ -754,6 +757,7 @@ impl App {
         trace: Uuid,
         screening: Option<crate::screening::Decision>,
         mut receipt: Option<&mut crate::mail_events::Receipt>,
+        per_recipient: bool,
     ) -> Result<Vec<Uuid>> {
         let raw = mail::canonicalize(raw).map_err(invalid)?;
         let normalized_from = if envelope_from.is_empty() && sender.is_none() {
@@ -818,7 +822,9 @@ impl App {
             crate::delivery_store::resolve(&mut tx, recipients, sender.is_some(), envelope_from)
                 .await?;
         plan.trace = trace;
+        plan.independent = per_recipient && plan.multiple();
         let aligned = screening.as_ref().is_some_and(|v| v.aligned);
+        plan.aligned = aligned;
         if let Some(v) = screening {
             if v.hold.is_some() {
                 self.quarantine_message(&mut tx, &plan, envelope_from, &raw, &parsed, &v)
@@ -943,11 +949,33 @@ impl App {
         operation: &str,
         flags: &[String],
     ) -> Result<Vec<String>> {
+        self.conditional_flags(owner, mailbox, id, operation, flags, None)
+            .await?
+            .map(|v| v.0)
+            .ok_or(CoreError::Conflict.into())
+    }
+    pub(crate) async fn conditional_flags(
+        &self,
+        owner: Uuid,
+        mailbox: Uuid,
+        id: Uuid,
+        operation: &str,
+        flags: &[String],
+        unchanged: Option<u64>,
+    ) -> Result<Option<(Vec<String>, i64)>> {
         let flags = mail::normalize_flags(flags).map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
-        let rows:Vec<(Uuid,Vec<String>)>=sqlx::query_as("SELECT mm.mailbox_id,mm.flags FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE m.owner_id=$1 AND mm.message_id=$2")
+        let rows:Vec<(Uuid,Vec<String>,i64)>=sqlx::query_as("SELECT mm.mailbox_id,mm.flags,mm.imap_rev FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE m.owner_id=$1 AND mm.message_id=$2")
             .bind(owner).bind(id).fetch_all(&mut *tx).await?;
+        let revision = rows
+            .iter()
+            .find(|row| row.0 == mailbox)
+            .ok_or(CoreError::NotFound)?
+            .2;
+        if unchanged.is_some_and(|max| revision as u64 > max) {
+            return Ok(None);
+        }
         let mut updated = mail::normalize_flags(
             &rows
                 .iter()
@@ -972,7 +1000,7 @@ impl App {
         updated = mail::normalize_flags(&updated).map_err(invalid)?;
         if updated == previous {
             tx.commit().await?;
-            return Ok(updated);
+            return Ok(Some((updated, revision)));
         }
         let without_read = |flags: &[String]| {
             flags
@@ -986,7 +1014,7 @@ impl App {
         } else {
             change(&mut tx, owner, "Email", &id.to_string(), "updated").await?
         };
-        for (box_id, old) in rows {
+        for (box_id, old, _) in rows {
             let mut shared: Vec<_> = updated
                 .iter()
                 .filter(|flag| flag.as_str() != "\\Deleted")
@@ -1002,9 +1030,16 @@ impl App {
                 .bind(shared).bind(seq).bind(box_id).bind(id).execute(&mut *tx).await?;
             seq = change(&mut tx, owner, "Mailbox", &box_id.to_string(), "updated").await?;
         }
+        let rev = sqlx::query_scalar(
+            "SELECT imap_rev FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2",
+        )
+        .bind(mailbox)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.notify(owner, seq, "Email");
-        Ok(updated)
+        Ok(Some((updated, rev)))
     }
 
     pub async fn copy_or_move(

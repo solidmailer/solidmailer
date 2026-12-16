@@ -232,3 +232,118 @@ async fn parallel_destinations_respect_caps_and_recent_turns() {
     app.pool.close().await;
     f.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn expired_forward_is_retained_without_smtp_and_can_be_recovered_once() {
+    let f = Fixture::new().await;
+    let user = f.admin().await;
+    let operator = f.operator().await;
+    let db = &f.app.pool;
+    sqlx::query("INSERT INTO forward_routes VALUES($1,$2,false,false)")
+        .bind(&user.email)
+        .bind(user.id)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO forward_targets(address,destination,verified) VALUES($1,'forward@outside.test',true)").bind(&user.email).execute(db).await.unwrap();
+    let raw = message("sender@outside.test");
+    let id = f
+        .app
+        .deliver(
+            "sender@outside.test",
+            std::slice::from_ref(&user.email),
+            raw.clone(),
+            None,
+        )
+        .await
+        .unwrap()[0];
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = f.app.config.clone();
+    config.outbound_relay = Some(solidmailer::config::Relay {
+        host: "127.0.0.1".into(),
+        port: relay.local_addr().unwrap().port(),
+        implicit_tls: false,
+        username: None,
+        password: None,
+    });
+    let app = solidmailer::core::App::open(config).await.unwrap();
+    sqlx::query("UPDATE queue SET created_at=now()-interval '121 hours',next_attempt=now()+interval '1 day' WHERE id=$1").bind(id).execute(db).await.unwrap();
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()
+        .unwrap()
+        .build()
+        .unwrap();
+    tokio::select! {
+        result=solidmailer::delivery::attempt(&app,&resolver)=>assert!(result.unwrap()),
+        _=relay.accept()=>panic!("expired delivery reached relay"),
+        _=tokio::time::sleep(Duration::from_secs(8))=>panic!("expiry stalled")
+    }
+    app.collect_blobs().await.unwrap();
+    let row = app.queue_page(&operator, "expired", 0).await.unwrap();
+    assert_eq!(row[0]["recoverable"], true);
+    let inbox = app.mailbox_named(user.id, "INBOX").await.unwrap();
+    assert!(
+        app.messages(user.id, Some(inbox.id), 10, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    app.restore_queue(&operator, id).await.unwrap();
+    assert!(app.restore_queue(&operator, id).await.is_err());
+    let saved = app.messages(user.id, Some(inbox.id), 10, 0).await.unwrap();
+    assert_eq!(app.raw_message(user.id, saved[0].id).await.unwrap(), raw);
+    assert!(solidmailer::delivery::attempt_notice(&app).await.unwrap());
+    let notice = app
+        .messages(user.id, Some(inbox.id), 10, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != saved[0].id)
+        .unwrap();
+    let dsn = String::from_utf8(app.raw_message(user.id, notice.id).await.unwrap()).unwrap();
+    assert!(
+        dsn.contains("Status: 5.4.7")
+            && dsn.contains("Subject: Integration test")
+            && dsn.contains("text/rfc822-headers")
+    );
+    app.retry_queue(&operator, id).await.unwrap();
+    assert!(app.retry_queue(&operator, id).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT active FROM spool_total")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        1
+    );
+    app.pool.close().await;
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn historical_jobs_do_not_block_sending_and_cleanup_drains_batches() {
+    let f = Fixture::new().await;
+    let user = f.admin().await;
+    let db = &f.app.pool;
+    sqlx::query("INSERT INTO queue(id,owner_id,envelope_from,recipient,status,completed_at) SELECT gen_random_uuid(),$1,'sender@example.test','archived@remote.test','delivered',now() FROM generate_series(1,100000)").bind(user.id).execute(db).await.unwrap();
+    f.app
+        .deliver(
+            &user.email,
+            &["next@remote.test".into()],
+            message(&user.email),
+            Some(&user),
+        )
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO blobs(id,sha256,raw) SELECT gen_random_uuid(),md5(x::text),decode('4567','hex') FROM generate_series(1,800) AS x").execute(db).await.unwrap();
+    assert_eq!(f.app.collect_blobs().await.unwrap(), 800);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT active FROM spool_counts WHERE owner_id=$1")
+            .bind(user.id)
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        1
+    );
+    f.close().await;
+}

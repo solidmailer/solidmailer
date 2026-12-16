@@ -265,31 +265,60 @@ async fn housekeeping(app: Arc<App>) {
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     loop {
         interval.tick().await;
-        let result=async {
-            sqlx::raw_sql("DELETE FROM mail_logins WHERE created_at<now()-interval '90 days'; DELETE FROM mail_factors WHERE pending_until<=now(); DELETE FROM console_sessions WHERE expires_at<=now(); DELETE FROM console_factors WHERE pending_until<=now(); DELETE FROM console_recovery WHERE expires_at<=now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM browser_access_sessions WHERE expires_at<now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool).await?;
-            app.expire_aliases().await?;
-            app.collect_exchange_state().await?;
-            sqlx::query("UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM queue WHERE status<>'pending' AND completed_at<now()-interval '90 days'").execute(&app.pool).await?;
-            app.collect_blobs().await?;
-            app.trim_tracking().await?;
-            sqlx::query("DELETE FROM certificate_history WHERE created_at<now()-interval '365 days'").execute(&app.pool).await?;
-            app.trim_spam().await?;
-            sqlx::query("DELETE FROM dkim_rotation WHERE retire_at<now()").execute(&app.pool).await?;
-            sqlx::query("DELETE FROM aggregate_reports WHERE received_at<now()-interval '90 days'").execute(&app.pool).await?;
-            sqlx::raw_sql("DELETE FROM delivery_turns WHERE started_at<now()-interval '7 days'; DELETE FROM api_sends WHERE created_at<now()-interval '90 days' AND NOT EXISTS(SELECT FROM api_send_recipients r WHERE r.send_id=api_sends.id AND r.state IN ('queued','deferred')); DELETE FROM mail_webhook_jobs WHERE created_at<now()-interval '7 days'").execute(&app.pool).await?;
-            app.server_alerts().await?;
-            app.tls_maintenance().await?;
-            Ok::<_,anyhow::Error>(())
-        }.await;
-        if let Err(error) = result {
-            tracing::warn!(error=%error,"scheduled cleanup failed");
+        // A failed cleanup must never suppress unrelated alerts or TLS work.
+        macro_rules! maintain {
+            ($task:expr) => {
+                if let Err(error)=$task.await {tracing::warn!(error=%error,task=stringify!($task),"Maintenance failed");}
+            }
         }
+        maintain!(sqlx::query("UPDATE queue SET original_id=NULL,recovery_blob=NULL,recover_until=NULL WHERE status='failed' AND recover_until<=now()").execute(&app.pool));
+        maintain!(sqlx::query("DELETE FROM forward_receipts f WHERE expires_at<now() AND NOT EXISTS(SELECT FROM queue WHERE automation='forward' AND envelope_from=f.address AND (status IN ('local','pending') OR recover_until>now()))").execute(&app.pool));
+        maintain!(
+            sqlx::query("DELETE FROM vacation_history WHERE replied_at<now()-interval '30 days'")
+                .execute(&app.pool)
+        );
+        maintain!(sqlx::raw_sql("DELETE FROM mail_logins WHERE created_at<now()-interval '90 days'; DELETE FROM mail_factors WHERE pending_until<=now(); DELETE FROM console_sessions WHERE expires_at<=now(); DELETE FROM console_factors WHERE pending_until<=now(); DELETE FROM console_recovery WHERE expires_at<=now()").execute(&app.pool));
+        maintain!(sqlx::query("DELETE FROM sessions WHERE expires_at<now()").execute(&app.pool));
+        maintain!(
+            sqlx::query("DELETE FROM browser_access_sessions WHERE expires_at<now()")
+                .execute(&app.pool)
+        );
+        maintain!(sqlx::query("DELETE FROM sync_states WHERE expires_at<now()").execute(&app.pool));
+        maintain!(sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool));
+        maintain!(sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool));
+        maintain!(app.expire_aliases());
+        maintain!(app.collect_exchange_state());
+        maintain!(
+            sqlx::query(
+                "UPDATE queue SET blob_id=NULL WHERE status<>'pending' AND blob_id IS NOT NULL"
+            )
+            .execute(&app.pool)
+        );
+        maintain!(sqlx::query("DELETE FROM queue WHERE status IN ('delivered','failed') AND NOT notification_pending AND recover_until IS NULL AND completed_at<now()-make_interval(days=>(SELECT tracking_days FROM traffic_policy))").execute(&app.pool));
+        maintain!(app.trim_tracking());
+        maintain!(
+            sqlx::query(
+                "DELETE FROM certificate_history WHERE created_at<now()-interval '365 days'"
+            )
+            .execute(&app.pool)
+        );
+        maintain!(app.trim_spam());
+        maintain!(
+            sqlx::query("DELETE FROM dkim_rotation WHERE retire_at<now()").execute(&app.pool)
+        );
+        maintain!(
+            sqlx::query("DELETE FROM aggregate_reports WHERE received_at<now()-interval '90 days'")
+                .execute(&app.pool)
+        );
+        maintain!(sqlx::raw_sql("DELETE FROM delivery_turns WHERE started_at<now()-interval '7 days'; DELETE FROM api_sends WHERE created_at<now()-interval '90 days' AND NOT EXISTS(SELECT FROM api_send_recipients r WHERE r.send_id=api_sends.id AND r.state IN ('queued','deferred')); DELETE FROM mail_webhook_jobs WHERE created_at<now()-interval '7 days'").execute(&app.pool));
+        maintain!(app.server_alerts());
+        maintain!(app.tls_maintenance());
+        maintain!(sqlx::query("WITH old AS (DELETE FROM imap_removed WHERE removed_at<now()-interval '30 days' RETURNING mailbox_id,revision)
+        UPDATE mailboxes m SET imap_floor=greatest(imap_floor,s.revision) FROM (SELECT mailbox_id,max(revision) revision FROM old GROUP BY mailbox_id) s WHERE m.id=s.mailbox_id").execute(&app.pool));
+        maintain!(sqlx::query("DELETE FROM calendar_revisions WHERE changed<now()-interval '365 days' AND NOT EXISTS(SELECT FROM dav_nodes d WHERE d.owner_id=calendar_revisions.owner_id AND d.resource_uid=calendar_revisions.uid)").execute(&app.pool));
+        maintain!(app.collect_blobs());
+        maintain!(app.prune_submissions());
+        maintain!(crate::mail_index::refresh_imap(&app.pool));
     }
 }
 

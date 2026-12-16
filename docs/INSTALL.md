@@ -14,15 +14,15 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-For v0.2.0 through v0.2.3, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+For v0.2.0 through v0.2.4, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
 database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.4/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.2.4
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.5/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.2.5
 ```
 
 Fresh installations include **Rspamd**. The installer uses your distribution's
@@ -32,7 +32,7 @@ The installer waits up to ten minutes for the first startup before creating the
 mail database. The web setup wizard enables scanning when you finish setup.
 
 For a smaller installation or if your repositories lack Rspamd, use
-`sudo sh install_solidmailer.sh --version 0.2.4 --without-rspamd` as the second command.
+`sudo sh install_solidmailer.sh --version 0.2.5 --without-rspamd` as the second command.
 This skips the scanner entirely and leaves built-in mail authentication enabled.
 See [mail filtering](OPERATIONS.md#incoming-mail).
 

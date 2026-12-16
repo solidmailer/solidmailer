@@ -120,7 +120,7 @@ impl App {
                     .await?;
                 let id = self.write_blob(&mut tx, &raw).await?;
                 ensure!(sqlx::query("INSERT INTO queue(id,blob_id,envelope_from,recipient,automation,tls_report)
-                    SELECT $1,$2,'',$3,'server',true WHERE (SELECT count(*) FROM queue WHERE status='pending')<100000")
+                    SELECT $1,$2,'',$3,'server',true WHERE (SELECT active FROM spool_total)<100000")
                     .bind(Uuid::new_v4()).bind(id).bind(to).execute(&mut *tx).await?.rows_affected()==1,CoreError::Quota);
                 tx.commit().await?;
                 return Ok(());

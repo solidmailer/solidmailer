@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { address, api, bytes, date, download, jmap, resourceBlob } from './api';
 import type { Get, Email, Mailbox, User } from './api';
 import type { ComposeKind, Scheduled } from './compose';
-import { Icon, Loading, Notice, useLoad } from './ui';
+import { Icon, Loading, Notice, useLoad, textLabel } from './ui';
 import { MessageHtml } from './message-html';
 import { DownloadLink } from './download-link';
 
@@ -246,24 +246,13 @@ export function Reader({
         {email.attachments
           .filter((p) => p.type === 'text/calendar' || p.name?.toLowerCase().endsWith('.ics'))
           .map((p) => (
-            <button
-              key={p.partId}
-              className="button"
-              onClick={async () => {
-                try {
-                  await api(
-                    '/api/mail/import/calendar',
-                    'POST',
-                    await resourceBlob(download(user.id, p.blobId, p.name || 'event.ics', p.type)),
-                  );
-                  notify('Added to calendar.');
-                } catch (e) {
-                  notify(e instanceof Error ? e.message : 'Calendar import failed.', true);
-                }
-              }}
-            >
-              Add to calendar
-            </button>
+            <Meeting
+              key={email.id + p.partId}
+              message={email.id}
+              part={p}
+              user={user}
+              notify={notify}
+            />
           ))}
         {rich && !plain ? (
           <MessageHtml key={email.id} owner={user.id} message={email} html={rich} />
@@ -309,5 +298,98 @@ export function Reader({
         )}
       </div>
     </article>
+  );
+}
+
+function Meeting({
+  message,
+  part,
+  user,
+  notify,
+}: {
+  message: string;
+  part: Email['attachments'][number];
+  user: User;
+  notify: (msg: string, error?: boolean) => void;
+}) {
+  const path = `/api/mail/meetings/${message}/${encodeURIComponent(part.partId)}`;
+  const info = useLoad(
+    () =>
+      api<{
+        summary: string;
+        method: string;
+        start: string | null;
+        recurring: boolean;
+        can_reply: boolean;
+      }>(path),
+    [path],
+  );
+  const [sending, setSending] = useState(false);
+  const [answer, setAnswer] = useState('');
+  async function respond(status: string) {
+    setSending(true);
+    try {
+      if (status) {
+        await api(path, 'POST', { status });
+        setAnswer(status);
+        notify('Calendar updated. Reply queued.');
+      } else {
+        await api(
+          '/api/mail/import/calendar',
+          'POST',
+          await resourceBlob(download(user.id, part.blobId, part.name || 'event.ics', part.type)),
+        );
+        notify('Added to calendar.');
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : textLabel('Could not update calendar.'), true);
+    } finally {
+      setSending(false);
+    }
+  }
+  if (info.loading) return <Loading />;
+  const m = info.data;
+  if (!m)
+    return (
+      <button className="button" disabled={sending} onClick={() => respond('')}>
+        Add to calendar
+      </button>
+    );
+  return (
+    <section className="card">
+      <strong>{m.summary}</strong>
+      <div>
+        {m.start && date(m.start)} {m.recurring && textLabel('Recurring meeting')}
+      </div>
+      {m.can_reply ? (
+        <div className="inline-actions">
+          {(
+            [
+              ['ACCEPTED', textLabel('Accept')],
+              ['TENTATIVE', textLabel('Tentative')],
+              ['DECLINED', textLabel('Decline')],
+            ] as const
+          ).map(([v, label]) => (
+            <button
+              key={v}
+              disabled={sending || answer === v}
+              aria-pressed={answer === v}
+              className={answer === v ? 'button primary' : 'button'}
+              onClick={() => respond(v)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <small>
+          {m.method === 'CANCEL'
+            ? 'Meeting cancelled'
+            : m.method === 'REPLY'
+              ? 'Meeting response'
+              : 'Invitation'}
+        </small>
+      )}
+    </section>
   );
 }

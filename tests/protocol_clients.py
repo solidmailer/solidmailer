@@ -76,8 +76,14 @@ with smtplib.SMTP(host, smtp_port, timeout=15) as smtp:
     assert smtp.mail("sender@example.org")[0] == 250
     assert smtp.rcpt("somebody@example.net")[0] == 550
     smtp.rset()
-    refused = smtp.sendmail("sender@example.org", ["full@example.test", "admin+testing@example.test"], raw)
-    assert list(refused) == ["full@example.test"] and refused["full@example.test"][0] == 452
+    assert smtp.mail("sender@example.org", options=["SIZE=1024"])[0] == 250
+    assert smtp.rcpt("full@example.test")[0] == 452
+    smtp.rset()
+    # Omitted SIZE. A late quota failure must leave exactly one durable retry.
+    assert smtp.mail("sender@example.org")[0] == 250
+    assert smtp.rcpt("full@example.test")[0] == 250
+    assert smtp.rcpt("admin+testing@example.test")[0] == 250
+    assert smtp.data(raw)[0] == 250
 
 # Submission requires TLS and authorizes both envelope and message From.
 with smtplib.SMTP(host, submit_port, timeout=15) as smtp:
@@ -175,6 +181,46 @@ two.unselect()
 assert one.delete("Concurrent")[0] == "OK"
 one.logout()
 two.logout()
+
+# RFC 7162, two independent sessions and a saved mailbox state.
+a, b = imap(), imap()
+assert a.create("Changes")[0] == "OK"
+for content in (b"orange", b"grape", b"melon"):
+    assert a.append("Changes", None, None, raw.replace(b"durable",content))[0] == "OK"
+assert a._simple_command("ENABLE","QRESYNC")[0]=="OK"
+assert a.select("Changes")[1] == [b"3"]
+uidvalidity = a.response("UIDVALIDITY")[1][0].decode()
+revision = a.response("HIGHESTMODSEQ")[1][0].decode()
+assert a.uid("SEARCH",None,"BODY",'"GRAPE"')[1]==[b"2"]
+assert a.search(None,"OR","BODY",'"nope"',"TEXT",'"melon"')[1]==[b"3"]
+assert a.search(None,"NOT","BODY",'"melon"')[1]==[b"1 2"]
+assert b.select("Changes")[0]=="OK"
+assert b.store("2","+FLAGS",r"(\Flagged)")[0]=="OK"
+assert a._simple_command("UID","STORE","2",f"(UNCHANGEDSINCE {revision})","+FLAGS",r"(\Seen)")[0]=="OK"
+assert a.response("MODIFIED")[1]==[b"2"]
+assert a.uid("SEARCH",None,"SEEN")[1]==[b""]
+assert a._simple_command("UID","STORE","3",f"(UNCHANGEDSINCE {revision})","+FLAGS.SILENT",r"(\Seen)")[0]=="OK"
+assert b.store("1","+FLAGS",r"(\Deleted)")[0]=="OK"
+assert b.expunge()[0]=="OK"
+assert a.noop()[0]=="OK"
+assert a.untagged_responses.get('VANISHED')==[b'1'],a.untagged_responses
+a.unselect()
+a.untagged_responses.clear()
+assert a._simple_command("SELECT","Changes",f"(QRESYNC ({uidvalidity} {revision} 1:3))")[0]=="OK"
+a.state="SELECTED"
+assert a.response("VANISHED")[1] == [b"(EARLIER) 1"]
+changed=a.response("FETCH")[1]
+assert len(changed)==2 and all(b"MODSEQ" in line for line in changed),changed
+assert a._simple_command("UID","FETCH","1:3","(UID FLAGS)",f"(CHANGEDSINCE {revision} VANISHED)")[0]=="OK"
+assert a.response("VANISHED")[1] == [b"(EARLIER) 1"]
+assert len(a.response("FETCH")[1])==2
+assert b"MODSEQ" in a.uid("SEARCH",None,"MODSEQ",revision)[1][0]
+assert a.status("Changes","(HIGHESTMODSEQ)")[0]=="OK"
+a.unselect()
+b.unselect()
+assert b.delete("Changes")[0]=="OK"
+a.logout()
+b.logout()
 
 # RFC 3501 gives INBOX a special rename: move mail, retain INBOX and its children.
 client = imap()

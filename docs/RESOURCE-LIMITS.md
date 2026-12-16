@@ -45,8 +45,8 @@ body search index retains the first 8 MiB of normalized text.
 | Webmail file downloads | One active file body and eight queued files; preparation shares read admission, with at most three attempts for temporary capacity errors; eight ready object URLs at most, retired after five seconds or an account change |
 | Submission | 100 recipients per message |
 | Temporary uploads | 256 grants per account and four configured message sizes; grants expire after 24 hours |
-| Queue | 10,000 pending and 100,000 retained items per sender; 100,000 pending globally |
-| Submission records | 100,000 per account; destroying a record does not cancel delivery |
+| Queue | 10,000 active jobs per owner and 100,000 globally, including local retries. Completed jobs consume no active slots. |
+| Submission records | Completed records use tracking retention. Deleting a record does not cancel delivery. |
 
 Transfer and CPU admission use the smaller of physical RAM and the cgroup memory
 ceiling. Expensive workers retain their permits until they finish even when the

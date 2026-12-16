@@ -371,18 +371,7 @@ pub async fn set(
     let mut success = BTreeMap::<String, Uuid>::new();
     let mut notices = Vec::new();
     let mut created_ids = Vec::new();
-    let mut retained: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM submissions WHERE owner_id=$1")
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?;
     for (key, prepared) in prepared {
-        if retained >= 100000 {
-            response
-                .not_created
-                .insert(key, json!({"type":"overQuota"}));
-            continue;
-        }
         let mut item = tx.begin().await?;
         let generated = request
             .create
@@ -393,7 +382,7 @@ pub async fn set(
         match result {
             Ok((id, value, outcome)) => {
                 item.commit().await?;
-                retained += 1;
+
                 success.insert(format!("#{key}"), prepared.email);
                 success.insert(id.to_string(), prepared.email);
                 created_ids.push((key.clone(), id));

@@ -248,13 +248,38 @@ impl App {
     /// Delete only unreferenced blobs; KEY SHARE locks in writers make concurrent
     /// creation/import safe. Work is bounded to keep cleanup from starving mail.
     pub async fn collect_blobs(&self) -> Result<u64> {
-        sqlx::query("DELETE FROM forward_receipts WHERE expires_at<now()")
-            .execute(&self.pool)
+        let pressure = crate::volumes::status(
+            &self.config,
+            self.traffic_policy().await?.storage_warning_percent,
+        )
+        .iter()
+        .any(|v| v.warning);
+        let mut removed = 0;
+        let start = std::time::Instant::now();
+        for _ in 0..if pressure { 128 } else { 32 } {
+            let mut tx = self.pool.begin().await?;
+            // Lock bytes and candidate together. A concurrent release either
+            // precedes the fresh reference check or enqueues another pass.
+            let ids: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT c.id FROM blob_candidates c JOIN blobs b USING(id)
+                ORDER BY c.id FOR UPDATE OF b,c SKIP LOCKED LIMIT 256",
+            )
+            .fetch_all(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM vacation_history WHERE replied_at<now()-interval '30 days'")
-            .execute(&self.pool)
-            .await?;
-        let removed=sqlx::query("WITH garbage AS (SELECT id FROM blobs b WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM queue q WHERE q.blob_id=b.id) AND NOT EXISTS(SELECT 1 FROM uploads a WHERE a.blob_id=b.id) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 128) DELETE FROM blobs b USING garbage g WHERE b.id=g.id").execute(&self.pool).await?;
-        Ok(removed.rows_affected())
+            if !ids.is_empty() {
+                removed+=sqlx::query("DELETE FROM blobs WHERE id IN (SELECT id FROM reclaimable_blobs WHERE id=ANY($1))")
+                    .bind(&ids).execute(&mut *tx).await?.rows_affected();
+                sqlx::query("DELETE FROM blob_candidates WHERE id=ANY($1)")
+                    .bind(&ids)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            if ids.len() < 256 || start.elapsed().as_secs() >= if pressure { 15 } else { 3 } {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(removed)
     }
 }

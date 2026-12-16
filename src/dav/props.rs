@@ -253,7 +253,7 @@ fn property(
         (CS,"getctag") if collection=>state.to_string(),
         (DAV,"supported-report-set")=>{
             let mut reports=String::new();if collection{reports.push_str("<d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>");}
-            for name in if calendar{vec!["c:calendar-query","c:calendar-multiget"]}else if addressbook{vec!["a:addressbook-query","a:addressbook-multiget"]}else{Vec::new()}{reports.push_str(&format!("<d:supported-report><d:report><{name}/></d:report></d:supported-report>"));}reports
+            for name in if calendar{vec!["c:calendar-query","c:calendar-multiget","c:free-busy-query"]}else if addressbook{vec!["a:addressbook-query","a:addressbook-multiget"]}else{Vec::new()}{reports.push_str(&format!("<d:supported-report><d:report><{name}/></d:report></d:supported-report>"));}reports
         }
         (CAL,"calendar-home-set")=>format!("<d:href>{}</d:href>",href(user,"calendars",true)),
         (CARD,"addressbook-home-set")=>format!("<d:href>{}</d:href>",href(user,"addressbooks",true)),

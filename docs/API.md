@@ -90,7 +90,7 @@ administration keys and accept bodies up to 16 KiB.
 | `GET /domains` | Names, active flags, plus addressing, DKIM selectors and public keys. |
 | `GET /mailboxes` | Mailbox IDs, email addresses, display names, active flags, quotas and used bytes. |
 | `GET /aliases` | Addresses, owner IDs, receive and send permissions, and expiry times. |
-| `GET /queue` | Delivery IDs, envelope senders, recipients, status, holds, attempts and timestamps, newest first. |
+| `GET /queue` | Delivery IDs, envelope addresses, status including expired, holds, attempts, timestamps and recovery fields (`recover_until`, `restored`, `retried`), newest first. |
 
 List endpoints accept `limit` (default 100, range 1–500) and `offset`
 (default 0). For example, `GET /mailboxes?limit=1` can return
@@ -126,7 +126,8 @@ these actions. Changes use the same Rust operations as the administration panel.
 | `POST /aliases` | `address` and the alias fields below. | 201 |
 | `PUT /aliases/{address}` | Replace the alias fields below. URL-encode the address. | 204 |
 | `DELETE /aliases/{address}` | No body. Removes a local alias. | 204 |
-| `POST /queue/{id}/retry` | No body. Requests another attempt for an eligible queue item. This also releases a recovery hold. | 204 |
+| `POST /queue/{id}/retry` | Schedule another attempt or release a recovery hold. Eligible failed and expired messages can start one new job per failure. | 204 |
+| `POST /queue/{id}/restore` | Restore the retained original once to the responsible inbox. Requires available mailbox quota. | 204 |
 
 Example body for `POST /aliases` using a mailbox ID from `GET /mailboxes`
 
@@ -293,6 +294,10 @@ sync with connected clients.
 | `GET /mail/spam`, `PUT /mail/spam`, `POST /mail/spam/{id}` | Spam preferences and reporting with `{"spam":true}`. |
 | `GET /mail/scheduled`, `POST /mail/scheduled`, `DELETE /mail/scheduled/{id}` | List, schedule a saved draft using `email_id`, `identity_id` and `send_at` or `delay_seconds`, or cancel. |
 | `DELETE /mail/drafts/{id}` | Retire a draft. |
+| `GET /mail/meetings/{message}/{part}` | Read a meeting summary and RSVP eligibility using a message UUID and MIME part ID. |
+| `POST /mail/meetings/{message}/{part}` | Send a JSON object with `status` set to `ACCEPTED`, `TENTATIVE` or `DECLINED`. |
+| `GET /mail/availability` | Supply RFC 3339 `start` and `end` query values, optionally `email` for another local mailbox sharing busy times. |
+| `PUT /mail/availability` | Set the signed-in mailbox’s `shared` boolean. Default is false. |
 | `GET /mail/resources?path=files` | List a file directory. Use `addressbooks/default` or `calendars/default` for contacts and events. When `more` is true use the last path as `before`. |
 | `GET /mail/resource?path=files/note.txt` | Download a resource. |
 | `POST /mail/resources?path=files/reports` | Create a file directory. |
@@ -332,7 +337,7 @@ inventory endpoints above.
 | DNS | `GET/PUT /dns-identity`, `POST /domains/{domain}/dns-check`, `GET/POST /domains/{domain}/cloudflare`, `GET/PUT/DELETE /integrations/cloudflare` |
 | Mailboxes | `GET/POST /users`, `PUT/DELETE /users/{id}`, `PUT /users/{id}/rename`, `PUT /users/{id}/password`, `GET/PUT /users/{id}/rules` |
 | Aliases and forwarding | `GET/POST /aliases`, `PUT/DELETE /aliases/{address}`, `GET/PUT /forwarders`, `POST /forwarders/verify`, `POST /forwarders/test` |
-| Delivery | `GET /queue`, `POST /queue/{id}/retry`, `GET /tracking`, `POST /delivery-test`, `GET/PUT /transport`, `PUT /transport/{domain}` |
+| Delivery | `GET /queue`, `POST /queue/{id}/retry`, `POST /queue/{id}/restore`, `GET /tracking`, `POST /delivery-test`, `GET/PUT /transport`, `PUT /transport/{domain}` |
 | Reputation | `GET /reputation/{domain}`, `POST /reputation/{domain}/dkim/{action}`, `POST /reputation/{domain}/report` |
 | Spam | `GET/PUT /spam`, `GET /spam/reports`, `GET /quarantine`, `POST /quarantine/{id}` with `release` |
 | Traffic | `GET/PUT /traffic`, `GET /traffic/stats`, `PUT /traffic/limits` with `target`, `hourly` and `daily` |

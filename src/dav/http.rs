@@ -355,6 +355,13 @@ async fn execute(
     match method.as_str() {
         "REPORT" => {
             let response = super::reports::execute(app, user, &path, headers, body).await?;
+            if response.starts_with("BEGIN:VCALENDAR") {
+                return Ok((
+                    [(header::CONTENT_TYPE, "text/calendar; charset=utf-8")],
+                    response,
+                )
+                    .into_response());
+            }
             Ok(xml_response(StatusCode::MULTI_STATUS, response))
         }
         "GET" | "HEAD" => {

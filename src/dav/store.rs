@@ -171,6 +171,51 @@ impl App {
         content_type: &str,
         conditions: &Conditions,
     ) -> Result<WriteResult> {
+        self.write_resource(owner, path, bytes, content_type, conditions, true)
+            .await
+    }
+
+    pub(crate) async fn write_resource(
+        &self,
+        owner: Uuid,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        conditions: &Conditions,
+        schedule: bool,
+    ) -> Result<WriteResult> {
+        let mut tx = self.pool.begin().await?;
+        if schedule && path.starts_with("calendars/") {
+            super::scheduling::admission(&mut tx).await?;
+        }
+        core::lock_owner(&mut tx, owner).await?;
+        let (result, latest) = self
+            .dav_put_tx(
+                &mut tx,
+                owner,
+                path,
+                bytes,
+                content_type,
+                conditions,
+                schedule,
+            )
+            .await?;
+        tx.commit().await?;
+        self.notify(owner, latest, "Dav");
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dav_put_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: Uuid,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        conditions: &Conditions,
+        schedule: bool,
+    ) -> Result<(WriteResult, i64)> {
         let path = config::dav_path(path).map_err(invalid)?;
         ensure!(!protected(&path), CoreError::Forbidden);
         ensure!(
@@ -183,22 +228,21 @@ impl App {
                 && !content_type.chars().any(char::is_control),
             CoreError::Invalid("invalid content type".into())
         );
-        let mut tx = self.pool.begin().await?;
-        core::lock_owner(&mut tx, owner).await?;
+
         let parent = parent(&path).map_err(invalid)?;
         let parent_type: Option<String> = sqlx::query_scalar(
             "SELECT content_type FROM dav_nodes WHERE owner_id=$1 AND path=$2 AND collection",
         )
         .bind(owner)
         .bind(parent)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let parent_type = parent_type.ok_or(CoreError::Conflict)?;
         ensure!(
             !matches!(parent, "calendars" | "addressbooks"),
             CoreError::Conflict
         );
-        let previous=sqlx::query("SELECT id,collection,etag,resource_uid,octet_length(content)::bigint size FROM dav_nodes WHERE owner_id=$1 AND path=$2").bind(owner).bind(&path).fetch_optional(&mut *tx).await?;
+        let previous=sqlx::query("SELECT id,collection,etag,resource_uid,octet_length(content)::bigint size FROM dav_nodes WHERE owner_id=$1 AND path=$2").bind(owner).bind(&path).fetch_optional(&mut **tx).await?;
         ensure!(
             !previous
                 .as_ref()
@@ -207,7 +251,14 @@ impl App {
         );
         let tag = previous.as_ref().map(|row| row.get::<String, _>("etag"));
         conditions.check(tag.as_deref())?;
-        super::locking::guard(&mut tx, owner, &path, false, previous.is_none(), conditions).await?;
+        super::locking::guard(tx, owner, &path, false, previous.is_none(), conditions).await?;
+        let bytes = if schedule && parent_type == "text/calendar" {
+            super::scheduling::on_write(self, tx, owner, &path, Some(bytes))
+                .await?
+                .context("Calendar update")?
+        } else {
+            bytes
+        };
         let typed = parent_type.clone();
         let (bytes, metadata) = tokio::task::spawn_blocking(move || -> Result<_> {
             let metadata = match typed.as_str() {
@@ -235,7 +286,7 @@ impl App {
                     DavError::UidConflict(namespace)
                 );
             }
-            let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dav_nodes WHERE owner_id=$1 AND parent_path=$2 AND resource_uid=$3 AND id<>$4)").bind(owner).bind(parent).bind(&metadata.uid).bind(id).fetch_one(&mut *tx).await?;
+            let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dav_nodes WHERE owner_id=$1 AND parent_path=$2 AND resource_uid=$3 AND id<>$4)").bind(owner).bind(parent).bind(&metadata.uid).bind(id).fetch_one(&mut **tx).await?;
             ensure!(!duplicate, DavError::UidConflict(namespace));
         }
         let old_size = previous
@@ -243,12 +294,12 @@ impl App {
             .map(|row| row.get::<i64, _>("size"))
             .unwrap_or(0);
         if bytes.len() as i64 > old_size {
-            self.check_space(&mut tx, bytes.len() as u64).await?;
+            self.check_space(tx, bytes.len() as u64).await?;
         }
-        check_quota(&mut tx, owner, bytes.len() as i64 - old_size).await?;
+        check_quota(tx, owner, bytes.len() as i64 - old_size).await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dav_nodes WHERE owner_id=$1")
             .bind(owner)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         ensure!(
             previous.is_some() || count < 10000,
@@ -261,7 +312,7 @@ impl App {
         };
         let etag = hex::encode(Sha256::digest(&bytes));
         let seq = core::change(
-            &mut tx,
+            tx,
             owner,
             "Dav",
             &path,
@@ -273,15 +324,16 @@ impl App {
         )
         .await?;
         sqlx::query("INSERT INTO dav_nodes(id,owner_id,path,content,content_type,etag,change_seq,resource_uid,resource_type,start_at,end_at,search_text) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(owner_id,path) DO UPDATE SET content=EXCLUDED.content,content_type=EXCLUDED.content_type,etag=EXCLUDED.etag,change_seq=EXCLUDED.change_seq,resource_uid=EXCLUDED.resource_uid,resource_type=EXCLUDED.resource_type,start_at=EXCLUDED.start_at,end_at=EXCLUDED.end_at,search_text=EXCLUDED.search_text,modified_at=now()")
-            .bind(id).bind(owner).bind(&path).bind(bytes).bind(content_type).bind(&etag).bind(seq).bind(metadata.as_ref().map(|m|&m.uid)).bind(metadata.as_ref().map(|m|&m.kind)).bind(metadata.as_ref().and_then(|m|m.start)).bind(metadata.as_ref().and_then(|m|m.end)).bind(metadata.as_ref().map(|m|m.text.to_lowercase()).unwrap_or_default()).execute(&mut *tx).await?;
-        let latest = touch_parents(&mut tx, owner, &path, seq).await?;
-        tx.commit().await?;
-        self.notify(owner, latest, "Dav");
-        Ok(WriteResult {
-            id,
-            etag,
-            created: previous.is_none(),
-        })
+            .bind(id).bind(owner).bind(&path).bind(bytes).bind(content_type).bind(&etag).bind(seq).bind(metadata.as_ref().map(|m|&m.uid)).bind(metadata.as_ref().map(|m|&m.kind)).bind(metadata.as_ref().and_then(|m|m.start)).bind(metadata.as_ref().and_then(|m|m.end)).bind(metadata.as_ref().map(|m|m.text.to_lowercase()).unwrap_or_default()).execute(&mut **tx).await?;
+        let latest = touch_parents(tx, owner, &path, seq).await?;
+        Ok((
+            WriteResult {
+                id,
+                etag,
+                created: previous.is_none(),
+            },
+            latest,
+        ))
     }
 
     pub async fn dav_create_collection(
@@ -369,6 +421,9 @@ impl App {
         let path = config::dav_path(path).map_err(invalid)?;
         ensure!(!protected(&path) && !path.is_empty(), CoreError::Forbidden);
         let mut tx = self.pool.begin().await?;
+        if path.starts_with("calendars/") {
+            super::scheduling::admission(&mut tx).await?;
+        }
         core::lock_owner(&mut tx, owner).await?;
         let tag: Option<String> =
             sqlx::query_scalar("SELECT etag FROM dav_nodes WHERE owner_id=$1 AND path=$2")
@@ -379,6 +434,12 @@ impl App {
         conditions.check(tag.as_deref())?;
         ensure!(tag.is_some(), CoreError::NotFound);
         super::locking::guard(&mut tx, owner, &path, true, true, conditions).await?;
+        if path.starts_with("calendars/") {
+            let paths:Vec<String>=sqlx::query_scalar("SELECT path FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR starts_with(path,$2||'/')) AND resource_type='VEVENT' ORDER BY path").bind(owner).bind(&path).fetch_all(&mut *tx).await?;
+            for event in paths {
+                super::scheduling::on_write(self, &mut tx, owner, &event, None).await?;
+            }
+        }
         let prefix = format!("{path}/");
         let removed:Vec<String>=sqlx::query_scalar("DELETE FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR left(path,length($3))=$3) RETURNING path")
             .bind(owner).bind(&path).bind(prefix).fetch_all(&mut *tx).await?;

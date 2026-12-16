@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.5 · 2026-12-16
+
+- Restore failed forwards and deliveries with attachments to the responsible inbox,
+  or request a new delivery from [Queue](docs/OPERATIONS.md#failed-deliveries).
+  Failure reports include original message headers. Recovery defaults to 14 days.
+- Count active work independently of retained delivery and submission history.
+  Expire jobs before connecting to a destination and show expired mail separately.
+- Isolate late mailbox quota failures in multi-recipient SMTP transactions.
+  Commit each successful local copy and outstanding job together.
+- Add IMAP CONDSTORE and QRESYNC, indexed substring candidates, incremental flag
+  synchronization and bounded batch reads. No additional database extension is required.
+- Drain unreferenced mail in adaptive batches. Show eligible storage in Monitoring
+  and keep unrelated maintenance running if one task fails.
+- Send meeting invitations, updates, replies and cancellations through the mail queue.
+  Respond in [webmail](docs/WEBMAIL.md#meetings), update recurring meetings and
+  check free/busy times in webmail or CalDAV. Local sharing is opt-in.
+
 ## v0.2.4 · 2026-12-16
 
 - Send to independent destinations in parallel. Limit concurrent deliveries

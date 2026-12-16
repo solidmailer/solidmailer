@@ -1,5 +1,8 @@
 mod fetch;
+mod index;
 mod search;
+mod sync;
+pub(crate) use index::grams;
 pub(crate) mod syntax;
 
 use crate::{
@@ -29,6 +32,7 @@ pub struct Record {
     size: i64,
     received_at: DateTime<Utc>,
     received_offset: i32,
+    revision: i64,
     present: bool,
     recent: bool,
 }
@@ -42,6 +46,11 @@ impl Record {
 }
 
 struct Selected {
+    highest: i64,
+    condstore: bool,
+    qresync: bool,
+    removals: bool,
+    recent: usize,
     mailbox: Mailbox,
     read_only: bool,
     entries: Vec<Record>,
@@ -49,6 +58,8 @@ struct Selected {
 }
 
 struct Session {
+    condstore: bool,
+    qresync: bool,
     authentication: Option<Principal>,
     selected: Option<Selected>,
     failures: u8,
@@ -65,6 +76,8 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
     ))
     .await?;
     let mut session = Session {
+        condstore: false,
+        qresync: false,
         authentication: None,
         selected: None,
         failures: 0,
@@ -143,7 +156,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
 
 fn capabilities(app: &App, wire: &Wire, authenticated: bool) -> String {
     let mut value =
-        "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ID LITERAL+ SASL-IR UNSELECT".to_string();
+        "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ID LITERAL+ SASL-IR UNSELECT ENABLE CONDSTORE QRESYNC".to_string();
     if !authenticated {
         if !wire.secure {
             value.push_str(" STARTTLS");
@@ -250,6 +263,22 @@ async fn execute(
         .ok_or(CoreError::Unauthorized)?;
     let owner = principal.user.id;
     match name {
+        "ENABLE" => {
+            ensure!(
+                session.selected.is_none() && !args.is_empty(),
+                "ENABLE before SELECT"
+            );
+            let mut list = String::new();
+            if args.iter().any(|a| a.is("QRESYNC")) {
+                session.qresync = true;
+                list.push_str(" QRESYNC");
+            }
+            if session.qresync || args.iter().any(|a| a.is("CONDSTORE")) {
+                session.condstore = true;
+                list.push_str(" CONDSTORE");
+            }
+            wire.write(format!("* ENABLED{list}\r\n")).await?;
+        }
         "NAMESPACE" => {
             ensure!(args.is_empty(), "unexpected arguments");
             wire.write("* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n").await?;
@@ -355,13 +384,17 @@ async fn execute(
                 .await?;
         }
         "SELECT" | "EXAMINE" => {
-            ensure!(args.len() == 1, "invalid SELECT");
+            ensure!(!args.is_empty(), "invalid SELECT");
+            let request = sync::select(&args[1..], session.qresync)?;
+            session.condstore |= args.len() > 1;
             session.selected = None;
             let mailbox = app
                 .mailbox_named(owner, &decode_name(args.first())?)
                 .await?;
             let read_only = name == "EXAMINE";
-            let entries = snapshot(app, owner, mailbox.id, read_only).await?;
+            let mut mailbox = mailbox;
+            let (entries, highest, next) = snapshot(app, owner, mailbox.id, read_only).await?;
+            mailbox.uid_next = next;
             let budget = app
                 .snapshot_budget
                 .clone()
@@ -380,12 +413,26 @@ async fn execute(
                 ))
                 .await?;
             }
+            if session.condstore {
+                wire.write(format!(
+                    "* OK [HIGHESTMODSEQ {highest}] Mailbox revision\r\n"
+                ))
+                .await?;
+            }
             session.selected = Some(Selected {
+                highest,
+                recent: entries.iter().filter(|r| r.recent).count(),
+                condstore: session.condstore,
+                qresync: session.qresync,
+                removals: false,
                 mailbox,
                 read_only,
                 entries,
                 budget,
             });
+            if let Some(req) = request {
+                sync::replay(app, wire, session.selected.as_ref().unwrap(), req).await?;
+            }
             return Ok(Some(format!(
                 "[{}] ",
                 if read_only { "READ-ONLY" } else { "READ-WRITE" }
@@ -407,6 +454,16 @@ async fn execute(
                         "MESSAGES" => mailbox.total,
                         "UNSEEN" => mailbox.unread,
                         "UIDNEXT" => mailbox.uid_next,
+                        "HIGHESTMODSEQ" => {
+                            session.condstore = true;
+                            if let Some(s) = session.selected.as_mut() {
+                                s.condstore = true;
+                            }
+                            sqlx::query_scalar("SELECT highest FROM imap_state WHERE id=$1")
+                                .bind(mailbox.id)
+                                .fetch_one(&app.pool)
+                                .await?
+                        }
                         "UIDVALIDITY" => mailbox.uid_validity,
                         "RECENT" => sqlx::query_scalar(
                             "SELECT count(*) FROM mailbox_messages WHERE mailbox_id=$1 AND recent",
@@ -486,34 +543,44 @@ async fn execute(
                 command.as_str(),
                 "FETCH" | "STORE" | "SEARCH" | "COPY" | "MOVE" | "EXPUNGE"
             ) {
-                refresh_flags(app, wire, owner, selected).await?;
+                if matches!(command.as_str(), "FETCH" | "SEARCH" | "STORE")
+                    && args
+                        .iter()
+                        .any(|a| a.is("MODSEQ") || a.is("CHANGEDSINCE") || a.is("UNCHANGEDSINCE"))
+                {
+                    selected.condstore = true;
+                    session.condstore = true;
+                }
+                sync::advance(app, wire, owner, selected, false, None).await?;
             }
             match command.as_str() {
                 "FETCH" => fetch_messages(app, wire, owner, selected, args, uid).await?,
-                "STORE" => store(app, wire, owner, selected, args, uid).await?,
+                "STORE" => return Ok(Some(store(app, wire, owner, selected, args, uid).await?)),
                 "SEARCH" => {
                     let expression = search::Search::parse(args)?;
                     let mut found = Vec::new();
+                    let mut batch = index::Batch::default();
+                    let mut max_modseq = 0;
+                    let want_modseq = args.iter().any(|a| a.is("MODSEQ"));
+                    let candidates =
+                        index::candidates(app, owner, selected.mailbox.id, &expression).await?;
                     let maximum = selected.entries.len() as u32;
                     let uid_max = selected.entries.last().map(|r| r.uid as u32).unwrap_or(0);
                     let _transfer = app.transfer_slots.acquire().await?;
                     for (index, record) in selected.entries.iter().enumerate() {
-                        if !record.present {
+                        if !record.present
+                            || candidates.as_ref().is_some_and(|c| !c.contains(&record.id))
+                        {
                             continue;
                         }
                         let raw = if expression.needs_body() {
-                            match app.raw_message(owner, record.id).await {
-                                Ok(raw) => Some(raw),
-                                Err(error)
-                                    if matches!(
-                                        error.downcast_ref::<CoreError>(),
-                                        Some(CoreError::NotFound)
-                                    ) =>
-                                {
-                                    continue;
-                                }
-                                Err(error) => return Err(error),
-                            }
+                            let Some(raw) = batch
+                                .take(app, owner, &selected.entries, index, candidates.as_ref())
+                                .await?
+                            else {
+                                continue;
+                            };
+                            Some(raw)
                         } else {
                             None
                         };
@@ -524,12 +591,16 @@ async fn execute(
                             uid_max,
                             raw.as_deref(),
                         )? {
+                            max_modseq = max_modseq.max(record.revision);
                             found.push(if uid {
                                 record.uid.to_string()
                             } else {
                                 (index + 1).to_string()
                             });
                         }
+                    }
+                    if want_modseq && max_modseq > 0 {
+                        found.push(format!("(MODSEQ {max_modseq})"));
                     }
                     wire.write(format!(
                         "* SEARCH{}\r\n",
@@ -622,27 +693,22 @@ fn decode_name(arg: Option<&Arg>) -> Result<String> {
     })
 }
 
-async fn snapshot(app: &App, owner: Uuid, mailbox: Uuid, read_only: bool) -> Result<Vec<Record>> {
-    snapshot_authenticated(app, owner, mailbox, read_only, None).await
-}
-
-async fn snapshot_authenticated(
+async fn snapshot(
     app: &App,
     owner: Uuid,
     mailbox: Uuid,
     read_only: bool,
-    principal: Option<&Principal>,
-) -> Result<Vec<Record>> {
+) -> Result<(Vec<Record>, i64, i64)> {
     let _transfer = app.transfer_slots.acquire().await?;
     let mut tx = app.pool.begin().await?;
     core::lock_owner(&mut tx, owner).await?;
-    if let Some(principal) = principal {
-        ensure!(
-            principal.user.id == owner && principal.valid_locked(&mut tx).await?,
-            CoreError::Unauthorized
-        );
-    }
-    let entries:Vec<Record>=sqlx::query_as("SELECT m.id,mm.uid,mm.flags,m.size,m.received_at,m.received_offset,mm.recent,true present FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001")
+    let (highest, next): (i64, i64) =
+        sqlx::query_as("SELECT highest,uid_next FROM imap_state WHERE id=$1 AND owner_id=$2")
+            .bind(mailbox)
+            .bind(owner)
+            .fetch_one(&mut *tx)
+            .await?;
+    let entries:Vec<Record>=sqlx::query_as("SELECT m.id,mm.uid,mm.flags,mm.imap_rev revision,m.size,m.received_at,m.received_offset,mm.recent,true present FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001")
         .bind(mailbox).bind(owner).fetch_all(&mut *tx).await?;
     ensure!(
         entries.len() <= MAX_SNAPSHOT,
@@ -655,105 +721,10 @@ async fn snapshot_authenticated(
             .await?;
     }
     tx.commit().await?;
-    Ok(entries)
+    Ok((entries, highest, next))
 }
-
 async fn refresh(app: &App, wire: &mut Wire, owner: Uuid, selected: &mut Selected) -> Result<()> {
-    app.mailbox(owner, selected.mailbox.id).await?;
-    let entries = snapshot(app, owner, selected.mailbox.id, selected.read_only).await?;
-    refresh_entries(app, wire, selected, entries, None).await?;
-    Ok(())
-}
-
-async fn refresh_entries(
-    app: &App,
-    wire: &mut Wire,
-    selected: &mut Selected,
-    mut entries: Vec<Record>,
-    principal: Option<&Principal>,
-) -> Result<bool> {
-    let needed = entries.len().max(1);
-    if needed > selected.budget.num_permits() {
-        let extra = app
-            .snapshot_budget
-            .clone()
-            .try_acquire_many_owned((needed - selected.budget.num_permits()) as u32)
-            .map_err(|_| CoreError::RateLimited)?;
-        selected.budget.merge(extra);
-    }
-    // Retain row admission during the final credential query and all output.
-    // A shrinking refresh still owns its old rows until they are replaced.
-    if let Some(principal) = principal {
-        if !authorized(app, wire, principal).await? {
-            return Ok(false);
-        }
-    }
-    let old: HashMap<_, _> = selected
-        .entries
-        .iter()
-        .map(|entry| (entry.uid, entry))
-        .collect();
-    let actual: HashMap<_, _> = entries.iter().map(|entry| (entry.uid, entry)).collect();
-    let mut removed = 0;
-    for (index, entry) in selected.entries.iter().enumerate() {
-        if !actual.contains_key(&entry.uid) {
-            wire.write(format!("* {} EXPUNGE\r\n", index + 1 - removed))
-                .await?;
-            removed += 1;
-        }
-    }
-    if entries.len() != selected.entries.len() - removed {
-        wire.write(format!("* {} EXISTS\r\n", entries.len()))
-            .await?;
-    }
-    for (index, entry) in entries.iter_mut().enumerate() {
-        if let Some(previous) = old.get(&entry.uid) {
-            entry.recent |= previous.recent;
-            if entry.flags != previous.flags {
-                write_flags(wire, index + 1, entry, true).await?;
-            }
-        }
-    }
-    let recent = entries.iter().filter(|entry| entry.recent).count();
-    if recent != selected.entries.iter().filter(|entry| entry.recent).count() {
-        wire.write(format!("* {recent} RECENT\r\n")).await?;
-    }
-    selected.entries = entries;
-    if needed < selected.budget.num_permits() {
-        drop(
-            selected
-                .budget
-                .split(selected.budget.num_permits() - needed),
-        );
-    }
-    Ok(true)
-}
-
-/// Refresh flags without renumbering sequences. RFC 3501 forbids unsolicited
-/// EXPUNGE while FETCH/STORE/SEARCH is running, so retain vanished placeholders
-/// until NOOP/IDLE or another operation can announce the expunge safely.
-async fn refresh_flags(
-    app: &App,
-    wire: &mut Wire,
-    owner: Uuid,
-    selected: &mut Selected,
-) -> Result<()> {
-    selected.mailbox = app.mailbox(owner, selected.mailbox.id).await?;
-    let rows:Vec<(i64,Vec<String>)>=sqlx::query_as("SELECT mm.uid,mm.flags FROM mailbox_messages mm JOIN messages m ON m.id=mm.message_id WHERE mm.mailbox_id=$1 AND m.owner_id=$2 ORDER BY mm.uid LIMIT 100001").bind(selected.mailbox.id).bind(owner).fetch_all(&app.pool).await?;
-    ensure!(
-        rows.len() <= MAX_SNAPSHOT,
-        CoreError::Invalid("mailbox selection limit exceeded".into())
-    );
-    let current = rows.into_iter().collect::<HashMap<_, _>>();
-    for (index, record) in selected.entries.iter_mut().enumerate() {
-        record.present = current.contains_key(&record.uid);
-        if let Some(flags) = current.get(&record.uid) {
-            if flags != &record.flags {
-                record.flags = flags.clone();
-                write_flags(wire, index + 1, record, true).await?;
-            }
-        }
-    }
+    sync::advance(app, wire, owner, selected, true, None).await?;
     Ok(())
 }
 
@@ -790,10 +761,21 @@ fn visible_flags(record: &Record) -> String {
     }
     flags.join(" ")
 }
-async fn write_flags(wire: &mut Wire, index: usize, record: &Record, uid: bool) -> Result<()> {
+async fn write_flags(
+    wire: &mut Wire,
+    index: usize,
+    record: &Record,
+    uid: bool,
+    condstore: bool,
+) -> Result<()> {
     wire.write(format!(
-        "* {index} FETCH (FLAGS ({}){})\r\n",
+        "* {index} FETCH (FLAGS ({}){}{})\r\n",
         visible_flags(record),
+        if condstore {
+            format!(" MODSEQ ({})", record.revision)
+        } else {
+            String::new()
+        },
         if uid {
             format!(" UID {}", record.uid)
         } else {
@@ -812,7 +794,46 @@ async fn fetch_messages(
     uid: bool,
 ) -> Result<()> {
     ensure!(args.len() >= 2, "FETCH requires set and attributes");
-    let ids = selected_ids(selected, text(args.first())?, uid)?;
+    let ids: std::collections::HashSet<_> = selected_ids(selected, text(args.first())?, uid)?
+        .into_iter()
+        .collect();
+    let mut since = None;
+    let mut args = args;
+    if let Some(i) = args
+        .iter()
+        .position(|v| v.is("CHANGEDSINCE") || v.is("VANISHED"))
+    {
+        ensure!(
+            i > 2 && args[i - 1].is("(") && args.last().unwrap().is(")"),
+            "Invalid FETCH modifier"
+        );
+        let mut vanish = false;
+        let mut j = i;
+        while j < args.len() - 1 {
+            if args[j].is("CHANGEDSINCE") && since.is_none() {
+                since = Some(text(args.get(j + 1))?.parse::<u64>()?);
+                j += 2;
+            } else if args[j].is("VANISHED") && !vanish {
+                vanish = true;
+                j += 1;
+            } else {
+                bail!("Invalid FETCH modifier")
+            }
+        }
+        if vanish {
+            ensure!(
+                uid && selected.qresync,
+                "VANISHED requires QRESYNC and UID FETCH"
+            );
+            let v = since.context("Missing CHANGEDSINCE")?.min(i64::MAX as u64) as i64;
+            let ranges = syntax::sequence_set(
+                text(args.first())?,
+                selected.entries.last().map(|r| r.uid as u32).unwrap_or(0),
+            )?;
+            sync::earlier(app, wire, selected, v, Some(&ranges)).await?;
+        }
+        args = &args[..i - 1];
+    }
     let mut attributes = syntax::flag_arguments(&args[1..])?;
     if attributes.len() == 1 {
         attributes = match attributes[0].to_ascii_uppercase().as_str() {
@@ -841,32 +862,40 @@ async fn fetch_messages(
         !attributes.is_empty() && attributes.len() <= 100,
         "invalid FETCH attributes"
     );
+    if (since.is_some()
+        || selected.condstore && attributes.iter().any(|a| a.eq_ignore_ascii_case("FLAGS")))
+        && !attributes.iter().any(|a| a.eq_ignore_ascii_case("MODSEQ"))
+    {
+        attributes.push("MODSEQ".into());
+    }
     if uid && !attributes.iter().any(|v| v.eq_ignore_ascii_case("UID")) {
         attributes.push("UID".into());
     }
     let _transfer = app.transfer_slots.acquire().await?;
+    let mut batch = index::Batch::default();
     for index in 0..selected.entries.len() {
-        if !ids.contains(&selected.entries[index].id) {
+        if !ids.contains(&selected.entries[index].id)
+            || since.is_some_and(|m| selected.entries[index].revision as u64 <= m)
+        {
             continue;
         }
         let needs_raw = attributes.iter().any(|v| {
             !matches!(
                 v.to_ascii_uppercase().as_str(),
-                "FLAGS" | "UID" | "INTERNALDATE" | "RFC822.SIZE"
+                "FLAGS" | "UID" | "INTERNALDATE" | "RFC822.SIZE" | "MODSEQ"
             )
         });
         let record = &selected.entries[index];
         let raw = if needs_raw {
-            match app.raw_message(owner, record.id).await {
-                Ok(raw) => Some(raw),
-                Err(error)
-                    if matches!(error.downcast_ref::<CoreError>(), Some(CoreError::NotFound)) =>
-                {
-                    selected.entries[index].present = false;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
+            let Some(v) = batch
+                .take(app, owner, &selected.entries, index, Some(&ids))
+                .await?
+            else {
+                selected.entries[index].present = false;
+                selected.removals = true;
+                continue;
+            };
+            Some(v)
         } else {
             None
         };
@@ -878,6 +907,7 @@ async fn fetch_messages(
             let upper = attribute.to_ascii_uppercase();
             let value = match upper.as_str() {
                 "FLAGS" => format!("FLAGS ({})", visible_flags(record)),
+                "MODSEQ" => format!("MODSEQ ({})", record.revision),
                 "UID" => format!("UID {}", record.uid),
                 "INTERNALDATE" => format!(
                     "INTERNALDATE {}",
@@ -928,17 +958,24 @@ async fn fetch_messages(
             parts.push((value, None));
         }
         if mark_seen && !selected.read_only && !record.flags.iter().any(|flag| flag == "\\Seen") {
-            selected.entries[index].flags = app
-                .store_flags(
+            let (changed, revision) = app
+                .conditional_flags(
                     owner,
                     selected.mailbox.id,
                     record.id,
                     "add",
                     &["\\Seen".into()],
+                    None,
                 )
-                .await?;
+                .await?
+                .ok_or(CoreError::Conflict)?;
+            selected.entries[index].flags = changed;
+            selected.entries[index].revision = revision;
             let flags = format!("FLAGS ({})", visible_flags(&selected.entries[index]));
             for (value, literal) in &mut parts {
+                if literal.is_none() && value.starts_with("MODSEQ ") {
+                    *value = format!("MODSEQ ({revision})");
+                }
                 if literal.is_none() && value.starts_with("FLAGS (") {
                     *value = flags.clone();
                 }
@@ -957,7 +994,7 @@ async fn fetch_messages(
         }
         wire.write(")\r\n").await?;
         if mark_seen && !attributes.iter().any(|v| v.eq_ignore_ascii_case("FLAGS")) {
-            write_flags(wire, index + 1, record, uid).await?;
+            write_flags(wire, index + 1, record, uid, selected.condstore).await?;
         }
     }
     Ok(())
@@ -970,10 +1007,22 @@ async fn store(
     selected: &mut Selected,
     args: &[Arg],
     uid: bool,
-) -> Result<()> {
+) -> Result<String> {
     ensure!(!selected.read_only, CoreError::Forbidden);
     ensure!(args.len() >= 3, "STORE requires set, operation and flags");
-    let ids = selected_ids(selected, text(args.first())?, uid)?;
+    let ids: std::collections::HashSet<_> = selected_ids(selected, text(args.first())?, uid)?
+        .into_iter()
+        .collect();
+    let mut modified = Vec::new();
+    let (args, unchanged) = if args[1].is("(") {
+        ensure!(
+            args.len() >= 7 && args[2].is("UNCHANGEDSINCE") && args[4].is(")"),
+            "Invalid STORE modifier"
+        );
+        (&args[4..], Some(args[3].text()?.parse::<u64>()?))
+    } else {
+        (args, None)
+    };
     let operation = text(args.get(1))?.to_ascii_uppercase();
     let silent = operation.ends_with(".SILENT");
     let action = match operation.trim_end_matches(".SILENT") {
@@ -985,15 +1034,41 @@ async fn store(
     let flags = syntax::flag_arguments(&args[2..])?;
     for (index, record) in selected.entries.iter_mut().enumerate() {
         if ids.contains(&record.id) {
-            record.flags = app
-                .store_flags(owner, selected.mailbox.id, record.id, action, &flags)
-                .await?;
+            let Some((changed, revision)) = app
+                .conditional_flags(
+                    owner,
+                    selected.mailbox.id,
+                    record.id,
+                    action,
+                    &flags,
+                    unchanged,
+                )
+                .await?
+            else {
+                modified.push(if uid { record.uid } else { index as i64 + 1 });
+                continue;
+            };
+            let old = record.revision;
+            record.flags = changed;
+            record.revision = revision;
             if !silent {
-                write_flags(wire, index + 1, record, uid).await?;
+                write_flags(wire, index + 1, record, uid, selected.condstore).await?;
+            } else if selected.condstore && revision != old {
+                wire.write(format!(
+                    "* {} FETCH (UID {} MODSEQ ({}))\r\n",
+                    index + 1,
+                    record.uid,
+                    revision
+                ))
+                .await?;
             }
         }
     }
-    Ok(())
+    Ok(if modified.is_empty() {
+        String::new()
+    } else {
+        format!("[MODIFIED {}] ", sync::numbers(modified))
+    })
 }
 
 async fn expunge(app: &App, owner: Uuid, selected: &Selected, set: Option<&str>) -> Result<()> {
@@ -1045,20 +1120,17 @@ async fn refresh_idle(
     if !authorized(app, wire, principal).await? {
         return Ok(false);
     }
-    let captured = async {
-        app.mailbox(principal.user.id, selected.mailbox.id).await?;
-        snapshot_authenticated(
-            app,
-            principal.user.id,
-            selected.mailbox.id,
-            selected.read_only,
-            Some(principal),
-        )
-        .await
-    }
-    .await;
-    match captured {
-        Ok(entries) => refresh_entries(app, wire, selected, entries, Some(principal)).await,
+    match sync::advance(
+        app,
+        wire,
+        principal.user.id,
+        selected,
+        true,
+        Some(principal),
+    )
+    .await
+    {
+        Ok(v) => Ok(v),
         Err(error) => {
             // Deactivation may reject the owner lock, and revocation may reject
             // the verifier lock. Close the session rather than completing IDLE.

@@ -230,7 +230,9 @@ fn component_matches(
     Ok(true)
 }
 
-fn start_end(component: &Component) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+pub(super) fn start_end(
+    component: &Component,
+) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
     let start = component
         .property("DTSTART")
         .map(content::datetime)

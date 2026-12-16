@@ -42,27 +42,9 @@ pub(crate) async fn enqueue(
     kind: &str,
     trace: Option<(Uuid, &str)>,
 ) -> Result<Uuid> {
-    crate::traffic::reserve(tx, owner, from, "", 1).await?;
     let (trace, reference) = trace.unwrap_or_else(|| (Uuid::new_v4(), ""));
-    let (pending,total,automatic):(i64,i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status='pending'),count(*),count(*) FILTER(WHERE automation=$2 AND created_at>now()-interval '1 hour') FROM queue WHERE owner_id=$1").bind(owner).bind(kind).fetch_one(&mut **tx).await?;
-    ensure!(
-        pending < 10000
-            && total < 100000
-            && automatic
-                < match kind {
-                    "verify" => 30,
-                    "vacation" => 100,
-                    _ => 2000,
-                }
-            && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue WHERE status='pending'")
-                .fetch_one(&mut **tx)
-                .await?
-                < 100000,
-        CoreError::Quota
-    );
-    if !crate::storage::holds(tx, owner, blob).await? {
-        crate::storage::check(tx, owner, size).await?;
-    }
+    crate::delivery_store::capacity(tx, owner, 1).await?;
+    admit(tx, owner, from, blob, size, kind).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO queue(id,owner_id,blob_id,envelope_from,recipient,automation,trace_id,message_ref) VALUES($1,$2,$3,$4,$5,$6,$7,left($8,512))").bind(id).bind(owner).bind(blob).bind(from).bind(to).bind(kind).bind(trace).bind(reference).execute(&mut **tx).await?;
     Ok(id)
@@ -347,4 +329,31 @@ fn srs_return_paths_are_unique_and_bounded() {
             .unwrap()
             .contains("=db=")
     );
+}
+
+pub(crate) async fn admit(
+    tx: &mut Tx<'_>,
+    owner: Uuid,
+    from: &str,
+    blob: Uuid,
+    size: i64,
+    kind: &str,
+) -> Result<()> {
+    crate::traffic::reserve(tx, owner, from, "", 1).await?;
+
+    let automatic:i64=sqlx::query_scalar("SELECT count(*) FROM queue WHERE owner_id=$1 AND automation=$2 AND status<>'local' AND created_at>now()-interval '1 hour'").bind(owner).bind(kind).fetch_one(&mut **tx).await?;
+    ensure!(
+        automatic
+            < match kind {
+                "verify" => 30,
+                "vacation" => 100,
+                _ => 2000,
+            },
+        CoreError::Quota
+    );
+    if !crate::storage::holds(tx, owner, blob).await? {
+        crate::storage::check(tx, owner, size).await?;
+    }
+
+    Ok(())
 }

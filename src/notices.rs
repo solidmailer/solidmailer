@@ -74,7 +74,7 @@ impl App {
         sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
             .execute(&mut **tx)
             .await?;
-        let (pending,recent):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE status='pending'),count(*) FILTER(WHERE automation='server' AND created_at>now()-interval '1 hour') FROM queue").fetch_one(&mut **tx).await?;
+        let (pending,recent):(i64,i64)=sqlx::query_as("SELECT (SELECT active FROM spool_total),count(*) FROM queue WHERE automation='server' AND created_at>now()-interval '1 hour'").fetch_one(&mut **tx).await?;
         ensure!(pending < 100000 && recent < 100, CoreError::RateLimited);
         let blob = self.write_blob(tx, &raw).await?;
         sqlx::query("INSERT INTO queue(id,blob_id,envelope_from,recipient,automation) VALUES($1,$2,'',$3,'server')").bind(Uuid::new_v4()).bind(blob).bind(to).execute(&mut **tx).await?;
@@ -261,8 +261,8 @@ impl App {
             }
         }
         let (delayed, stalled):(bool,bool)=sqlx::query_as("SELECT
-          EXISTS(SELECT FROM queue WHERE status='pending' AND NOT recovery_hold AND created_at<now()-interval '1 hour'),
-          EXISTS(SELECT FROM queue WHERE status='pending' AND NOT recovery_hold AND next_attempt<now()-interval '10 minutes' AND (lease_until IS NULL OR lease_until<now()))
+          EXISTS(SELECT FROM queue WHERE status IN ('pending','local') AND NOT recovery_hold AND created_at<now()-interval '1 hour'),
+          EXISTS(SELECT FROM queue WHERE status IN ('pending','local') AND NOT recovery_hold AND next_attempt<now()-interval '10 minutes' AND (lease_until IS NULL OR lease_until<now()))
           AND NOT EXISTS(SELECT FROM delivery_turns WHERE started_at>now()-interval '10 minutes')").fetch_one(&self.pool).await?;
         if stalled {
             self.alert(None,"Queue stalled","Mail is overdue and no outbound job has started in ten minutes. Check the delivery service.").await?;

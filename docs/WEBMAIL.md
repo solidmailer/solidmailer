@@ -115,12 +115,40 @@ dedicated hostname. No restart is required.
 
 **Contacts** reads and writes vCards. The first page supplies address
 suggestions in the composer. **Calendar** shows events in start order on each
-page. Create an event with guest addresses to review an invitation email.
-Open an incoming calendar attachment with **Add to calendar**. Importing
-an event saves a calendar copy without sending an RSVP. Use the iCalendar
-source editor or a CalDAV client to edit recurring events. **Files** provides
-folders, uploads, downloads and deletion on WebDAV. Updates use the saved
-entity tag to detect concurrent changes.
+page. Use the iCalendar source editor or a CalDAV client to edit recurring
+events. **Files** provides folders, uploads, downloads and deletion on WebDAV.
+Updates use the saved entity tag to detect concurrent changes.
+
+## Meetings
+
+Add guest addresses in **Calendar**. Saving an organizer event in webmail
+or via CalDAV queues the invitations. Editing sends changes. Removing a
+guest or deleting the event queues cancellations. Check guest responses in
+the event editor. Importing an existing calendar file through **Import**
+does not send invitations.
+
+Open a meeting request addressed to your mailbox and choose **Accept**,
+**Tentative** or **Decline**. The server saves the event and queues your
+response together. Authenticated local mail and aligned inbound mail can
+update existing events and attendee responses. Event IDs, recurrence
+instances, sequence numbers and timestamps distinguish updates from
+duplicates. Calendar attachments without a request can still be imported.
+This release handles ordinary VEVENT scheduling over iTIP and iMIP.
+It does not advertise a full CalDAV scheduling inbox/outbox service.
+
+**Availability** shows your busy times for a day. Choose **Share busy times
+with local users** to allow other signed-in mailboxes on this server to
+check times by address. Sharing starts off. Event details stay private.
+CalDAV clients can issue a free-busy-query REPORT on their own calendars.
+Requests are limited to one year.
+
+## IMAP synchronization
+
+Clients can enable CONDSTORE and QRESYNC to retrieve changed flags and
+expunged UIDs. Removal history is retained for 30 days. Older sync points
+use the current UID set to reconcile deletions. The IMAP search index
+narrows substring candidates. The original MIME determines exact matches,
+including for large messages and while older mail is being indexed.
 
 ## Personal settings
 

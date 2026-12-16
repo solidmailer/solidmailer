@@ -10,6 +10,8 @@ use axum::extract::Query;
 
 pub(super) fn routes(max: usize) -> Router<HttpState> {
     Router::new()
+        .route("/mail/meetings/{message}/{part}", get(meeting).post(rsvp))
+        .route("/mail/availability", get(availability).put(sharing))
         .route("/mail/drafts/{id}", delete(retire))
         .route("/mail/scheduled", get(outbox).post(schedule))
         .route("/mail/scheduled/{id}", delete(cancel))
@@ -272,4 +274,68 @@ async fn download(
         data,
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+struct Availability {
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    email: Option<String>,
+}
+async fn availability(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Query(input): Query<Availability>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        s.app
+            .availability(
+                actor.user.id,
+                input.email.as_deref(),
+                input.start,
+                input.end,
+            )
+            .await?,
+    ))
+}
+#[derive(Deserialize)]
+struct Sharing {
+    shared: bool,
+}
+async fn sharing(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(input): Json<Sharing>,
+) -> Result<StatusCode, ApiError> {
+    sqlx::query("UPDATE users SET share_busy=$2 WHERE id=$1 AND active")
+        .bind(actor.user.id)
+        .bind(input.shared)
+        .execute(&s.app.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn meeting(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path((message, part)): Path<(Uuid, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        s.app.meeting(&actor.user, message, &part, None).await?,
+    ))
+}
+#[derive(Deserialize)]
+struct ResponseStatus {
+    status: String,
+}
+async fn rsvp(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path((message, part)): Path<(Uuid, String)>,
+    Json(input): Json<ResponseStatus>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        s.app
+            .meeting(&actor.user, message, &part, Some(&input.status))
+            .await?,
+    ))
 }

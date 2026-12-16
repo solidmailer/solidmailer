@@ -15,6 +15,7 @@ pub struct Metadata {
     pub sent_at: Option<DateTime<Utc>>,
     pub has_attachment: bool,
     pub has_html: bool,
+    pub imap_grams: Option<Vec<i16>>,
     pub search_text: String,
     pub search_fields: Value,
     pub sort_subject: Vec<u8>,
@@ -188,6 +189,7 @@ pub fn metadata(raw: &[u8]) -> Result<Metadata> {
         search_text.push_str(search_fields[name].as_str().unwrap_or_default());
     }
     Ok(Metadata {
+        imap_grams: crate::protocols::imap::grams(raw),
         sort_subject: comparator
             .prepare(mail_parser::thread_name(&subject))
             .into_bytes(),

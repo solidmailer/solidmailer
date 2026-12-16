@@ -277,7 +277,7 @@ impl App {
             removable,
             CoreError::Invalid("Remove administrative roles and suspend this account first".into())
         );
-        ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM queue WHERE owner_id=$1 AND (status='pending' OR notification_pending) UNION ALL SELECT 1 FROM forward_targets WHERE local_id=$1 UNION ALL SELECT 1 FROM forward_routes WHERE owner_id=$1 AND standalone UNION ALL SELECT 1 FROM domains WHERE catch_all=$1)").bind(id).fetch_one(&mut *tx).await?,CoreError::Invalid("Clear dependent forwarders, catch-all, pending mail and failure notices first".into()));
+        ensure!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM queue WHERE owner_id=$1 AND (status IN ('pending','local') OR notification_pending) UNION ALL SELECT 1 FROM forward_targets WHERE local_id=$1 UNION ALL SELECT 1 FROM forward_routes WHERE owner_id=$1 AND standalone UNION ALL SELECT 1 FROM domains WHERE catch_all=$1)").bind(id).fetch_one(&mut *tx).await?,CoreError::Invalid("Clear dependent forwarders, catch-all, pending mail and failure notices first".into()));
         // Run journal triggers while their owner still exists, then cascade
         // account metadata. Blobs may also belong to other accounts.
         for stmt in [

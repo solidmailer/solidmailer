@@ -103,12 +103,13 @@ async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::p
     let row = sqlx::query(
         "WITH busy AS (
       SELECT lower(split_part(recipient,'@',2)) domain FROM queue
-      WHERE status='pending' AND NOT recovery_hold AND lease_until>now()
+      WHERE status IN ('pending','local') AND NOT recovery_hold AND lease_until>now()
       GROUP BY 1 HAVING count(*) >= $1
     ), candidate AS (
       SELECT q.id, lower(split_part(q.recipient,'@',2)) domain FROM queue q
       LEFT JOIN delivery_turns d ON d.domain=lower(split_part(q.recipient,'@',2))
-      WHERE q.status='pending' AND NOT q.recovery_hold AND q.next_attempt<=now()
+      WHERE q.status IN ('pending','local') AND NOT q.recovery_hold AND (q.next_attempt<=now() OR
+         q.created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now())
         AND (q.lease_until IS NULL OR q.lease_until<=now())
         AND lower(split_part(q.recipient,'@',2)) NOT IN (SELECT domain FROM busy)
       ORDER BY d.started_at NULLS FIRST,q.next_attempt,q.id
@@ -118,7 +119,7 @@ async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::p
       ON CONFLICT(domain) DO UPDATE SET started_at=excluded.started_at
     )
     UPDATE queue q SET lease_until=now()+interval '15 minutes',lease_token=gen_random_uuid(),
-      attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*",
+      attempts=attempts+CASE WHEN created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now() THEN 0 ELSE 1 END FROM candidate c WHERE q.id=c.id RETURNING q.*",
     )
     .bind(app.config.outbound_per_domain as i64)
     .fetch_optional(&mut *tx)
@@ -147,11 +148,71 @@ async fn attempt_unless_stopping(
     };
     let id: Uuid = row.get("id");
     let lease: Uuid = row.get("lease_token");
-    let blob: Uuid = row.get("blob_id");
+
     let sender: String = row.get("envelope_from");
     let recipient: String = row.get("recipient");
     let attempts: i32 = row.get("attempts");
     let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
+    let policy = app.traffic_policy().await?;
+    let lifetime = chrono::Duration::hours(i64::from(policy.expire_hours));
+    let remaining = created + lifetime - chrono::Utc::now();
+    let owner: Option<Uuid> = row.get("owner_id");
+    if remaining <= chrono::Duration::zero() {
+        record_outcome(
+            app,
+            id,
+            lease,
+            owner,
+            &recipient,
+            "expired",
+            Some("Delivery lifetime expired"),
+            0,
+        )
+        .await?;
+        return Ok(true);
+    }
+    if row.get::<String, _>("status") == "local" {
+        if let Some(owner) = owner {
+            let result =
+                if row.get::<Option<String>, _>("automation").as_deref() == Some("calendar") {
+                    crate::dav::scheduling::dispatch(app, id, lease, owner).await
+                } else {
+                    crate::delivery_store::retry_local(app, id, lease, owner).await
+                };
+            if let Err(e) = result {
+                let reason = match crate::core::classify_error(&e) {
+                    Some(crate::core::CoreError::Quota) => "Mailbox capacity exceeded",
+                    Some(crate::core::CoreError::RateLimited) => "Waiting for forwarding allowance",
+                    _ => "Local delivery unavailable",
+                };
+                record_outcome(
+                    app,
+                    id,
+                    lease,
+                    Some(owner),
+                    &recipient,
+                    "pending",
+                    Some(reason),
+                    policy.delay(attempts).min(remaining.num_seconds().max(1)),
+                )
+                .await?;
+            }
+        } else {
+            record_outcome(
+                app,
+                id,
+                lease,
+                None,
+                &recipient,
+                "failed",
+                Some("Mailbox removed"),
+                0,
+            )
+            .await?;
+        }
+        return Ok(true);
+    }
+    let blob: Uuid = row.get("blob_id");
     let raw: Vec<u8> = sqlx::query_scalar("SELECT raw FROM blobs WHERE id=$1")
         .bind(blob)
         .fetch_one(&app.pool)
@@ -209,7 +270,7 @@ async fn attempt_unless_stopping(
                     lease,
                     row.get("owner_id"),
                     &recipient,
-                    "failed",
+                    if expired { "expired" } else { "failed" },
                     Some(&description),
                     0,
                 )
@@ -255,10 +316,12 @@ async fn record_outcome(
             .fetch_optional(&mut *tx)
             .await?;
     }
+    let expired = status == "expired";
+    let status = if expired { "failed" } else { status };
     let row = if status == "pending" {
-        sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1 AND lease_token=$4 AND status='pending' RETURNING submission_id").bind(id).bind(description).bind(retry as f64).bind(lease).fetch_optional(&mut *tx).await?
+        sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1 AND lease_token=$4 AND status IN ('pending','local') RETURNING submission_id").bind(id).bind(description).bind(retry as f64).bind(lease).fetch_optional(&mut *tx).await?
     } else {
-        sqlx::query("UPDATE queue SET status=$2,blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$3,notification_pending=($2='failed' AND owner_id IS NOT NULL),notification_next_at=CASE WHEN $2='failed' THEN now() END WHERE id=$1 AND lease_token=$4 AND status='pending' RETURNING submission_id").bind(id).bind(status).bind(description).bind(lease).fetch_optional(&mut *tx).await?
+        sqlx::query("UPDATE queue SET status=$2,expired=$5,blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$3,notification_pending=($2='failed' AND owner_id IS NOT NULL),notification_next_at=CASE WHEN $2='failed' THEN now() END WHERE id=$1 AND lease_token=$4 AND status IN ('pending','local') RETURNING submission_id").bind(id).bind(status).bind(description).bind(lease).bind(expired).fetch_optional(&mut *tx).await?
     };
     let mut notice = None;
     if let (Some(row), Some(owner)) = (row, owner) {
@@ -626,8 +689,47 @@ async fn failure_notice(
     };
     let settings = app.settings().await?;
     let inbox = app.mailbox_named(owner, "INBOX").await?;
+    let (expired,reference,headers):(bool,String,Option<Vec<u8>>)=sqlx::query_as(
+        "SELECT expired,message_ref,substring(b.raw FROM 1 FOR 65536) FROM queue q LEFT JOIN blobs b ON b.id=COALESCE(q.original_id,q.recovery_blob) WHERE q.id=$1 AND q.owner_id=$2")
+        .bind(id).bind(owner).fetch_one(&app.pool).await?;
+    let mut original = String::new();
+    if let Some(bytes) = headers {
+        for line in String::from_utf8_lossy(&bytes)
+            .split("\r\n")
+            .take_while(|line| !line.is_empty())
+        {
+            if let Some((name, _)) = line.split_once(':')
+                && ["Message-ID", "From", "Date", "Subject", "To"]
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(name))
+                && original.len() < 6000
+            {
+                original.push_str(&sanitize(line));
+                original.push_str("\r\n");
+            }
+        }
+    }
+    if original.is_empty() && !reference.is_empty() {
+        original = format!("Message-ID: <{}>\r\n", sanitize(&reference));
+    }
+    let status = if expired {
+        "5.4.7"
+    } else {
+        reason
+            .split_ascii_whitespace()
+            .find(|code| {
+                let parts: Vec<_> = code.split('.').collect();
+                parts.len() == 3
+                    && parts[0] == "5"
+                    && parts[1..].iter().all(|v| {
+                        !v.is_empty() && v.len() <= 3 && v.bytes().all(|c| c.is_ascii_digit())
+                    })
+            })
+            .unwrap_or("5.0.0")
+    };
+    let reason = sanitize(reason);
     let body = format!(
-        "From: Mail Delivery System <postmaster@{}>\r\nTo: {}\r\nSubject: Delivery failed\r\nDate: {}\r\nMessage-ID: <failure-{id}@{}>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=sm-{id}\r\n\r\n--sm-{id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour message could not be delivered to {recipient}.\r\n{reason}\r\n\r\n--sm-{id}\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; {}\r\n\r\nFinal-Recipient: rfc822; {recipient}\r\nAction: failed\r\nStatus: 5.0.0\r\nDiagnostic-Code: smtp; {reason}\r\n\r\n--sm-{id}--\r\n",
+        "From: Mail Delivery System <postmaster@{}>\r\nTo: {}\r\nSubject: Delivery failed\r\nDate: {}\r\nMessage-ID: <failure-{id}@{}>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=sm-{id}\r\n\r\n--sm-{id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour message could not be delivered to {recipient}.\r\n{reason}\r\n\r\n--sm-{id}\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; {}\r\n\r\nFinal-Recipient: rfc822; {recipient}\r\nAction: failed\r\nStatus: {status}\r\nDiagnostic-Code: smtp; {reason}\r\n\r\n--sm-{id}\r\nContent-Type: text/rfc822-headers\r\n\r\n{original}\r\n--sm-{id}--\r\n",
         settings.primary_domain,
         user.email,
         chrono::Utc::now().to_rfc2822(),

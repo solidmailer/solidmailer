@@ -275,18 +275,116 @@ impl App {
     }
 
     pub async fn queue(&self, actor: &User) -> Result<Vec<Value>> {
+        self.queue_page(actor, "all", 0).await
+    }
+
+    pub async fn queue_page(&self, actor: &User, view: &str, offset: u32) -> Result<Vec<Value>> {
         self.require_admin(actor).await?;
-        let rows=sqlx::query("SELECT id,envelope_from,recipient,status,recovery_hold,attempts,last_error,next_attempt,created_at FROM queue ORDER BY created_at DESC LIMIT 1000").fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(|row|json!({"id":row.get::<Uuid,_>("id"),"from":row.get::<String,_>("envelope_from"),"recipient":row.get::<String,_>("recipient"),"status":row.get::<String,_>("status"),"held":row.get::<bool,_>("recovery_hold"),"attempts":row.get::<i32,_>("attempts"),"error":row.get::<Option<String>,_>("last_error"),"next_attempt":row.get::<chrono::DateTime<chrono::Utc>,_>("next_attempt"),"created_at":row.get::<chrono::DateTime<chrono::Utc>,_>("created_at")})).collect())
+        ensure!(
+            matches!(view, "all" | "active" | "failed" | "expired"),
+            CoreError::Invalid("Unknown queue view".into())
+        );
+        Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',id,'from',envelope_from,'recipient',recipient,
+            'status',CASE WHEN expired THEN 'expired' WHEN status='local' THEN 'pending' ELSE status END,
+            'held',recovery_hold,'attempts',attempts,'error',last_error,'next_attempt',next_attempt,'created_at',created_at,
+            'until',recover_until,'restored',restored,'retried',retried,
+            'recoverable',COALESCE(recover_until>now() AND recovery_blob IS NOT NULL AND owner_id IS NOT NULL,false),
+            'retryable',COALESCE(recover_until>now() AND retried IS NULL AND owner_id IS NOT NULL AND (automation IS NULL OR automation IN ('forward','local')),false))
+            FROM queue WHERE $1='all' OR ($1='active' AND status IN ('pending','local'))
+               OR ($1='failed' AND status='failed' AND NOT expired) OR ($1='expired' AND expired)
+            ORDER BY created_at DESC,id LIMIT 1000 OFFSET $2")
+            .bind(view).bind(i64::from(offset)).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn restore_queue(&self, actor: &User, id: Uuid) -> Result<()> {
+        let _slot = self.transfer_slots.acquire().await?;
+        let mut tx = self.pool.begin().await?;
+        lock_admin(&mut tx, actor).await?;
+        let owner = failed_owner(&mut tx, id).await?;
+        let row=sqlx::query("SELECT b.id,b.raw,m.id AS mailbox FROM queue q JOIN blobs b ON b.id=COALESCE(q.original_id,q.recovery_blob)
+            JOIN mailboxes m ON m.owner_id=q.owner_id AND m.role='inbox'
+            WHERE q.id=$1 AND q.owner_id=$2 AND q.status='failed' AND q.recover_until>now() AND NOT q.restored FOR UPDATE OF q")
+            .bind(id).bind(owner).fetch_optional(&mut *tx).await?.ok_or(CoreError::Conflict)?;
+        let raw: Vec<u8> = row.get("raw");
+        let parsed = crate::mail::metadata(&raw)?;
+        self.check_space(&mut tx, 0).await?;
+        let (_, _, seq) = crate::core::append_tx(
+            &mut tx,
+            owner,
+            row.get("mailbox"),
+            row.get("id"),
+            &parsed,
+            raw.len() as i64,
+            &[],
+            None,
+        )
+        .await?;
+        sqlx::query("UPDATE queue SET restored=true WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::directory::audit(&mut tx, actor, "queue.restore", &id.to_string()).await?;
+        tx.commit().await?;
+        self.notify(owner, seq, "Email");
+        Ok(())
     }
 
     pub async fn retry_queue(&self, actor: &User, id: Uuid) -> Result<()> {
-        self.require_admin(actor).await?;
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
-        let result=sqlx::query("UPDATE queue SET recovery_hold=false,next_attempt=now(),notification_next_at=now(),last_error=CASE WHEN status='pending' THEN NULL ELSE last_error END WHERE id=$1 AND (status='pending' OR (status='failed' AND notification_pending AND recovery_hold)) AND (lease_until IS NULL OR lease_until<now())").bind(id).execute(&mut *tx).await?;
-        ensure!(result.rows_affected() == 1, CoreError::Conflict);
+        let result=sqlx::query("UPDATE queue SET recovery_hold=false,next_attempt=now(),notification_next_at=now(),last_error=CASE WHEN status IN ('pending','local') THEN NULL ELSE last_error END WHERE id=$1 AND (status IN ('pending','local') OR (status='failed' AND notification_pending AND recovery_hold)) AND (lease_until IS NULL OR lease_until<now())").bind(id).execute(&mut *tx).await?;
+        if result.rows_affected() == 0 {
+            sqlx::query("SELECT pg_advisory_xact_lock(833742915)")
+                .execute(&mut *tx)
+                .await?;
+            let owner = failed_owner(&mut tx, id).await?;
+            let row=sqlx::query("SELECT q.*,octet_length(b.raw)::bigint bytes FROM queue q JOIN blobs b ON b.id=q.recovery_blob
+                WHERE q.id=$1 AND q.owner_id=$2 AND status='failed' AND q.recover_until>now()
+                AND NOT q.recovery_hold AND q.retried IS NULL AND (q.automation IS NULL OR q.automation IN ('forward','local')) FOR UPDATE OF q")
+                .bind(id).bind(owner).fetch_optional(&mut *tx).await?.ok_or(CoreError::Conflict)?;
+            let address: String = row.get("envelope_from");
+            let blob: Uuid = row.get("recovery_blob");
+            let kind = row.get::<Option<String>, _>("automation");
+            crate::delivery_store::capacity(&mut tx, owner, 1).await?;
+            self.check_space(&mut tx, 0).await?;
+            if kind.is_none() {
+                ensure!(
+                    crate::delivery_store::allowed_sender(&mut tx, owner, &address).await?,
+                    CoreError::Forbidden
+                );
+                crate::traffic::reserve(&mut tx, owner, &address, "", 1).await?;
+                if !crate::storage::holds(&mut tx, owner, blob).await? {
+                    crate::storage::check(&mut tx, owner, row.get("bytes")).await?;
+                }
+            } else if kind.as_deref() == Some("forward") && !address.is_empty() {
+                ensure!(sqlx::query("UPDATE forward_receipts SET expires_at=now()+interval '10 days' WHERE address=$1 AND owner_id=$2")
+                    .bind(&address).bind(owner).execute(&mut *tx).await?.rows_affected()==1,CoreError::Conflict);
+            }
+            // New attempt, new lifetime. The previous failure and submission receipt remain historical.
+            let new = Uuid::new_v4();
+            sqlx::query("INSERT INTO queue(id,owner_id,blob_id,original_id,recovery_blob,envelope_from,recipient,status,automation,message_ref,local_addresses,junk)
+            SELECT $2,owner_id,CASE WHEN automation IS NULL THEN recovery_blob END,original_id,CASE WHEN automation IS NOT NULL THEN recovery_blob END,
+              envelope_from,recipient,CASE WHEN automation IS NULL THEN 'pending' ELSE 'local' END,automation,message_ref,local_addresses,junk FROM queue WHERE id=$1")
+                .bind(id).bind(new).execute(&mut *tx).await?;
+            sqlx::query("UPDATE queue SET retried=$2 WHERE id=$1")
+                .bind(id)
+                .bind(new)
+                .execute(&mut *tx)
+                .await?;
+        }
+        crate::directory::audit(&mut tx, actor, "queue.retry", &id.to_string()).await?;
         tx.commit().await?;
         Ok(())
     }
+}
+async fn failed_owner(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Uuid> {
+    let owner = sqlx::query_scalar::<_, Uuid>(
+        "SELECT owner_id FROM queue WHERE id=$1 AND status='failed' AND owner_id IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(CoreError::Conflict)?;
+    crate::core::lock_owner(tx, owner).await?;
+    Ok(owner)
 }

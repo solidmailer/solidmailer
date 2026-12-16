@@ -315,8 +315,18 @@ enum AliasCommand {
 }
 #[derive(Subcommand)]
 enum QueueCommand {
-    List,
-    Retry { id: uuid::Uuid },
+    List {
+        #[arg(long, default_value = "all")]
+        view: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+    },
+    Restore {
+        id: uuid::Uuid,
+    },
+    Retry {
+        id: uuid::Uuid,
+    },
 }
 #[derive(Subcommand)]
 enum TlsCommand {
@@ -348,6 +358,8 @@ enum TrafficCommand {
         max_retry_minutes: Option<i32>,
         #[arg(long)]
         expire_hours: Option<i32>,
+        #[arg(long)]
+        recovery_days: Option<i32>,
         #[arg(long)]
         tracking_days: Option<i32>,
         #[arg(long)]
@@ -1133,6 +1145,7 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                     retry_minutes,
                     max_retry_minutes,
                     expire_hours,
+                    recovery_days,
                     tracking_days,
                     reserve_mib,
                     storage_warning_percent,
@@ -1144,6 +1157,7 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                         retry_minutes: retry_minutes.unwrap_or(old.retry_minutes),
                         max_retry_minutes: max_retry_minutes.unwrap_or(old.max_retry_minutes),
                         expire_hours: expire_hours.unwrap_or(old.expire_hours),
+                        recovery_days: recovery_days.unwrap_or(old.recovery_days),
                         tracking_days: tracking_days.unwrap_or(old.tracking_days),
                         reserve_mib: reserve_mib.unwrap_or(old.reserve_mib),
                         storage_warning_percent: storage_warning_percent
@@ -1266,10 +1280,9 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
         }
         Command::Status | Command::Doctor => {
             let settings = app.settings().await?;
-            let pending: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='pending'")
-                    .fetch_one(&app.pool)
-                    .await?;
+            let pending: i64 = sqlx::query_scalar("SELECT active FROM spool_total")
+                .fetch_one(&app.pool)
+                .await?;
             let failed: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM queue WHERE status='failed'")
                     .fetch_one(&app.pool)
@@ -1596,9 +1609,10 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
         Command::Queue(command) => {
             let admin = administrator(&app).await?;
             match command {
-                QueueCommand::List => println!(
+                QueueCommand::Restore { id } => app.restore_queue(&admin, id).await?,
+                QueueCommand::List { view, offset } => println!(
                     "{}",
-                    serde_json::to_string_pretty(&app.queue(&admin).await?)?
+                    serde_json::to_string_pretty(&app.queue_page(&admin, &view, offset).await?)?
                 ),
                 QueueCommand::Retry { id } => {
                     app.retry_queue(&admin, id).await?;

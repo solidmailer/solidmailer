@@ -124,7 +124,7 @@ pub(crate) async fn finish(
     // Preserve each draft and require an explicit cancellation and reschedule.
     let held_schedules=sqlx::query("UPDATE scheduled_mail SET failure='Restored draft. Cancel and reschedule to send.' WHERE failure IS NULL")
         .execute(&mut *tx).await?.rows_affected();
-    let held_deliveries = sqlx::query("UPDATE queue SET recovery_hold=true,lease_until=NULL,lease_token=NULL WHERE status='pending' OR notification_pending")
+    let held_deliveries = sqlx::query("UPDATE queue SET recovery_hold=true,lease_until=NULL,lease_token=NULL WHERE status IN ('pending','local') OR notification_pending")
         .execute(&mut *tx).await?.rows_affected();
     sqlx::query("INSERT INTO audit_log(action,target) VALUES('backup.recovery',$1)")
         .bind(serde_json::json!({"accounts":accounts,"mailboxes":mailboxes,"uidValidity":uid_validity,"heldDeliveries":held_deliveries,"heldSchedules":held_schedules}).to_string())

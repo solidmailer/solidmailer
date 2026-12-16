@@ -72,6 +72,7 @@ pub(super) fn routes(state: HttpState) -> Router<HttpState> {
         )
         .route("/api/v1/queue", get(queue))
         .route("/api/v1/queue/{id}/retry", post(retry))
+        .route("/api/v1/queue/{id}/restore", post(restore))
         .route(
             "/api/v1/{*path}",
             any(|| async { ApiError(CoreError::NotFound.into()) }),
@@ -323,11 +324,15 @@ async fn index(Extension(client): Extension<Client>) -> Json<Value> {
 }
 
 async fn status(State(s): State<HttpState>) -> Output {
-    let row: Value = sqlx::query_scalar("SELECT jsonb_build_object(
+    let row: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
         'hostname',hostname,'version',$1::text,'tls_status',tls_status,
         'domains',(SELECT count(*) FROM domains),'mailboxes',(SELECT count(*) FROM users),
-        'queued',(SELECT count(*) FROM queue WHERE status='pending')) FROM settings WHERE singleton")
-        .bind(crate::VERSION).fetch_one(&s.app.pool).await?;
+        'queued',(SELECT active FROM spool_total)) FROM settings WHERE singleton",
+    )
+    .bind(crate::VERSION)
+    .fetch_one(&s.app.pool)
+    .await?;
     Ok(Json(row))
 }
 
@@ -378,7 +383,7 @@ async fn aliases(State(s): State<HttpState>, Query(page): Query<Page>) -> Output
     .await
 }
 async fn queue(State(s): State<HttpState>, Query(page): Query<Page>) -> Output {
-    page.list(&s,"SELECT jsonb_build_object('id',id,'from',envelope_from,'recipient',recipient,'status',status,
+    page.list(&s,"SELECT jsonb_build_object('id',id,'from',envelope_from,'recipient',recipient,'status',CASE WHEN expired THEN 'expired' WHEN status='local' THEN 'pending' ELSE status END,'recover_until',recover_until,'restored',restored,'retried',retried,
         'held',recovery_hold,'attempts',attempts,'next_attempt',next_attempt,'created_at',created_at)
         FROM queue ORDER BY created_at DESC,id LIMIT $1 OFFSET $2").await
 }
@@ -456,6 +461,14 @@ async fn remove_alias(
     Path(address): Path<String>,
 ) -> Done {
     s.app.remove_alias(&c.actor, &address).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn restore(
+    State(s): State<HttpState>,
+    Extension(c): Extension<Client>,
+    Path(id): Path<Uuid>,
+) -> Done {
+    s.app.restore_queue(&c.actor, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn retry(

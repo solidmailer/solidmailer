@@ -1,3 +1,4 @@
+mod availability;
 pub mod collation;
 pub mod content;
 pub mod filters;
@@ -5,6 +6,7 @@ pub mod http;
 pub mod locking;
 pub mod props;
 mod reports;
+pub(crate) mod scheduling;
 pub mod store;
 mod titlecase;
 mod transfer;

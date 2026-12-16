@@ -60,7 +60,7 @@ export function Backups({ notify }: { notify: Notify }) {
           </Notice>
         )}
         <a
-          href="https://github.com/solidmailer/solidmailer/blob/v0.2.4/docs/BACKUPS.md"
+          href="https://github.com/solidmailer/solidmailer/blob/v0.2.5/docs/BACKUPS.md"
           target="_blank"
           rel="noreferrer"
         >

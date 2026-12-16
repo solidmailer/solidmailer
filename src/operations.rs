@@ -70,9 +70,9 @@ impl App {
         let volumes = crate::volumes::status(&self.config, threshold);
         let data = rustix::fs::statvfs(&self.config.data_dir)?;
         let (ram, available) = memory().unwrap_or_default();
-        let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('database',pg_database_size(current_database()),'postgres',current_setting('server_version'),
+        let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('cleanup',(SELECT jsonb_build_object('count',count(*),'bytes',COALESCE(sum(bytes),0)) FROM reclaimable_blobs),'database',pg_database_size(current_database()),'postgres',current_setting('server_version'),
           'connections',(SELECT numbackends FROM pg_stat_database WHERE datname=current_database()),
-          'pending',(SELECT count(*) FROM queue WHERE status='pending'),'failed',(SELECT count(*) FROM queue WHERE status='failed' AND completed_at>now()-interval '24 hours'),
+          'pending',(SELECT active FROM spool_total),'failed',(SELECT count(*) FROM queue WHERE status='failed' AND completed_at>now()-interval '24 hours'),
           'quarantine',(SELECT count(*) FROM quarantine),'analyzed',analyzed_at,'heartbeat',heartbeat_at,'heartbeat_ok',heartbeat_ok,
           'rspamd',rspamd,'port',rspamd_port,'antivirus',antivirus,'reserve',reserve_mib) FROM operations,screening,traffic_policy")
             .fetch_one(&self.pool).await?;
@@ -140,6 +140,8 @@ impl App {
             ("memory_used_bytes", field(&s, "memory_used")),
             ("disk_free_bytes", field(&s, "disk_free")),
             ("database_bytes", field(&s, "database")),
+            ("cleanup_pending", field(&s["details"]["cleanup"], "count")),
+            ("cleanup_bytes", field(&s["details"]["cleanup"], "bytes")),
             ("queue_pending", field(&s["details"], "pending")),
             ("failed_24h", field(&s["details"], "failed")),
             ("quarantine_messages", field(&s["details"], "quarantine")),

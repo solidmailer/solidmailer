@@ -1,3 +1,7 @@
+#[path = "support/imap_scale.rs"]
+mod imap_scale;
+#[path = "support/meetings.rs"]
+mod meetings;
 use solidmailer::{
     auth,
     config::Config,
@@ -3738,8 +3742,37 @@ async fn native_protocols_work_with_independent_clients() {
     .unwrap();
     listeners.abort_all();
     while listeners.join_next().await.is_some() {}
+    if output.status.success() {
+        let db = &fixture.app.pool;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue WHERE status='local'")
+                .fetch_one(db)
+                .await
+                .unwrap(),
+            1
+        );
+        sqlx::query("UPDATE users SET quota_bytes=1000000 WHERE email='full@example.test'")
+            .execute(db)
+            .await
+            .unwrap();
+        let resolver = hickory_resolver::TokioResolver::builder_tokio()
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            solidmailer::delivery::attempt(&fixture.app, &resolver)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !solidmailer::delivery::attempt(&fixture.app, &resolver)
+                .await
+                .unwrap()
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM messages WHERE owner_id=(SELECT id FROM users WHERE email='full@example.test')").fetch_one(db).await.unwrap(),1);
+    }
     let last_thread_change: Option<String> = sqlx::query_scalar(
-        "SELECT operation FROM changes WHERE entity='Thread' ORDER BY seq DESC LIMIT 1",
+        "SELECT operation FROM changes WHERE entity='Thread' AND owner_id=(SELECT id FROM users WHERE email='admin@example.test') ORDER BY seq DESC LIMIT 1",
     )
     .fetch_optional(&fixture.app.pool)
     .await
