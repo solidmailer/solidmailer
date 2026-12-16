@@ -114,7 +114,16 @@ export async function personalTools(page, fixture, artifacts) {
     }
     await route.fallback();
   };
-  await page.route('**/jmap', holdDrafts);
+  // The list query runs exclusively. Pausing an earlier query would also
+  // block the draft save that must finish before the scheduling request.
+  await page.route(
+    '**/api/mail/scheduled',
+    async (route) => {
+      await page.route('**/jmap', holdDrafts);
+      await route.fallback();
+    },
+    { times: 1 },
+  );
   const draftRow = page.getByRole('button', { name: /Autosaved rich message/ });
   try {
     await button(dlg, 'Send message').click();
