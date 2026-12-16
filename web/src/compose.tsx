@@ -74,7 +74,7 @@ export function Compose({
   prefill?: Prefill;
   reply?: Email;
   initial?: Email;
-  close: () => void;
+  close: (draftChanged: boolean) => void;
   sent: (message: string) => void;
 }) {
   // Keep the editor's source snapshot throughout its lifetime.
@@ -345,7 +345,7 @@ export function Compose({
       dirty.current = false;
       if (!send) {
         sent('Draft saved.');
-        close();
+        close(true);
         return;
       }
       if (when || delay) {
@@ -356,7 +356,7 @@ export function Compose({
         });
         scheduled?.(schedule);
         sent(when ? 'Message scheduled.' : 'Message queued.');
-        close();
+        close(true);
         return;
       }
       const responses = await batch([
@@ -391,7 +391,7 @@ export function Compose({
         );
       }
       sent(message);
-      close();
+      close(true);
     } catch (reason) {
       if (auto) {
         setAutomatic(reason instanceof Error ? reason.message : 'Draft could not be saved.');
@@ -414,11 +414,12 @@ export function Compose({
       wide
       close={() => {
         if (
+          !saving.current &&
           !busy &&
           ((!to && !subject && !body && !attachments.length) ||
             window.confirm('Close this message? Unsaved edits will be discarded.'))
         )
-          close();
+          close(!!draft && draft !== initial?.id);
       }}
     >
       <form

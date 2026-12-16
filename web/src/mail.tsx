@@ -47,6 +47,7 @@ export function Mail({
   notify: (message: string, error?: boolean) => void;
 }) {
   const [epoch, setEpoch] = useState(0);
+  const [draftRevision, setDraftRevision] = useState(0);
   const refresh = () => setEpoch((value) => value + 1);
   const [folder, setFolder] = useState('');
   const [selected, setSelected] = useState('');
@@ -118,7 +119,7 @@ export function Mail({
       };
     },
     [user.id, active?.id, epoch, query, page, filters, threads],
-    [user.id, active?.id, query, page, filters, threads],
+    [user.id, active?.id, query, page, filters, threads, draftRevision],
   );
   const message = useLoad(
     async () => {
@@ -668,11 +669,19 @@ export function Mail({
           scheduled={undo}
           reply={compose !== 'new' && compose !== 'edit' ? message.data : undefined}
           initial={compose === 'edit' ? message.data : undefined}
-          close={() => setCompose(undefined)}
-          sent={(text) => {
-            notify(text);
+          close={(draftChanged) => {
+            setCompose(undefined);
+            if (!draftChanged) return;
+            // Each save replaces the draft with a new Email id. Do not retain
+            // the retired row or its reader while waiting for the new list.
+            if (compose === 'edit' || active?.role === 'drafts' || cross) {
+              setDraftRevision((value) => value + 1);
+              check([]);
+            }
+            if (compose === 'edit') setSelected('');
             refresh();
           }}
+          sent={notify}
         />
       )}
       {pending && (

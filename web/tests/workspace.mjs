@@ -103,9 +103,30 @@ export async function personalTools(page, fixture, artifacts) {
   await expect(dlg.locator('[contenteditable=true]')).toContainText('Saved with an inline logo');
   await expect(dlg.locator('[contenteditable=true] img')).toHaveCount(1);
   await field(dlg, 'Delivery time').selectOption('30');
-  await button(dlg, 'Send message').click();
-  await expect(button(page, 'Undo send')).toBeVisible();
-  await page.getByRole('button', { name: /Autosaved rich message/ }).click();
+  // A refresh may take longer than a click on the previous draft.
+  const resume = Promise.withResolvers();
+  let refreshing = false;
+  const holdDrafts = async (route) => {
+    const calls = route.request().postDataJSON()?.methodCalls || [];
+    if (calls.some(([method]) => method === 'Email/query')) {
+      refreshing = true;
+      await resume.promise;
+    }
+    await route.fallback();
+  };
+  await page.route('**/jmap', holdDrafts);
+  const draftRow = page.getByRole('button', { name: /Autosaved rich message/ });
+  try {
+    await button(dlg, 'Send message').click();
+    await expect(button(page, 'Undo send')).toBeVisible();
+    await expect.poll(() => refreshing).toBe(true);
+    await expect(draftRow).toHaveCount(0);
+    await expect(button(page, 'Edit draft')).toHaveCount(0);
+  } finally {
+    resume.resolve();
+    await page.unroute('**/jmap', holdDrafts);
+  }
+  await draftRow.click();
   await button(page, 'Edit draft').click();
   await expect(
     page.getByText('Cancel the scheduled send before editing this draft.', { exact: true }),

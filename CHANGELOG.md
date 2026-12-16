@@ -12,6 +12,8 @@
 - Keep a message restored by IMAP when an older POP3 session commits deletions.
   Synchronize thread deletions after IMAP expunge and folder changes after
   moving mail into a folder that already contains it.
+- Prevent webmail from reopening the old copy of a scheduled draft while a
+  slow folder refresh is pending.
 - Protect required mail folders and [restore missing roles](docs/MAILBOXES.md#required-folders)
   on upgrade. Existing folders and messages stay in place.
 - Preserve the last successful rollback target after a failed upgrade. Check
