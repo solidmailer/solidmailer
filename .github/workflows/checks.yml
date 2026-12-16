@@ -36,18 +36,8 @@ jobs:
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres:19.0
-        env:
-          POSTGRES_PASSWORD: solidmailer_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 12
     env:
-      SOLIDMAILER_TEST_DATABASE_URL: postgresql://postgres:solidmailer_test@127.0.0.1:5432/postgres
+      SOLIDMAILER_TEST_DATABASE_URL: postgresql://postgres:solidmailer_test@127.0.0.1:15432/postgres
       CARGO_BUILD_JOBS: 2
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.ci-browsers
     steps:
@@ -58,7 +48,7 @@ jobs:
         with:
           node-version: 26.15.0
           package-manager-cache: false
-      - name: Install build tools and PostgreSQL 19 client
+      - name: Install build tools and PostgreSQL 19
         run: |
           set -eu
           curl --fail --silent --show-error --proto '=https' --tlsv1.2 https://www.postgresql.org/media/keys/ACCC4CF8.asc --output "$RUNNER_TEMP/pgdg.asc"
@@ -68,7 +58,7 @@ jobs:
           deb [signed-by=/usr/share/keyrings/solidmailer-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main
           EOF
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev openssl clang cmake musl-tools shellcheck postgresql-client-19 python3-venv
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev openssl clang cmake musl-tools shellcheck postgresql-client-19 postgresql-19 python3-venv
           echo '/usr/lib/postgresql/19/bin' >> "$GITHUB_PATH"
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy,rust-docs
           npm install --global pnpm@12.29.0
@@ -92,6 +82,12 @@ jobs:
           shellcheck install_solidmailer.sh
           cargo clippy --locked --all-targets
           cargo test --locked --lib
+          # Use the same PostgreSQL packages as the Ubuntu installer. Keep
+          # this local-only test cluster independent of system databases.
+          pgdata=$(mktemp -d "$RUNNER_TEMP/solidmailer-pg.XXXXXXXX")
+          initdb -D "$pgdata" -U postgres --encoding=UTF8 --locale=C --auth-host=scram-sha-256 --auth-local=peer --pwfile=<(printf '%s\n' solidmailer_test)
+          trap 'pg_ctl -D "$pgdata" -m fast -w stop' EXIT
+          pg_ctl -D "$pgdata" -o "-p 15432 -h 127.0.0.1 -k $pgdata" -l "$RUNNER_TEMP/solidmailer-pg.log" -w start
           cargo test --locked --test core -- --ignored --test-threads=2 --skip root_cli_imports_certificates_as_the_service_data_owner
           sm_ci_executable=$(cargo test --locked --test core --no-run --message-format=json | python3 -c 'import json,sys; print(next(v["executable"] for line in sys.stdin if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("target",{}).get("name")=="core" and v.get("executable")))')
           sudo --preserve-env=SOLIDMAILER_TEST_DATABASE_URL,SOLIDMAILER_TEST_PYTHON,PLAYWRIGHT_BROWSERS_PATH "$sm_ci_executable" root_cli_imports_certificates_as_the_service_data_owner --ignored --test-threads=1
