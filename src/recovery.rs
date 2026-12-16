@@ -94,6 +94,8 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         .rows_affected();
     sqlx::raw_sql(
         "DELETE FROM console_sessions; DELETE FROM console_factors WHERE pending_until IS NOT NULL; DELETE FROM console_recovery; DELETE FROM browser_access_sessions;
+         DELETE FROM api_keys;
+         UPDATE api_access SET enabled=false,revision=gen_random_uuid();
          DELETE FROM mail_factors WHERE pending_until IS NOT NULL;
          UPDATE browser_access SET version=gen_random_uuid();
          UPDATE snapshot_jobs SET status='failed',finished_at=now(),message='Interrupted by recovery'

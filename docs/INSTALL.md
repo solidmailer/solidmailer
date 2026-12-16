@@ -14,12 +14,12 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-On v0.2.0, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+On v0.2.0 or v0.2.1, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
 database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.1/install.sh
-sudo sh install.sh --version 0.2.1
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.2/install.sh
+sudo sh install.sh --version 0.2.2
 ```
 
 Fresh installations include **Rspamd**. The installer uses your distribution's
@@ -29,7 +29,7 @@ The installer waits up to ten minutes for the first startup before creating the
 mail database. The web setup wizard enables scanning when you finish setup.
 
 For a smaller installation or if your repositories lack Rspamd, use
-`sudo sh install.sh --version 0.2.1 --without-rspamd` as the second command.
+`sudo sh install.sh --version 0.2.2 --without-rspamd` as the second command.
 This skips the scanner entirely and leaves built-in mail authentication enabled.
 See [mail filtering](OPERATIONS.md#incoming-mail).
 
@@ -71,6 +71,9 @@ on the VPS to retrieve it again before setup.
    configured hostnames, inbound TCP 80 and acceptance of the terms. No certificate contact
    address is required. Manual and deferred setup keep the temporary certificate
    until you install another one. Optionally enter an independent alert address.
+   Leave the [management API](API.md) off unless you need automation. You can
+   enable it and its optional Basic Auth here or later in **Admin → API**.
+   Create keys and configure allowed IPs and rate limits after setup.
 4. **Mail domain** — Finish with no mail domain, add a domain alone, or also
    create a mailbox with its own address and password. Each domain receives a
    DKIM key. By default the first mailbox receives `postmaster` and `abuse`.
@@ -139,6 +142,6 @@ It backs up the database and configuration before switching the installed binary
 Use `sudo solidmailer rollback` to return to the previous compatible binary.
 The CLI checks CPU architecture, signatures and database compatibility before
 switching versions. Rollback also requires a matching database generation.
-Updates from v0.2.0 preserve scanner settings and leave OS packages unchanged.
+Updates from v0.2.0 or v0.2.1 preserve scanner settings and leave OS packages unchanged.
 Generation 5 installations cannot switch to generation 6 through this command.
 Keep a private backup off the VPS. See [backup and recovery](BACKUPS.md).

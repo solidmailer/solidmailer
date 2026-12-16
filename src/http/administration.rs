@@ -121,6 +121,7 @@ pub(super) async fn record_request(
             | "/api/admin/recovery"
     );
     let skip = request.uri().path().starts_with("/api/admin/logs")
+        || request.uri().path().starts_with("/api/v1/admin/logs")
         || request.uri().path() == "/healthz"
         || matches!(
             request.uri().path(),
@@ -129,6 +130,10 @@ pub(super) async fn record_request(
     let response = next.run(request).await;
     if !skip {
         let status = response.status().as_u16();
+        let mut fields = json!({"method":method,"path":path,"status":status});
+        if let Some(id) = response.extensions().get::<super::v1::KeyId>() {
+            fields["api_key_id"] = json!(id.0);
+        }
         s.app.logging.record(
             if authentication {
                 "authentication"
@@ -143,7 +148,7 @@ pub(super) async fn record_request(
                 20
             },
             "HTTP request completed",
-            json!({"method":method,"path":path,"status":status}),
+            fields,
         );
     }
     response

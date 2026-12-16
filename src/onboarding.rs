@@ -142,6 +142,10 @@ impl App {
             Some(email)
         };
         let _slot = self.auth_slots.acquire().await?;
+        let api = match request.api {
+            Some(input) => Some(input.prepare().await?),
+            None => None,
+        };
         let webmail = match request.webmail {
             Some(input) => Some(input.prepare().await?),
             None => None,
@@ -200,6 +204,9 @@ impl App {
             )
             .await?;
             service_addresses(&mut tx, &domain, mid).await?;
+        }
+        if let Some(api) = api {
+            api.save(&mut tx, id).await?;
         }
         if let Some(webmail) = webmail {
             webmail.save(&mut tx, &hostname).await?;

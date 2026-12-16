@@ -1,6 +1,6 @@
 [package]
 name = "solidmailer"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.98"
 license = "AGPL-3.0-or-later"
@@ -31,6 +31,7 @@ http = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio", "service"] }
 idna = "1"
+ipnet = "2"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
 mail-auth = { version = "0.17.1", default-features = false, features = ["arc", "aws-lc-rs", "dns-hickory", "webpki-roots"] }
 mail-builder = "0.4"

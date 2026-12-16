@@ -1,0 +1,630 @@
+use super::{Fixture, http_request};
+use axum::{Router, http::HeaderMap};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use solidmailer::{
+    http::{HttpState, Transport, router},
+    tls::TlsManager,
+};
+use tower::ServiceExt;
+
+const SETTINGS: &str = "/api/admin/api-access";
+const KEYS: &str = "/api/admin/api-access/keys";
+const STATUS: &str = "/api/v1/status";
+const LOCAL: &str = "127.0.0.1:12345";
+
+async fn service(f: &Fixture) -> Router {
+    router(HttpState {
+        app: f.app.clone(),
+        tls: TlsManager::open(&f.app.config).await.unwrap(),
+    })
+}
+async fn call(
+    r: &Router,
+    method: &str,
+    path: &str,
+    key: &str,
+    data: Value,
+    expected: u16,
+) -> Value {
+    let (status, _, body) = http_request(r, method, path, Some(key), None, data, true).await;
+    assert_eq!(status, expected, "{method} {path}");
+    body
+}
+async fn read(r: &Router, path: &str, key: &str) -> Value {
+    call(r, "GET", path, key, Value::Null, 200).await
+}
+async fn configure(r: &Router, token: &str, ips: Value, rate: i32, basic: Value) -> Value {
+    let initial = read(r, SETTINGS, token).await;
+    let input = json!({"revision":initial["revision"],"enabled":true,"allowed_ips":ips,"requests_per_minute":rate,"basic":basic});
+    call(r, "PUT", SETTINGS, token, input.clone(), 204).await;
+    input
+}
+async fn status(
+    r: &Router,
+    key: &str,
+    basic: Option<&str>,
+    peer: &str,
+    host: &str,
+) -> (u16, HeaderMap) {
+    let mut request = axum::http::Request::builder()
+        .uri(STATUS)
+        .header("host", host)
+        .header("x-api-key", key)
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("forwarded", "for=127.0.0.1");
+    if let Some(value) = basic {
+        request = request.header("authorization", format!("Basic {}", STANDARD.encode(value)));
+    }
+    let req = request
+        .extension(Transport {
+            secure: true,
+            peer: peer.parse().unwrap(),
+            channel_binding: None,
+        })
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let reply = r.clone().oneshot(req).await.unwrap();
+    (reply.status().as_u16(), reply.headers().clone())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn off_by_default_then_provision_and_revoke() {
+    let f = Fixture::new().await;
+    let mailbox = f.admin().await;
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    let initial = read(&r, SETTINGS, &admin).await;
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["requests_per_minute"], 60);
+    for path in [
+        "/api/v1",
+        "/api/v1/",
+        STATUS,
+        "/api/v1/mailboxes",
+        "/api/v1/missing",
+    ] {
+        call(&r, "GET", path, &admin, Value::Null, 404).await;
+    }
+    call(&r, "POST", KEYS, &admin, json!({"name":"Disabled"}), 400).await;
+    let saved = configure(&r, &admin, json!([]), 60, Value::Null).await;
+    call(&r, "PUT", SETTINGS, &admin, saved, 409).await;
+    call(&r, "GET", STATUS, &admin, Value::Null, 401).await;
+    let mail_session = f.app.create_session(mailbox.id).await.unwrap();
+    call(&r, "GET", STATUS, &mail_session, Value::Null, 401).await;
+    let reader = call(&r, "POST", KEYS, &admin, json!({"name":"Inventory"}), 200).await;
+    let key = reader["key"].as_str().unwrap();
+    let details = read(&r, SETTINGS, &admin).await;
+    assert!(!details.to_string().contains(key));
+    assert_eq!(details["keys"][0]["scope"], "admin_read");
+    assert_eq!(
+        http_request(&r, "GET", STATUS, Some(key), None, Value::Null, false)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(read(&r, "/api/v1", key).await["scope"], "admin_read");
+    assert_eq!(read(&r, STATUS, key).await["mailboxes"], 1);
+    call(&r, "GET", SETTINGS, key, Value::Null, 403).await;
+    call(
+        &r,
+        "POST",
+        "/api/v1/domains",
+        key,
+        json!({"name":"second.test"}),
+        403,
+    )
+    .await;
+    let writer = call(
+        &r,
+        "POST",
+        KEYS,
+        &admin,
+        json!({"name":"Provisioning","scope":"admin_write"}),
+        200,
+    )
+    .await;
+    let write = writer["key"].as_str().unwrap();
+    call(
+        &r,
+        "POST",
+        "/api/v1/domains",
+        write,
+        json!({"name":"second.test"}),
+        201,
+    )
+    .await;
+    let list = read(&r, "/api/v1/domains?limit=1", key).await;
+    assert_eq!(list["next_offset"], 1);
+    assert!(!list.to_string().contains("private_key"));
+    let last = read(&r, "/api/v1/domains?limit=1&offset=1", key).await;
+    assert_eq!(last["items"][0]["name"], "second.test");
+    assert_eq!(last["next_offset"], Value::Null);
+    call(
+        &r,
+        "GET",
+        "/api/v1/mailboxes?limit=0",
+        key,
+        Value::Null,
+        400,
+    )
+    .await;
+    let new=call(&r,"POST","/api/v1/mailboxes",write,json!({"email":"new@second.test","password":"a fresh test password","display_name":"New","quota_bytes":1048576}),201).await;
+    assert_eq!(new["email"], "new@second.test");
+    assert!(new["id"].is_string());
+    let boxes = read(&r, "/api/v1/mailboxes", key).await;
+    assert_eq!(boxes["items"].as_array().unwrap().len(), 2);
+    assert!(!boxes.to_string().contains("password"));
+    let addr = "info@second.test";
+    let path = "/api/v1/aliases/info%40second.test";
+    call(
+        &r,
+        "POST",
+        "/api/v1/aliases",
+        write,
+        json!({"address":addr,"owner_id":new["id"],"send_as":false}),
+        201,
+    )
+    .await;
+    let aliases = read(&r, "/api/v1/aliases", key).await;
+    assert!(
+        aliases["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["address"] == addr && a["send_as"] == false)
+    );
+    call(
+        &r,
+        "PUT",
+        path,
+        write,
+        json!({"owner_id":new["id"],"send_as":true}),
+        204,
+    )
+    .await;
+    call(&r, "DELETE", path, key, Value::Null, 403).await;
+    call(&r, "DELETE", path, write, Value::Null, 204).await;
+    assert!(f.app.resolve_recipient(addr).await.unwrap().is_none());
+    assert_eq!(read(&r, "/api/v1/queue", key).await["items"], json!([]));
+    let retry = format!("/api/v1/queue/{}/retry", uuid::Uuid::new_v4());
+    call(&r, "POST", &retry, key, Value::Null, 403).await;
+    call(&r, "POST", &retry, write, Value::Null, 409).await;
+    f.app.deliver(
+        &mailbox.email,
+        &["queued@outside.test".into()],
+        b"From: admin@example.test\r\nTo: queued@outside.test\r\nSubject: API queue\r\n\r\nMail body.\r\n".to_vec(),
+        Some(&mailbox),
+    ).await.unwrap();
+    let queue = read(&r, "/api/v1/queue", key).await;
+    let item = &queue["items"][0];
+    assert_eq!(item["recipient"], "queued@outside.test");
+    assert!(!item.to_string().contains("Mail body"));
+    let retry = format!("/api/v1/queue/{}/retry", item["id"].as_str().unwrap());
+    call(&r, "POST", &retry, write, Value::Null, 204).await;
+    let malformed=call(&r,"POST","/api/v1/mailboxes",write,json!({"email":"new@second.test","password":"one-time test password","quota_bytes":"invalid-value"}),422).await;
+    assert_eq!(malformed["error"], "invalid_request");
+    assert!(!malformed.to_string().contains("invalid-value"));
+    call(
+        &r,
+        "DELETE",
+        &format!("{KEYS}/{}", reader["id"].as_str().unwrap()),
+        &admin,
+        Value::Null,
+        204,
+    )
+    .await;
+    call(&r, "GET", STATUS, key, Value::Null, 401).await;
+    assert_eq!(read(&r, STATUS, write).await["mailboxes"], 2);
+    f.second_operator().await;
+    f.app
+        .set_admin_active_locally("operator", false)
+        .await
+        .unwrap();
+    f.app
+        .set_admin_active_locally("operator", true)
+        .await
+        .unwrap();
+    call(&r, "GET", STATUS, write, Value::Null, 401).await;
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn access_policy_is_independent_and_applies_to_the_direct_peer() {
+    let f = Fixture::new().await;
+    let mailbox = f.admin().await;
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    let operator = f.operator().await;
+    f.app
+        .set_delegate(&operator, "example.test", mailbox.id, true)
+        .await
+        .unwrap();
+    let delegate = f
+        .app
+        .console_login(
+            &mailbox.email,
+            Fixture::setup().mailbox_password,
+            "",
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+    call(&r, "GET", SETTINGS, &delegate, Value::Null, 403).await;
+    call(
+        &r,
+        "POST",
+        KEYS,
+        &delegate,
+        json!({"name":"Delegated"}),
+        403,
+    )
+    .await;
+    let current = read(&r, SETTINGS, &admin).await;
+    for (ips, rate, basic) in [
+        (json!(["bad"]), 1, Value::Null),
+        (json!([]), 0, Value::Null),
+        (json!([]), 6001, Value::Null),
+        (json!([]), 60, json!({"username":"ops"})),
+    ] {
+        call(&r,"PUT",SETTINGS,&admin,json!({"enabled":true,"revision":current["revision"],"allowed_ips":ips,"requests_per_minute":rate,"basic":basic}),400).await;
+    }
+    let ips = json!(["127.0.0.1", "2001:db8:1::/48"]);
+    configure(
+        &r,
+        &admin,
+        ips.clone(),
+        3,
+        json!({"username":"ops","password":"test basic password"}),
+    )
+    .await;
+    let created = call(&r, "POST", KEYS, &admin, json!({"name":"Metrics"}), 200).await;
+    let key = created["key"].as_str().unwrap();
+    let host = "mail.example.test";
+    let credentials = Some("ops:test basic password");
+    assert_eq!(
+        status(&r, key, credentials, "192.0.2.1:25", host).await.0,
+        403
+    );
+    let (code, headers) = status(&r, key, None, LOCAL, host).await;
+    assert_eq!(code, 401);
+    assert!(
+        headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .starts_with("Basic ")
+    );
+    assert_eq!(
+        status(&r, key, Some("ops:incorrect"), LOCAL, host).await.0,
+        401
+    );
+    assert_eq!(status(&r, key, credentials, LOCAL, host).await.0, 200);
+    let (code, headers) = status(&r, key, credentials, LOCAL, host).await;
+    assert_eq!(code, 429);
+    assert!(
+        headers["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        status(&r, key, credentials, "[2001:db8:1::1]:25", host)
+            .await
+            .0,
+        200
+    );
+    let current = read(&r, SETTINGS, &admin).await;
+    assert!(!current.to_string().contains("password"));
+    assert_eq!(current["basic_username"], "ops");
+    configure(&r, &admin, ips, 10, json!({"username":"ops"})).await;
+    assert_eq!(status(&r, key, credentials, LOCAL, host).await.0, 200);
+    configure(&r, &admin, json!([]), 10, Value::Null).await;
+    assert_eq!(status(&r, key, None, LOCAL, host).await.0, 200);
+    sqlx::query("UPDATE settings SET webmail_hostname='web.example.test',admin_hostname='admin.example.test'").execute(&f.app.pool).await.unwrap();
+    assert_eq!(status(&r, key, None, LOCAL, host).await.0, 404);
+    assert_eq!(
+        status(&r, key, None, LOCAL, "web.example.test").await.0,
+        404
+    );
+    assert_eq!(
+        status(&r, key, None, LOCAL, "admin.example.test").await.0,
+        200
+    );
+    sqlx::query("UPDATE settings SET admin_on_https=false")
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&r, key, None, LOCAL, "admin.example.test").await.0,
+        404
+    );
+    f.close().await;
+}
+
+async fn grant(r: &Router, admin: &str, scope: &str, mailbox: Option<&str>) -> String {
+    let name = format!("{scope} {}", mailbox.unwrap_or("global"));
+    let data = json!({"name":name,"scope":scope,"mailbox":mailbox});
+    call(r, "POST", KEYS, admin, data, 200).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn download(r: &Router, key: &str, path: &str) -> Vec<u8> {
+    let request = axum::http::Request::builder()
+        .uri(path)
+        .header("host", "mail.example.test")
+        .header("x-api-key", key)
+        .extension(Transport {
+            secure: true,
+            peer: LOCAL.parse().unwrap(),
+            channel_binding: None,
+        })
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = r.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-disposition"], "attachment");
+    axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn send_receive_and_webmail_are_bound_to_one_mailbox() {
+    let f = Fixture::new().await;
+    let sender = f.admin().await;
+    let recipient = f
+        .app
+        .create_user(
+            &f.operator().await,
+            "reader@example.test",
+            "Reader",
+            "inbox test password".into(),
+            "user",
+            10485760,
+        )
+        .await
+        .unwrap();
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    configure(&r, &admin, json!([]), 100, Value::Null).await;
+    for invalid in [
+        json!({"name":"inactive","scope":"mail_read","mailbox":"unknown@example.test"}),
+        json!({"name":"unbound","scope":"mail_send"}),
+        json!({"name":"wrong","scope":"admin_write","mailbox":sender.email}),
+    ] {
+        call(&r, "POST", KEYS, &admin, invalid, 400).await;
+    }
+    let manage = grant(&r, &admin, "admin_write", None).await;
+    let send = grant(&r, &admin, "mail_send", Some(&sender.email)).await;
+    let receive = grant(&r, &admin, "mail_read", Some(&recipient.email)).await;
+    let both = grant(&r, &admin, "mail_read_send", Some(&sender.email)).await;
+    let webmail = grant(&r, &admin, "webmail", Some(&recipient.email)).await;
+    let inbox = "/api/v1/messages";
+    let out = "/api/v1/messages/send";
+    let mail = json!({"to":[recipient.email],"subject":"API delivery ✓","text":"Local message body.",
+            "html":"<p>Local message body.</p>","bcc":["hidden@outside.test"],
+            "attachments":[{"name":"note.txt","content_type":"text/plain","content_base64":STANDARD.encode("Attached from v1")}]});
+    for key in [&manage, &send] {
+        call(&r, "GET", inbox, key, Value::Null, 403).await;
+    }
+    for key in [&manage, &receive] {
+        call(&r, "POST", out, key, mail.clone(), 403).await;
+    }
+    call(&r, "GET", "/api/v1/admin/users", &webmail, Value::Null, 403).await;
+    call(&r, "GET", "/api/v1/mail/me", &both, Value::Null, 403).await;
+    call(&r, "GET", "/api/v1/mail/me", &manage, Value::Null, 403).await;
+    let mut invalid = mail.clone();
+    invalid["from"] = json!(recipient.email);
+    call(&r, "POST", out, &send, invalid, 403).await;
+    let mut bad = mail.clone();
+    bad["subject"] = json!("Invalid\r\nHeader: content");
+    call(&r, "POST", out, &send, bad, 400).await;
+    assert_eq!(read(&r, inbox, &receive).await["items"], json!([]));
+    let accepted = call(&r, "POST", out, &send, mail, 202).await;
+    assert_eq!(accepted["accepted"], 2);
+    assert_eq!(accepted["queued"], 1);
+    let list = read(&r, inbox, &receive).await;
+    let first = &list["items"][0];
+    assert_eq!(first["subject"], "API delivery ✓");
+    assert_eq!(first["has_attachments"], true);
+    let path = format!("{inbox}/{}", first["id"].as_str().unwrap());
+    let body = read(&r, &path, &receive).await;
+    assert_eq!(body["message_id"], accepted["message_id"]);
+    assert!(
+        body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Local message body.")
+    );
+    assert!(
+        body["html"]
+            .as_str()
+            .unwrap()
+            .contains("<p>Local message body.</p>")
+    );
+    assert_eq!(body["attachments"][0]["name"], "note.txt");
+    assert_eq!(
+        download(&r, &receive, &format!("{path}/attachments/0")).await,
+        b"Attached from v1"
+    );
+    let raw = String::from_utf8(download(&r, &receive, &format!("{path}/raw")).await).unwrap();
+    assert!(raw.contains("DKIM-Signature:"));
+    assert!(!raw.contains("hidden@outside.test"));
+    call(&r, "GET", &path, &both, Value::Null, 404).await;
+    call(
+        &r,
+        "GET",
+        &format!("{path}/attachments/0"),
+        &both,
+        Value::Null,
+        404,
+    )
+    .await;
+    let sent = read(&r, "/api/v1/messages?folder=Sent", &both).await;
+    assert_eq!(sent["items"][0]["message_id"], accepted["message_id"]);
+    let next = format!(
+        "{inbox}?after_uid={}&uid_validity={}",
+        list["next_uid"], list["uid_validity"]
+    );
+    assert_eq!(read(&r, &next, &receive).await["items"], json!([]));
+    call(
+        &r,
+        "GET",
+        "/api/v1/messages?uid_validity=0",
+        &receive,
+        Value::Null,
+        409,
+    )
+    .await;
+    call(
+        &r,
+        "POST",
+        out,
+        &both,
+        json!({"to":[recipient.email],"subject":"Next delivery","text":"Next"}),
+        202,
+    )
+    .await;
+    assert_eq!(
+        read(&r, &next, &receive).await["items"][0]["subject"],
+        "Next delivery"
+    );
+    let flags = json!({"folder_id":list["folder_id"],"operation":"add","flags":["\\Seen"]});
+    call(
+        &r,
+        "PUT",
+        &format!("{path}/flags"),
+        &receive,
+        flags.clone(),
+        403,
+    )
+    .await;
+    call(&r, "PUT", &format!("{path}/flags"), &webmail, flags, 200).await;
+    let folder = call(
+        &r,
+        "POST",
+        "/api/v1/folders",
+        &webmail,
+        json!({"name":"Processed"}),
+        201,
+    )
+    .await;
+    let dest = json!({"from_folder":list["folder_id"],"to_folder":folder["id"]});
+    call(&r, "POST", &format!("{path}/move"), &webmail, dest, 204).await;
+    let moved = read(&r, "/api/v1/messages?folder=Processed", &receive).await;
+    assert_eq!(moved["items"][0]["id"], first["id"]);
+    assert!(
+        moved["items"][0]["flags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("\\Seen"))
+    );
+    let me = read(&r, "/api/v1/mail/me", &webmail).await;
+    assert_eq!(me["email"], recipient.email);
+    for route in [
+        "templates",
+        "scheduled",
+        "spam",
+        "rules",
+        "resources?path=files",
+        "resources?path=calendars/default",
+        "resources?path=addressbooks/default",
+    ] {
+        read(&r, &format!("/api/v1/mail/{route}"), &webmail).await;
+    }
+    let jmap = json!({"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
+        "methodCalls":[["Mailbox/get",{"accountId":me["id"]},"m"]]});
+    let result = call(&r, "POST", "/api/v1/mail/jmap", &webmail, jmap.clone(), 200).await;
+    assert_eq!(result["methodResponses"][0][0], "Mailbox/get");
+    call(&r, "POST", "/api/v1/mail/jmap", &receive, jmap, 403).await;
+    f.app
+        .rename_account(
+            &f.operator().await,
+            recipient.id,
+            "renamed@example.test",
+            false,
+        )
+        .await
+        .unwrap();
+    call(&r, "GET", inbox, &receive, Value::Null, 401).await;
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
+    let f = Fixture::new().await;
+    f.admin().await;
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    configure(&r, &admin, json!([]), 60, Value::Null).await;
+    let reader = grant(&r, &admin, "admin_read", None).await;
+    let writer = grant(&r, &admin, "admin_write", None).await;
+    for resource in [
+        "overview",
+        "me",
+        "administrators",
+        "domains",
+        "aliases",
+        "users",
+        "queue",
+        "protocols",
+        "webmail",
+        "dns-identity",
+        "integrations/cloudflare",
+        "hosts",
+        "certificates",
+        "migrations",
+        "backups",
+        "logs/settings",
+        "traffic",
+        "traffic/stats",
+        "spam",
+        "transport",
+        "notifications",
+        "forwarders",
+    ] {
+        let path = format!("/api/v1/admin/{resource}");
+        read(&r, &path, &reader).await;
+    }
+    for resource in [
+        "api-access",
+        "management-access",
+        "login",
+        "factor",
+        "recovery",
+    ] {
+        call(
+            &r,
+            "GET",
+            &format!("/api/v1/admin/{resource}"),
+            &writer,
+            Value::Null,
+            404,
+        )
+        .await;
+    }
+    let routing = "/api/v1/admin/domains/example.test/routing";
+    let input = json!({"plus_addressing":false,"catch_all":null});
+    call(&r, "PUT", routing, &reader, input.clone(), 403).await;
+    call(&r, "PUT", routing, &writer, input, 204).await;
+    assert_eq!(
+        read(&r, "/api/admin/domains", &admin).await[0]["plus_addressing"],
+        false
+    );
+    assert_eq!(
+        read(&r, "/api/v1/admin/domains", &reader).await[0]["plus_addressing"],
+        false
+    );
+    f.close().await;
+}

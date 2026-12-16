@@ -30,6 +30,9 @@ mod traffic;
 #[path = "support/transport.rs"]
 mod transport;
 
+#[path = "support/api_v1.rs"]
+mod api_v1;
+
 #[path = "support/console.rs"]
 mod console;
 
@@ -204,6 +207,7 @@ impl Fixture {
     fn setup() -> Setup {
         Setup {
             webmail: None,
+            api: None,
             hostname: "mail.example.test".into(),
             domain: "example.test".into(),
             admin_username: "operator".into(),
@@ -4336,6 +4340,16 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
     assert_eq!(source_uid, target_uid);
     sqlx::query("INSERT INTO scheduled_mail(id,owner_id,message_id,blob,identity_id,due,retry_at) SELECT gen_random_uuid(),owner_id,id,blob_id,'draft-test',now(),now() FROM messages WHERE id=$1")
         .bind(id).execute(&fixture.app.pool).await.unwrap();
+    sqlx::query("UPDATE api_access SET enabled=true")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO api_keys(admin_id,name,secret_hash) VALUES($1,'Recovery test',$2)")
+        .bind(fixture.operator().await.id)
+        .bind(auth::digest(&auth::token()))
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
     let browser_session = fixture.app.create_session(admin.id).await.unwrap();
     let pending = Uuid::new_v4();
     let failed = Uuid::new_v4();
@@ -4561,6 +4575,14 @@ async fn backup_contains_restorable_mail_configuration_and_tls_material() {
         validity_floor + report["mailboxes"].as_u64().unwrap() as u32
     );
     let restored_app = App::open(restored_config.clone()).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT enabled AND NOT EXISTS(SELECT 1 FROM api_keys) FROM api_access"
+        )
+        .fetch_one(&restored_app.pool)
+        .await
+        .unwrap()
+    );
     assert!(!restored_app.deliver_due().await.unwrap());
     let recovered_user = solidmailer::db::user(&restored_app.pool, admin.id)
         .await

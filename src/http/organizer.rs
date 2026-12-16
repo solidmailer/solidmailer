@@ -10,22 +10,22 @@ use axum::extract::Query;
 
 pub(super) fn routes(max: usize) -> Router<HttpState> {
     Router::new()
-        .route("/api/mail/drafts/{id}", delete(retire))
-        .route("/api/mail/scheduled", get(outbox).post(schedule))
-        .route("/api/mail/scheduled/{id}", delete(cancel))
-        .route("/api/mail/templates", get(templates).post(template))
-        .route("/api/mail/templates/{id}", delete(remove))
-        .route("/api/mail/rules", get(rules).put(save_rules))
+        .route("/mail/drafts/{id}", delete(retire))
+        .route("/mail/scheduled", get(outbox).post(schedule))
+        .route("/mail/scheduled/{id}", delete(cancel))
+        .route("/mail/templates", get(templates).post(template))
+        .route("/mail/templates/{id}", delete(remove))
+        .route("/mail/rules", get(rules).put(save_rules))
         .layer(DefaultBodyLimit::max(300 * 1024))
         .route(
-            "/api/mail/resources",
+            "/mail/resources",
             get(list)
                 .post(folder)
                 .delete(trash)
                 .put(save)
                 .layer(DefaultBodyLimit::max(max)),
         )
-        .route("/api/mail/resource", get(download))
+        .route("/mail/resource", get(download))
 }
 async fn outbox(State(s): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {
     Ok(Json(s.app.scheduled_emails(&actor.user).await?))

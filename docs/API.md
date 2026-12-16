@@ -1,0 +1,301 @@
+# solidMailer API v1
+
+Use `/api/v1` to administer the server or work with an individual mailbox.
+The API starts **off** on fresh installations and upgrades.
+Webmail, the administration panel, the CLI and mail clients work independently.
+
+## Enable access
+
+1. In the setup wizard, open **Security** and check **Enable API access**, or sign in as a server administrator and open **Admin → API**.
+2. In **Admin → API**, choose the allowed IPs, requests per minute and optional
+   Basic Auth. Click **Save API settings**. Changes take effect without a restart.
+3. Click **Create key** and choose the narrowest permissions that fit the
+   integration. For mailbox permissions enter its primary email address.
+   Click **Generate key** and copy the key now. Only its hash is stored.
+
+| Permission | Access |
+| --- | --- |
+| Administration · Read only | Default. Server inventory, settings, monitoring and logs across domains. |
+| Administration · Read and write | Also permits server configuration, provisioning, mailbox administration and routing changes. |
+| Mailbox · Receive only | List folders, poll messages and download bodies and attachments. |
+| Mailbox · Send only | Send messages as one mailbox or one of its authorized sending aliases. |
+| Mailbox · Send and receive | Both message permissions. |
+| Mailbox · Full webmail | Also edit messages, folders, drafts, filters, contacts, calendars and files, and use JMAP. |
+
+Use separate keys for administration and message access. A mailbox key is
+bound to one account. Changing its primary address, suspending the mailbox
+or deleting it revokes that key.
+
+The page shows the base URL for the current host. Use HTTPS with a matching
+certificate. Administration normally runs on 443 and 8443. A separate admin
+hostname or disabling public administration also restricts where v1 is
+available on 443. The management listener on 8443 stays available. A dedicated
+webmail hostname never serves v1. No extra port or DNS record is required.
+
+## Make a request
+
+Send the key in `X-API-Key`. In Bash, this example prompts once and passes the
+header to curl through standard input. Change the hostname to your server.
+
+```sh
+base=https://mail.example.com:8443/api/v1
+read -rs -p 'API key: ' api_key
+printf '\n'
+printf 'X-API-Key: %s\n' "$api_key" | curl -fsS --header @- "$base/"
+```
+
+If **Also require Basic Auth** is on, send the same header and add the API
+username. Curl will prompt for the API password.
+
+```sh
+printf 'X-API-Key: %s\n' "$api_key" | curl -fsS --user automation --header @- "$base/"
+```
+
+Without Basic Auth you may instead send `Authorization: Bearer <key>`.
+Use one key header per request. Keys in the URL, browser cookies, panel
+passwords and mailbox credentials do not authenticate v1 requests. Run
+`unset api_key` when you finish the examples.
+
+## Access controls
+
+| Control | Behavior |
+| --- | --- |
+| API key | Required. Each key belongs to a server administrator and grants only its selected permissions. Use a separate name per integration, up to 100 keys per server. |
+| Basic Auth | Optional second credential, shared across API clients. Use a separate username and a password of 12 to 1024 bytes. Leave the password blank when editing to keep it. Turning off Basic Auth removes the password. |
+| Allowed IPs | Empty allows any source to try authentication. Otherwise list up to 128 IPv4 or IPv6 addresses or networks, one per line or separated by commas. Examples include `192.0.2.10` and `2001:db8::/48`. |
+| Rate | Defaults to 60 requests per minute per IP. Choose 1 to 6000. Each IP gets a 60-second window starting at its first request, shared by all keys and listeners in one server process. Failed authentication counts. Windows reset on policy changes and service restart. |
+
+IP checks use the direct TCP peer. Behind a reverse proxy the proxy address
+counts for both controls. Forwarded headers do not change this. Apply any
+per-client limits at the proxy in that configuration.
+
+**Revoke** permanently removes one key. To rotate a key, create a replacement,
+switch the integration, then revoke the old key. Disabling the API pauses all
+keys and retains settings. Suspending a server administrator revokes their
+keys. Completing an offline database restore disables the API and clears keys.
+Domain administrators cannot manage API access.
+
+## Server inventory
+
+All paths below are relative to `/api/v1`. Use JSON with
+`Content-Type: application/json` except where file bytes are specified.
+Start with `GET /api/v1` using any key to see its `scope`, `mailbox` and
+`resources`. The following inventory and provisioning operations use
+administration keys and accept bodies up to 16 KiB.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /` | API version, scope, mailbox and available resources. The base path with no trailing slash also works. |
+| `GET /status` | Hostname, server version, TLS status and counts of domains, mailboxes and pending queue items. |
+| `GET /domains` | Names, active flags, plus addressing, DKIM selectors and public keys. |
+| `GET /mailboxes` | Mailbox IDs, email addresses, display names, active flags, quotas and used bytes. |
+| `GET /aliases` | Addresses, owner IDs, receive and send permissions, and expiry times. |
+| `GET /queue` | Delivery IDs, envelope senders, recipients, status, holds, attempts and timestamps, newest first. |
+
+List endpoints accept `limit` (default 100, range 1–500) and `offset`
+(default 0). For example, `GET /mailboxes?limit=1` can return
+
+```json
+{
+  "items": [
+    {
+      "id": "41e5df9a-12f7-496d-aa70-071f2c5c6e2b",
+      "email": "sam@example.com",
+      "display_name": "Sam",
+      "active": true,
+      "quota_bytes": 1073741824,
+      "used_bytes": 0
+    }
+  ],
+  "next_offset": 1
+}
+```
+
+Use `next_offset` as the next request's `offset` until it is `null`. Each page
+reads current data, so changes between requests may affect the results.
+
+### Write access
+
+Choose **Administration · Read and write** only for integrations that need
+these actions. Changes use the same Rust operations as the administration panel.
+
+| Method and path | Body | Success |
+| --- | --- | --- |
+| `POST /domains` | `name` and optional `deliver_to` mailbox UUID for service addresses. Otherwise the first mailbox receives them. | 201 |
+| `POST /mailboxes` | `email`, `password` (12–1024 bytes), `quota_bytes` (positive integer) and optional `display_name`. | 201 with `id` and `email` |
+| `POST /aliases` | `address` and the alias fields below. | 201 |
+| `PUT /aliases/{address}` | Replace the alias fields below. URL-encode the address. | 204 |
+| `DELETE /aliases/{address}` | No body. Removes a local alias. | 204 |
+| `POST /queue/{id}/retry` | No body. Requests another attempt for an eligible queue item. This also releases a recovery hold. | 204 |
+
+Example body for `POST /aliases` using a mailbox ID from `GET /mailboxes`
+
+```json
+{
+  "address": "sales@example.com",
+  "owner_id": "41e5df9a-12f7-496d-aa70-071f2c5c6e2b",
+  "receive": true,
+  "send_as": false,
+  "expires_at": null
+}
+```
+
+`owner_id` is required. `receive` and `send_as` both default to true.
+`expires_at` is an optional RFC 3339 timestamp. Omit it or use `null` for no
+expiry. Use the same fields without `address` for PUT.
+
+## Send a message
+
+Use a **Send only**, **Send and receive** or **Full webmail** key. The server
+uses the key's mailbox as the sender. To send from an authorized alias, set
+`from` to that address. The request uses the normal delivery path with sender
+checks, DKIM signing, delivery limits, local delivery and the outbound queue.
+A copy is saved in Sent.
+
+With `base` and `api_key` set as above, substitute a real recipient and run
+
+```sh
+printf 'X-API-Key: %s\n' "$api_key" | curl -fsS --header @- \
+  --json '{"to":["sam@example.com"],"subject":"Hello","text":"First API message."}' \
+  "$base/messages/send"
+```
+
+`POST /messages/send` accepts a JSON object. Add `--user automation` to the
+curl commands if Basic Auth is enabled, using your configured API username.
+
+| Field | Format |
+| --- | --- |
+| `to` | Required array of email addresses. |
+| `cc`, `bcc` | Optional arrays. Up to 100 recipients in total. Bcc is used only for delivery. |
+| `from`, `reply_to` | Optional email addresses, without display names. |
+| `subject` | Required string, up to 998 bytes without line breaks. |
+| `text`, `html` | Include at least one nonempty body. Send both for a multipart alternative. |
+| `attachments` | Optional array of up to 32 objects with `name`, `content_type` and `content_base64`. |
+
+For example, one attachment can be represented as
+
+```json
+{"name":"note.txt","content_type":"text/plain","content_base64":"SGVsbG8K"}
+```
+
+The JSON request is limited to 8 MiB or the server's lower JSON budget.
+The encoded MIME message must also fit the server message size limit.
+HTTP 202 returns the generated `message_id`, the number of unique recipients
+in `accepted` and the number of queued jobs in `queued`. A remote server may
+still defer or reject a delivery. Repeating the POST sends another message.
+
+## Receive messages
+
+Incoming messages arrive over SMTP. Use a **Receive only**, **Send and
+receive** or **Full webmail** key to poll the same folders as the mail client.
+Reading through these endpoints leaves flags unchanged.
+
+```sh
+printf 'X-API-Key: %s\n' "$api_key" | curl -fsS --header @- \
+  "$base/messages?folder=INBOX&after_uid=0&limit=50"
+```
+
+1. Read `items` in ascending UID order. Each summary has an `id`, `uid`,
+   `message_id`, sender, subject, preview, size, flags and receipt time.
+2. Use the UUID in `id` with `GET /messages/{id}` for the decoded message.
+   The Internet header value in `message_id` is a separate identifier.
+3. After successful processing, save `next_uid` and `uid_validity` per folder.
+   Send the saved values as `after_uid` and `uid_validity` on the next poll.
+   If `more` is true, fetch the next page immediately. Otherwise wait for new
+   mail. On HTTP 409, rescan that folder from zero with no validity value.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /folders` | Folder names, UUIDs, roles, UID information and counts in `items`. |
+| `GET /messages` | Defaults to INBOX, `after_uid=0` and `limit=50`. Use a URL-encoded folder name and a limit of 1–100. |
+| `GET /messages/{id}` | Address lists, subject, message ID, first text and HTML bodies and attachment metadata. Each body is capped at 1 MiB. Check `truncated`. Treat incoming HTML as untrusted. |
+| `GET /messages/{id}/raw` | Original RFC 822 message as an attachment, including all MIME parts. |
+| `GET /messages/{id}/attachments/{index}` | Decoded bytes for the zero-based `index` returned in `attachments`. |
+
+## Full webmail
+
+A **Full webmail** key also allows edits to its one mailbox. The following
+routes share the panel's stores, so mail, events, contacts and files stay in
+sync with connected clients.
+
+| Method and path | Use |
+| --- | --- |
+| `GET /mail/me`, `PUT /mail/sender` | Read the account ID and profile. Set the default sender with `{"address":"sam@example.com"}`. |
+| `POST /folders`, `PUT /folders/{id}`, `DELETE /folders/{id}` | Create or rename with `{"name":"Processed"}`, or delete a folder. |
+| `PUT /messages/{id}/flags` | Send `folder_id`, `operation` (`add`, `remove` or `replace`) and `flags`, for example `["\\Seen"]`. |
+| `POST /messages/{id}/move` | Send `from_folder` and `to_folder` UUIDs. Use the Trash folder for recoverable deletion. |
+| `GET /mail/templates`, `POST /mail/templates`, `DELETE /mail/templates/{id}` | List, save with `name`, `subject`, `body` and `html`, or remove a template. |
+| `GET /mail/rules`, `PUT /mail/rules` | Personal filters, Sieve and vacation settings. |
+| `GET /mail/spam`, `PUT /mail/spam`, `POST /mail/spam/{id}` | Spam preferences and reporting with `{"spam":true}`. |
+| `GET /mail/scheduled`, `POST /mail/scheduled`, `DELETE /mail/scheduled/{id}` | List, schedule a saved draft using `email_id`, `identity_id` and `send_at` or `delay_seconds`, or cancel. |
+| `DELETE /mail/drafts/{id}` | Retire a draft. |
+| `GET /mail/resources?path=files` | List a file directory. Use `addressbooks/default` or `calendars/default` for contacts and events. When `more` is true use the last path as `before`. |
+| `GET /mail/resource?path=files/note.txt` | Download a resource. |
+| `POST /mail/resources?path=files/reports` | Create a file directory. |
+| `PUT /mail/resources?path=files/note.txt`, `DELETE /mail/resources?path=files/note.txt` | Send file bytes, vCard or iCalendar for PUT. Include `etag` in the query when replacing or deleting an existing resource. |
+| `POST /mail/import/contacts`, `POST /mail/import/calendar` | Import a vCard or iCalendar file as the request body. |
+
+For searches, threads, identities, drafts, bulk changes and submissions,
+send JMAP method calls to `POST /mail/jmap`. Substitute the `id` from
+`GET /mail/me` for `ACCOUNT_UUID`.
+
+```json
+{
+  "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+  "methodCalls": [["Mailbox/get", {"accountId": "ACCOUNT_UUID"}, "folders"]]
+}
+```
+
+Upload bytes to `POST /mail/jmap/upload/{account}` and download with
+`GET /mail/jmap/download/{account}/{blob}/{name}`. These versioned routes
+use the API key and API limits. Native `/jmap` uses normal client credentials.
+
+## Administration panel routes
+
+The versioned `/admin` routes below use the same request and response fields
+as the administration panel. Use an **Administration** key. Read-only keys
+can use GET and HEAD. Write access applies across **all** domains. These
+routes keep the panel's response shapes, separate from the paginated
+inventory endpoints above.
+
+| Area | Paths relative to `/api/v1/admin` |
+| --- | --- |
+| Overview | `GET /overview`, `GET /me`, `GET /administrators`, `GET /protocols` |
+| Domains | `GET /domains`, `POST /domains`, `DELETE /domains/{domain}` with `confirm`, `PUT /domains/{domain}/routing`, `PUT /domains/{domain}/administrators` |
+| DNS | `GET/PUT /dns-identity`, `POST /domains/{domain}/dns-check`, `GET/POST /domains/{domain}/cloudflare`, `GET/PUT/DELETE /integrations/cloudflare` |
+| Mailboxes | `GET/POST /users`, `PUT/DELETE /users/{id}`, `PUT /users/{id}/rename`, `PUT /users/{id}/password`, `GET/PUT /users/{id}/rules` |
+| Aliases and forwarding | `GET/POST /aliases`, `PUT/DELETE /aliases/{address}`, `GET/PUT /forwarders`, `POST /forwarders/verify`, `POST /forwarders/test` |
+| Delivery | `GET /queue`, `POST /queue/{id}/retry`, `GET /tracking`, `POST /delivery-test`, `GET/PUT /transport`, `PUT /transport/{domain}` |
+| Reputation | `GET /reputation/{domain}`, `POST /reputation/{domain}/dkim/{action}`, `POST /reputation/{domain}/report` |
+| Spam | `GET/PUT /spam`, `GET /spam/reports`, `GET /quarantine`, `POST /quarantine/{id}` with `release` |
+| Traffic | `GET/PUT /traffic`, `GET /traffic/stats`, `PUT /traffic/limits` with `target`, `hourly` and `daily` |
+| Identity and TLS | `PUT /identity`, `POST /tls`, `GET /certificates`, `POST /certificates/{name}` |
+| Hosting | `GET/PUT /hosts`, `PUT /hosts/webmail`, `GET/DELETE /hosts/webmail/{name}`, `GET/PUT /webmail` |
+| Notifications | `GET/PUT /notifications`, `POST /notifications/seen`, `POST /alerts/test` |
+| Operations | `GET /monitor`, `GET /updates`, `GET /migrations`, `GET/PUT/POST /backups`, `POST /analyze` |
+| Logs | `GET /logs`, `GET/PUT /logs/settings`, `GET /audit` |
+
+For example, `PUT /api/v1/admin/domains/example.com/routing` accepts
+`{"plus_addressing":true,"catch_all":null}`. This changes live routing.
+Use GET on the domains endpoint to inspect the domain first.
+
+Browser login, recovery, account switching, two-factor enrollment, browser
+gate management, server administrator changes and API key management stay
+in the interactive panels. Installing updates remains a CLI operation.
+
+
+## Troubleshooting
+
+| HTTP status | What to check |
+| --- | --- |
+| 400, 413, 415, 422 | Check the fields, body size and JSON content type. |
+| 401 | Supply an active key and any required API Basic Auth credentials. |
+| 403 | Check HTTPS, the source IP and whether the key permits this operation. |
+| 404 | Check that the API is enabled, the hostname and listener serve administration, and the resource exists. |
+| 409 | Check for a changed folder UID validity, duplicate address or unavailable queue item. |
+| 429 | Wait the number of seconds in `Retry-After` before trying again. |
+
+Use the HTTP status first. Application errors include `error` and `message`
+in JSON. The shared HTTP layer may return an empty response for requests
+rejected before routing. Browser endpoints under `/api/admin/` are internal to
+the panel and use separate authentication.

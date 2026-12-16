@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.2 · 2026-12-16
+
+- Add a [management API](docs/API.md) at `/api/v1` for server status, domain
+  and mailbox provisioning, alias management and delivery queue retries.
+- Keep the API off by default. Enable it in the first-run wizard or **Admin →
+  API**, with optional Basic Auth separate from the browser login.
+- Add mailbox keys for sending, receiving or both. Poll folders by UID, read
+  messages, send text or HTML, and upload or download attachments.
+- Share administration and webmail actions with the API. Full webmail keys
+  can manage folders, drafts, rules, spam, contacts, calendars, files and
+  JMAP requests for one mailbox. Administration keys remain separate.
+- Create and revoke named keys in **Admin → API**. Keys start read-only.
+  Set allowed IPv4 and IPv6 addresses or CIDR networks and a per-IP rate
+  limit. The default is 60 requests per minute.
+- Preserve generation 6 updates from v0.2.0 and v0.2.1. Offline database
+  recovery disables the API and clears keys.
+
 ## v0.2.1 · 2026-12-15
 
 - Fresh installs include local Rspamd scanning by default. Omit the old

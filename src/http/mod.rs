@@ -27,6 +27,7 @@ mod mail_security;
 pub(crate) mod management_access;
 mod operations;
 mod organizer;
+mod v1;
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -123,12 +124,26 @@ impl FromRequestParts<HttpState> for Actor {
             .ok_or(CoreError::Forbidden)?
             .peer
             .ip();
-        if parts.uri.path().starts_with("/api/admin/") {
-            return console::actor(state, &parts.headers, parts.uri.path() == "/api/admin/me")
-                .await;
+        let path = parts
+            .extensions
+            .get::<axum::extract::OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |uri| uri.0.path());
+        if v1::matches_path(path) {
+            let client = parts
+                .extensions
+                .get::<v1::Client>()
+                .ok_or(CoreError::Forbidden)?;
+            return Ok(Self {
+                user: client.actor.clone(),
+                session: None,
+                app_password: false,
+            });
+        }
+        if path.starts_with("/api/admin/") {
+            return console::actor(state, &parts.headers, path == "/api/admin/me").await;
         }
         let actor = authenticate(state, &parts.headers, peer).await?;
-        if actor.app_password && parts.uri.path().starts_with("/api/") {
+        if actor.app_password && path.starts_with("/api/") {
             return Err(CoreError::Forbidden.into());
         }
         Ok(actor)
@@ -216,6 +231,79 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// Shared product operations. Sign-in, browser gates, factors, credentials
+/// and API access management stay on their original browser-only routes.
+fn panel_actions(max: usize) -> Router<HttpState> {
+    Router::new()
+        .merge(operations::panel_actions())
+        .merge(organizer::routes(max))
+        .route("/admin/domains/{domain}", delete(console::remove_domain))
+        .route("/admin/alerts/test", post(console::test))
+        .route("/admin/overview", get(overview))
+        .route(
+            "/admin/dns-identity",
+            get(administration::dns_identity).put(administration::set_dns_identity),
+        )
+        .route(
+            "/admin/domains/{domain}/dns-check",
+            post(administration::check_dns),
+        )
+        .route(
+            "/admin/integrations/cloudflare",
+            get(administration::cloudflare)
+                .put(administration::connect_cloudflare)
+                .delete(administration::disconnect_cloudflare),
+        )
+        .route(
+            "/admin/domains/{domain}/cloudflare",
+            get(administration::cloudflare_plan).post(administration::apply_cloudflare),
+        )
+        .route("/admin/logs", get(administration::logs))
+        .route(
+            "/admin/logs/settings",
+            get(administration::log_settings).put(administration::set_log_settings),
+        )
+        .route("/admin/protocols", get(administration::protocols))
+        .route(
+            "/admin/webmail",
+            get(management_access::webmail_status)
+                .put(management_access::update_webmail)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/admin/identity", put(identity))
+        .route("/admin/tls", post(install_tls))
+        .route("/admin/users", get(users).post(create_user))
+        .route(
+            "/admin/users/{id}",
+            put(update_user).delete(directory::remove),
+        )
+        .route("/admin/users/{id}/rename", put(directory::rename))
+        .route(
+            "/admin/users/{id}/rules",
+            get(directory::rules).put(directory::update_rules),
+        )
+        .route(
+            "/admin/domains/{domain}/administrators",
+            put(directory::delegate),
+        )
+        .route("/admin/domains/{domain}/routing", put(directory::options))
+        .route(
+            "/admin/forwarders",
+            get(directory::forwarders).put(directory::route),
+        )
+        .route("/admin/forwarders/verify", post(directory::verify))
+        .route("/admin/forwarders/test", post(directory::test_route))
+        .route("/admin/users/{id}/password", put(reset_password))
+        .route("/admin/domains", get(domains).post(add_domain))
+        .route("/admin/aliases", get(aliases).post(add_alias))
+        .route(
+            "/admin/aliases/{address}",
+            delete(remove_alias).put(directory::edit_alias),
+        )
+        .route("/admin/queue", get(queue))
+        .route("/admin/queue/{id}/retry", post(retry_queue))
+}
+
 pub fn router(state: HttpState) -> Router {
     let limit = state.app.config.max_message_bytes.div_ceil(3) * 4 + 1024 * 1024;
     let router = crate::web::routes();
@@ -223,8 +311,9 @@ pub fn router(state: HttpState) -> Router {
     let router = router.merge(crate::exchange::routes(state.clone()));
     router
         .merge(console::routes())
+        .merge(v1::routes(state.clone()))
         .merge(operations::routes())
-        .merge(organizer::routes(state.app.config.max_message_bytes))
+        .nest("/api", panel_actions(state.app.config.max_message_bytes))
         .merge(mail_security::routes())
         .merge(crate::dav::http::routes())
         .merge(crate::jmap::routes())
@@ -244,78 +333,12 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/password", put(password))
         .route("/api/credentials", get(credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
-        .route("/api/admin/overview", get(overview))
-        .route(
-            "/api/admin/dns-identity",
-            get(administration::dns_identity).put(administration::set_dns_identity),
-        )
-        .route(
-            "/api/admin/domains/{domain}/dns-check",
-            post(administration::check_dns),
-        )
-        .route(
-            "/api/admin/integrations/cloudflare",
-            get(administration::cloudflare)
-                .put(administration::connect_cloudflare)
-                .delete(administration::disconnect_cloudflare),
-        )
-        .route(
-            "/api/admin/domains/{domain}/cloudflare",
-            get(administration::cloudflare_plan).post(administration::apply_cloudflare),
-        )
-        .route("/api/admin/logs", get(administration::logs))
-        .route(
-            "/api/admin/logs/settings",
-            get(administration::log_settings).put(administration::set_log_settings),
-        )
-        .route("/api/admin/protocols", get(administration::protocols))
         .route(
             "/api/admin/management-access",
             get(management_access::status)
                 .put(management_access::update)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route(
-            "/api/admin/webmail",
-            get(management_access::webmail_status)
-                .put(management_access::update_webmail)
-                .layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route("/api/admin/identity", put(identity))
-        .route("/api/admin/tls", post(install_tls))
-        .route("/api/admin/users", get(users).post(create_user))
-        .route(
-            "/api/admin/users/{id}",
-            put(update_user).delete(directory::remove),
-        )
-        .route("/api/admin/users/{id}/rename", put(directory::rename))
-        .route(
-            "/api/admin/users/{id}/rules",
-            get(directory::rules).put(directory::update_rules),
-        )
-        .route(
-            "/api/admin/domains/{domain}/administrators",
-            put(directory::delegate),
-        )
-        .route(
-            "/api/admin/domains/{domain}/routing",
-            put(directory::options),
-        )
-        .route(
-            "/api/admin/forwarders",
-            get(directory::forwarders).put(directory::route),
-        )
-        .route("/api/admin/forwarders/verify", post(directory::verify))
-        .route("/api/admin/forwarders/test", post(directory::test_route))
-        .route("/api/admin/users/{id}/password", put(reset_password))
-        .route("/api/admin/domains", get(domains).post(add_domain))
-        .route("/api/admin/aliases", get(aliases).post(add_alias))
-        .route(
-            "/api/admin/aliases/{address}",
-            delete(remove_alias).put(directory::edit_alias),
-        )
-        .route("/api/admin/queue", get(queue))
-        .route("/api/admin/queue/{id}/retry", post(retry_queue))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -402,7 +425,10 @@ async fn response_budget(State(state): State<HttpState>, request: Request, next:
 
 async fn request_budget(State(state): State<HttpState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let maximum = if path.starts_with("/api/admin/integrations/")
+    let maximum = if v1::matches_path(path) {
+        v1::body_limit(path, &state.app)
+    } else if path.starts_with("/api/admin/api-access")
+        || path.starts_with("/api/admin/integrations/")
         || matches!(
             path,
             "/api/login"
@@ -411,7 +437,8 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
                 | "/api/admin/webmail"
                 | "/api/admin/logs/settings"
                 | "/api/admin/dns-identity"
-        ) {
+        )
+    {
         16 * 1024
     } else if path.starts_with("/api/admin/") && path != "/api/admin/tls" {
         128 * 1024

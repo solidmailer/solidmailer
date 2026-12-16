@@ -19,7 +19,7 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install.sh [--version 0.2.1] [--database-url-file /private/file]
+Usage: sh install.sh [--version 0.2.2] [--database-url-file /private/file]
                      [--release-dir /path/to/signed/release] [--no-start] [--without-rspamd]
 
 Installs a verified release, PostgreSQL 19, local Rspamd scanning, a private

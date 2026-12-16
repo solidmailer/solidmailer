@@ -121,6 +121,7 @@ pub(super) async fn browser_access(
 ) -> Response {
     let path = request.uri().path();
     let api = path.starts_with("/api/");
+    let automation = super::v1::matches_path(path);
     let admin_page = path.starts_with("/admin/");
     let admin_api = path == "/api/admin" || path.starts_with("/api/admin/");
     if request.headers().get_all(header::HOST).iter().count() > 1 {
@@ -134,7 +135,12 @@ pub(super) async fn browser_access(
     let is_console = !console.is_empty() && host == console;
     if configured
         && !management
-        && (admin_page || admin_api || path == "/admin" || path == "/api/setup" || path == "/setup")
+        && (automation
+            || admin_page
+            || admin_api
+            || path == "/admin"
+            || path == "/api/setup"
+            || path == "/setup")
         && (!public || (!console.is_empty() && !is_console))
     {
         return StatusCode::NOT_FOUND.into_response();
@@ -154,6 +160,14 @@ pub(super) async fn browser_access(
         return StatusCode::NOT_FOUND.into_response();
     }
     let standalone = matches_host(request.headers(), &webmail) || alias == Some(true);
+    if automation {
+        // Use the administration surface but never grant access via a browser
+        // cookie or replace the API's own authentication challenge.
+        if !configured || standalone {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return next.run(request).await;
+    }
     let gate = if standalone {
         if !mail_path(path) {
             return StatusCode::NOT_FOUND.into_response();

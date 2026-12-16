@@ -12,6 +12,7 @@ import { Administrators, Profile } from './admin-profile';
 import type { User } from './api';
 import { AdminDirectory } from './admin-users';
 import { AdminDomains } from './admin-domains';
+import { AdminApi } from './admin-api';
 import { ManagementAccess } from './admin-access';
 import { WebmailSettings } from './webmail';
 import { CloudflareConnection } from './admin-integrations';
@@ -71,6 +72,7 @@ const navigation = [
   ['administrators', 'users', textLabel('Server admins'), textLabel('Security')],
   ['webmail', 'mail', textLabel('Webmail'), textLabel('Services')],
   ['protocols', 'link', textLabel('Protocols'), textLabel('Services')],
+  ['api', 'link', textLabel('API'), textLabel('Services')],
   ['integrations', 'globe', textLabel('Integrations'), textLabel('Services')],
   ['monitor', 'grid', textLabel('Monitoring'), textLabel('System')],
   ['backups', 'archive', textLabel('Backups'), textLabel('System')],
@@ -165,6 +167,8 @@ export function Admin({
             <TrafficConfig notify={notify} />
             <a href="#admin/security">Server identity &amp; TLS</a>
           </>
+        ) : section === 'api' ? (
+          <AdminApi notify={notify} />
         ) : section === 'integrations' ? (
           <>
             <Title>Integrations</Title>

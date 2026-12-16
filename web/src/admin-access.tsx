@@ -13,8 +13,8 @@ export function ManagementAccess({ saved }: { saved: () => void }) {
     <section className="card">
       <h2>Management access</h2>
       <p>
-        Add a separate browser password to the administration portal and its API. You must still
-        sign in with an administrator account afterward.
+        Add a separate browser password to the administration portal. You must still sign in with an
+        administrator account afterward.
       </p>
       <p>
         Management portal: <a href="/admin/">/admin/</a>

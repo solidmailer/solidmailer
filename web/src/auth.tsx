@@ -1,5 +1,6 @@
 import { textLabel } from './ui';
 import { useState } from 'react';
+import { SetupApi, basicSettings } from './api-access';
 import { WebmailFields, webmailSettings } from './webmail';
 const webmailOnly = import.meta.env.MODE === 'webmail';
 import { api, RequestError } from './api';
@@ -292,6 +293,9 @@ function SetupWizard() {
             claim_token: text(data, 'claim_token'),
             hostname: text(data, 'hostname'),
             webmail: webmailSettings(data, server),
+            api: data.has('api_enabled')
+              ? { enabled: true, basic: basicSettings(data) }
+              : undefined,
             timezone: text(data, 'timezone'),
             admin_username: text(data, 'admin_username'),
             admin_name: text(data, 'admin_name'),
@@ -407,6 +411,7 @@ function SetupWizard() {
             </p>
           )}
           <Alerts />
+          <SetupApi />
         </div>
         <div hidden={step !== 3}>
           <label className="checkbox">

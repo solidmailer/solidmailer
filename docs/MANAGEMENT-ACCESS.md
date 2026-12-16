@@ -62,9 +62,12 @@ Use the disable command to recover from a lost management password. No service
 restart is required. Account authentication and administrator permissions still
 apply afterward.
 
-## Administration API clients
+## Administration panel requests
 
-When enabled, API automation must first request `/admin/` over HTTPS using the
+For automation, use the [management API](API.md) at `/api/v1`. Its API keys
+and optional Basic Auth are independent of this browser gate.
+
+When the browser gate is enabled, the browser must first request `/admin/` over HTTPS using the
 gate's Basic credentials and retain the returned management cookie. Send that
 cookie alongside the account's normal Bearer token or account cookie for
 `/api/admin/` requests. The two credentials have separate purposes and cannot

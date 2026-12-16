@@ -87,6 +87,7 @@ pub struct DavNode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
+    pub api: Option<crate::api_access::Setup>,
     pub hostname: String,
     pub webmail: Option<crate::management_access::WebmailUpdate>,
     #[serde(default = "utc")]

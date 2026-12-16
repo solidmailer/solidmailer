@@ -64,6 +64,19 @@
   border-bottom: 1px solid var(--line);
   font-size: 13px;
 }
+.api-key-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.api-key-row button {
+  flex-shrink: 0;
+}
+.section-content .checkbox.api-choice {
+  flex-wrap: nowrap;
+  margin: 14px 0;
+}
 .device small {
   display: block;
   color: var(--muted);

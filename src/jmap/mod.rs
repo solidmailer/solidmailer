@@ -43,11 +43,17 @@ pub fn routes() -> Router<HttpState> {
     Router::new()
         .route("/.well-known/jmap", get(session))
         .route("/jmap/session", get(session))
+        .route("/jmap/events", get(events::events))
+        .merge(mail_routes())
+}
+
+/// Stateless JMAP requests can also use a mailbox's full webmail API key.
+pub(crate) fn mail_routes() -> Router<HttpState> {
+    Router::new()
         .route("/jmap", post(api))
         .route("/jmap/", post(api))
         .route("/jmap/upload/{account}", post(upload))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
-        .route("/jmap/events", get(events::events))
 }
 pub(super) fn session_state(app: &App, user: &User, hostname: &str) -> String {
     auth::digest(&json!({"sync":user.sync_id,"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"json":app.max_json_request(),"transfers":app.transfer_capacity,"role":user.role}).to_string())

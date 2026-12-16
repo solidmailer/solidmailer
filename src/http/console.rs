@@ -12,8 +12,6 @@ pub(super) fn routes() -> Router<HttpState> {
         .route("/api/admin/factor", post(start).put(finish).delete(disable))
         .route("/api/admin/administrators", get(list).post(add))
         .route("/api/admin/administrators/{id}", put(active))
-        .route("/api/admin/alerts/test", post(test))
-        .route("/api/admin/domains/{domain}", delete(remove_domain))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -111,7 +109,10 @@ fn signed_out() -> Response {
     );
     response
 }
-async fn profile(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+pub(super) async fn profile(
+    State(s): State<HttpState>,
+    actor: Actor,
+) -> Result<Json<Value>, ApiError> {
     Ok(Json(s.app.console_profile(&actor.user).await?))
 }
 async fn update(
@@ -248,7 +249,10 @@ async fn disable(
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn list(State(s): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {
+pub(super) async fn list(
+    State(s): State<HttpState>,
+    actor: Actor,
+) -> Result<Json<Vec<Value>>, ApiError> {
     Ok(Json(s.app.administrators(&actor.user).await?))
 }
 async fn add(
@@ -274,15 +278,15 @@ async fn active(
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn test(State(s): State<HttpState>, actor: Actor) -> Result<StatusCode, ApiError> {
+pub(super) async fn test(State(s): State<HttpState>, actor: Actor) -> Result<StatusCode, ApiError> {
     s.app.test_alert(&actor.user).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
-struct Confirmation {
+pub(super) struct Confirmation {
     confirm: String,
 }
-async fn remove_domain(
+pub(super) async fn remove_domain(
     State(s): State<HttpState>,
     actor: Actor,
     Path(domain): Path<String>,

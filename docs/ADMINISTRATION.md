@@ -9,6 +9,14 @@ See [operations](OPERATIONS.md) for traffic tracking, site certificates,
 the optional admin hostname, alerts, spam quarantine, updates and migration.
 Use [Backups](BACKUPS.md) to create and verify an encrypted snapshot.
 
+## Management API
+
+Use **Admin → API** for `/api/v1` access, named keys, optional Basic Auth,
+allowed IPs and per-IP rate limits. Only server administrators can manage
+these settings. The API starts disabled. Choose a server administration
+permission or bind a key to one mailbox for sending, receiving or full
+webmail. See the [API guide](API.md).
+
 ## Administrator accounts
 
 After [first-run setup](INSTALL.md), use `/admin/` for the administration panel.

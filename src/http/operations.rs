@@ -5,54 +5,54 @@ use axum::extract::Query;
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/branding", get(branding))
-        .route("/api/admin/hosts", get(hosts).put(set_console))
+        .route("/metrics", get(metrics))
+        .route("/readyz", get(ready))
+        .route("/.well-known/mta-sts.txt", get(sts))
+}
+pub(super) fn panel_actions() -> Router<HttpState> {
+    Router::new()
+        .route("/admin/hosts", get(hosts).put(set_console))
         .route(
-            "/api/admin/hosts/webmail",
+            "/admin/hosts/webmail",
             put(set_site).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
+        .route("/admin/hosts/webmail/{name}", get(site).delete(remove_site))
+        .route("/admin/certificates", get(certificates))
+        .route("/admin/certificates/{name}", post(certificate_action))
+        .route("/admin/migrations", get(migrations))
         .route(
-            "/api/admin/hosts/webmail/{name}",
-            get(site).delete(remove_site),
-        )
-        .route("/api/admin/certificates", get(certificates))
-        .route("/api/admin/certificates/{name}", post(certificate_action))
-        .route("/api/admin/migrations", get(migrations))
-        .route(
-            "/api/mail/import/{kind}",
+            "/mail/import/{kind}",
             post(organizer).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
-            "/api/admin/backups",
+            "/admin/backups",
             get(backups).put(set_schedule).post(queue_backup),
         )
-        .route("/metrics", get(metrics))
-        .route("/readyz", get(ready))
-        .route("/api/admin/monitor", get(monitor))
-        .route("/api/admin/analyze", post(analyze))
-        .route("/api/admin/delivery-test", post(test_delivery))
-        .route("/api/admin/updates", get(updates))
-        .route("/api/admin/notifications", get(center).put(save_channels))
-        .route("/api/admin/notifications/seen", post(seen))
-        .route("/.well-known/mta-sts.txt", get(sts))
-        .route("/api/admin/transport", get(transport).put(set_transport))
-        .route("/api/admin/transport/{domain}", put(set_domain_policy))
-        .route("/api/admin/reputation/{domain}", get(reputation))
-        .route("/api/admin/reputation/{domain}/dkim/{action}", post(dkim))
+        .route("/admin/monitor", get(monitor))
+        .route("/admin/analyze", post(analyze))
+        .route("/admin/delivery-test", post(test_delivery))
+        .route("/admin/updates", get(updates))
+        .route("/admin/notifications", get(center).put(save_channels))
+        .route("/admin/notifications/seen", post(seen))
+        .route("/admin/transport", get(transport).put(set_transport))
+        .route("/admin/transport/{domain}", put(set_domain_policy))
+        .route("/admin/reputation/{domain}", get(reputation))
+        .route("/admin/reputation/{domain}/dkim/{action}", post(dkim))
         .route(
-            "/api/admin/reputation/{domain}/report",
+            "/admin/reputation/{domain}/report",
             post(aggregate).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
-        .route("/api/admin/traffic", get(settings).put(update))
-        .route("/api/admin/traffic/limits", put(limit))
-        .route("/api/admin/traffic/stats", get(stats))
-        .route("/api/admin/tracking", get(tracking))
-        .route("/api/admin/audit", get(audit))
-        .route("/api/admin/spam", get(spam).put(set_spam))
-        .route("/api/admin/spam/reports", get(reports))
-        .route("/api/admin/quarantine", get(quarantine))
-        .route("/api/admin/quarantine/{id}", post(review))
-        .route("/api/mail/spam", get(preferences).put(save_preferences))
-        .route("/api/mail/spam/{id}", post(report))
+        .route("/admin/traffic", get(settings).put(update))
+        .route("/admin/traffic/limits", put(limit))
+        .route("/admin/traffic/stats", get(stats))
+        .route("/admin/tracking", get(tracking))
+        .route("/admin/audit", get(audit))
+        .route("/admin/spam", get(spam).put(set_spam))
+        .route("/admin/spam/reports", get(reports))
+        .route("/admin/quarantine", get(quarantine))
+        .route("/admin/quarantine/{id}", post(review))
+        .route("/mail/spam", get(preferences).put(save_preferences))
+        .route("/mail/spam/{id}", post(report))
         .layer(DefaultBodyLimit::max(300 * 1024))
 }
 async fn settings(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {

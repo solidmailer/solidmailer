@@ -1,6 +1,6 @@
 # Firewall and network ports
 
-This guide covers the default service ports in solidMailer v0.2.1. Apply the
+This guide covers the default service ports in solidMailer v0.2.2. Apply the
 rules in both the VPS firewall and your provider firewall.
 
 For receiving Internet mail and using the built-in Let's Encrypt integration,
@@ -21,6 +21,10 @@ In an IPv4 firewall rule, any IP is `0.0.0.0/0`. For configured IPv6 listeners,
 | **995** | POP3 over implicit TLS | POP3 users' IPs, or any IP for roaming users, if used |
 | **110, 143** | POP3 STLS and IMAP STARTTLS | Clients using these ports, if used |
 | **8443** | First-run setup, management and webmail | Your trusted IPs, plus users accessing services on this port |
+
+The optional [management API](API.md) shares the administration listeners on
+443 and 8443. No new port is needed. Its IP allowlist and rate limit apply
+only to `/api/v1`. Turning off public administration also removes v1 from 443.
 
 Open the client ports your chosen clients use. For example, an IMAP client
 using 993 and SMTP submission on 465 or 587 can operate with 110, 143 and 995

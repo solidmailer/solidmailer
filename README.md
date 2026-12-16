@@ -3,15 +3,15 @@
 An open-source Rust mail and collaboration server, with PostgreSQL storage, an
 operator CLI, an administration panel and integrated webmail.
 
-Version 0.2.1 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
+Version 0.2.2 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
 It includes browser mail, contacts, calendars, files and a separate administration panel.
 Exchange is excluded from this release.
 
 ## Install on a fresh VPS
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.1/install.sh
-sudo sh install.sh --version 0.2.1
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.2/install.sh
+sudo sh install.sh --version 0.2.2
 ```
 
 Fresh installs include PostgreSQL 19 and local Rspamd spam filtering. To skip
@@ -20,7 +20,7 @@ Rspamd, add `--without-rspamd` to the second command.
 Open `https://YOUR_VPS_IP:8443/setup`. Check the certificate fingerprint and use
 the one-time token printed at installation. See [supported distributions and setup](docs/INSTALL.md).
 
-**Already running v0.2.0?** Run `sudo solidmailer update`. This preserves
+**Already running v0.2.0 or v0.2.1?** Run `sudo solidmailer update`. This preserves
 your scanner settings. Version 0.1.0 uses an older database generation and
 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
@@ -34,6 +34,11 @@ See [server administration](docs/ADMINISTRATION.md)
 for sign-in, optional two-factor authentication and recovery. You can also use
 [standalone webmail](docs/WEBMAIL.md) at a separate hostname such as
 `webmail.example.com` with its own optional browser password.
+
+The [REST API](docs/API.md) at `/api/v1` starts off. Enable it during setup or
+in **Admin → API**. Choose an administration key or give an integration access
+to one mailbox for sending, receiving or full webmail. You can also require
+Basic Auth, restrict IPs and adjust requests per minute.
 
 Manage addresses from **Admin → Domains → Add email**. See [mailboxes and
 routing](docs/MAILBOXES.md) for aliases, forwarding, Sieve, vacation replies
