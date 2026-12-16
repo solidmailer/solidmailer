@@ -678,14 +678,16 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
         .execute(&fixture.app.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=$1")
-        .bind(before.0)
-        .execute(&fixture.app.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE blob_mail_index SET version=3,has_html=NULL,imap_grams=NULL WHERE blob_id=$1",
+    )
+    .bind(before.0)
+    .execute(&fixture.app.pool)
+    .await
+    .unwrap();
     let reopened = App::open(fixture.app.config.clone()).await.unwrap();
-    let indexed: (i16, bool) = sqlx::query_as(
-        "SELECT version,COALESCE(has_html,false) FROM blob_mail_index WHERE blob_id=$1",
+    let indexed: (i16, bool, bool) = sqlx::query_as(
+        "SELECT version,COALESCE(has_html,false),COALESCE(cardinality(imap_grams),0)>0 FROM blob_mail_index WHERE blob_id=$1",
     )
     .bind(before.0)
     .fetch_one(&reopened.pool)
@@ -693,8 +695,8 @@ async fn body_format_index_upgrades_preserve_native_mail_and_membership_identity
     .unwrap();
     assert_eq!(
         indexed,
-        (5, true),
-        "legacy messages did not acquire their real best-body format"
+        (6, true, true),
+        "legacy messages did not acquire both the body format and IMAP search keys"
     );
     let after:(Uuid,i64,i64,i64,i64)=sqlx::query_as("SELECT m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id WHERE m.id=$1 AND mm.mailbox_id=$2")
         .bind(id).bind(inbox.id).fetch_one(&reopened.pool).await.unwrap();
@@ -766,11 +768,13 @@ async fn derived_index_backfill_rescans_late_lower_ids_without_changing_mail_ide
         .execute(&fixture.app.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=ANY($1)")
-        .bind(&blobs[1..])
-        .execute(&fixture.app.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE blob_mail_index SET version=3,has_html=NULL,imap_grams=NULL WHERE blob_id=ANY($1)",
+    )
+    .bind(&blobs[1..])
+    .execute(&fixture.app.pool)
+    .await
+    .unwrap();
     let snapshot = "SELECT jsonb_agg(jsonb_build_array(m.id,m.blob_id,mm.uid,mm.mapi_id,mm.modseq,m.change_seq,m.mapi_change_number,m.mapi_modified_at,m.mapi_committed_at) ORDER BY m.id) FROM messages m JOIN mailbox_messages mm ON mm.message_id=m.id AND mm.owner_id=m.owner_id WHERE m.owner_id=$1";
     let before: serde_json::Value = sqlx::query_scalar(snapshot)
         .bind(admin.id)
@@ -804,11 +808,13 @@ async fn derived_index_backfill_rescans_late_lower_ids_without_changing_mail_ide
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("startup backfill never reached the controlled index update");
-        sqlx::query("UPDATE blob_mail_index SET version=3,has_html=NULL WHERE blob_id=$1")
-            .bind(blobs[0])
-            .execute(&fixture.app.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE blob_mail_index SET version=3,has_html=NULL,imap_grams=NULL WHERE blob_id=$1",
+        )
+        .bind(blobs[0])
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
         gate.rollback().await.unwrap();
     };
     // Poll startup and the observer together; the startup/migration future
@@ -819,11 +825,11 @@ async fn derived_index_backfill_rescans_late_lower_ids_without_changing_mail_ide
     .await
     .unwrap();
     let reopened = reopened.unwrap();
-    let versions: Vec<(i16,bool)> = sqlx::query_as("SELECT version,COALESCE(has_html,false) FROM blob_mail_index WHERE blob_id=ANY($1) ORDER BY blob_id")
+    let versions: Vec<(i16,bool,bool)> = sqlx::query_as("SELECT version,COALESCE(has_html,false),COALESCE(cardinality(imap_grams),0)>0 FROM blob_mail_index WHERE blob_id=ANY($1) ORDER BY blob_id")
         .bind(&blobs).fetch_all(&reopened.pool).await.unwrap();
     assert_eq!(
         versions,
-        vec![(5, true); 3],
+        vec![(6, true, true); 3],
         "backfill missed a lower-ID blob that became stale during traversal"
     );
     let senders: Vec<serde_json::Value> = sqlx::query_scalar(
