@@ -183,8 +183,8 @@ impl App {
         let event = match category {
             "Certificate error" => "certificates",
             "Storage warning" => "storage",
-            "Delivery failures" => "delivery",
-            "Backup error" => "backup",
+            "Delivery failures" | "Queue delayed" | "Queue stalled" => "delivery",
+            "Backup error" | "Offsite backup warning" => "backup",
             "Update available" => "updates",
             _ => "services",
         };
@@ -260,8 +260,28 @@ impl App {
                 .await?;
             }
         }
-        let usage = rustix::fs::statvfs(&self.config.data_dir)?;
-        let low_disk = usage.f_blocks > 0 && usage.f_bavail <= usage.f_blocks / 10;
+        let (delayed, stalled):(bool,bool)=sqlx::query_as("SELECT
+          EXISTS(SELECT FROM queue WHERE status='pending' AND NOT recovery_hold AND created_at<now()-interval '1 hour'),
+          EXISTS(SELECT FROM queue WHERE status='pending' AND NOT recovery_hold AND next_attempt<now()-interval '10 minutes' AND (lease_until IS NULL OR lease_until<now()))
+          AND NOT EXISTS(SELECT FROM delivery_turns WHERE started_at>now()-interval '10 minutes')").fetch_one(&self.pool).await?;
+        if stalled {
+            self.alert(None,"Queue stalled","Mail is overdue and no outbound job has started in ten minutes. Check the delivery service.").await?;
+        } else if delayed {
+            self.alert(
+                None,
+                "Queue delayed",
+                "Outgoing mail has been waiting over an hour. Review the delivery queue.",
+            )
+            .await?;
+        }
+        let backup = self.backup_health().await?;
+        if backup["offsite"] != "verified" {
+            self.alert(None,"Offsite backup warning","No recent verified offsite backup. Review Backups and store a recovery key separately.").await?;
+        }
+        let policy = self.traffic_policy().await?;
+        let low_disk = crate::volumes::status(&self.config, policy.storage_warning_percent)
+            .iter()
+            .any(|v| v.warning);
         let high_quota: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM account_storage WHERE used_bytes>=quota_bytes*0.9)",
         )
@@ -270,9 +290,11 @@ impl App {
         if low_disk || high_quota {
             let text = match (low_disk, high_quota) {
                 (true, true) => {
-                    "The server volume and at least one mailbox have reached 90% usage."
+                    "A storage volume needs attention and a mailbox has reached 90% usage."
                 }
-                (true, false) => "The server data volume has reached 90% usage.",
+                (true, false) => {
+                    "A storage volume has reached its warning threshold or is unavailable."
+                }
                 _ => "At least one mailbox has reached 90% of its storage quota.",
             };
             self.alert(None, "Storage warning", text).await?;

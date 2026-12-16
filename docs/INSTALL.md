@@ -14,15 +14,15 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-For v0.2.0 through v0.2.2, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+For v0.2.0 through v0.2.3, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
 database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.3/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.2.3
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.4/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.2.4
 ```
 
 Fresh installations include **Rspamd**. The installer uses your distribution's
@@ -32,11 +32,12 @@ The installer waits up to ten minutes for the first startup before creating the
 mail database. The web setup wizard enables scanning when you finish setup.
 
 For a smaller installation or if your repositories lack Rspamd, use
-`sudo sh install_solidmailer.sh --version 0.2.3 --without-rspamd` as the second command.
+`sudo sh install_solidmailer.sh --version 0.2.4 --without-rspamd` as the second command.
 This skips the scanner entirely and leaves built-in mail authentication enabled.
 See [mail filtering](OPERATIONS.md#incoming-mail).
 
-Use `--no-start` to configure the installed service before starting it. To use
+Use `--no-start` for a [guided restore](BACKUPS.md#restore-to-a-fresh-vps)
+or to configure the service before starting it. To use
 an existing PostgreSQL 19 instance, create an empty database and a dedicated
 login role that owns it. Supply the connection URL in a root-owned file with
 mode `0600` using `--database-url-file`. Remote databases require
@@ -77,6 +78,9 @@ on the VPS to retrieve it again before setup.
    Leave the [management API](API.md) off unless you need automation. You can
    enable it and its optional Basic Auth here or later in **Admin → API**.
    Create keys and configure allowed IPs and rate limits after setup.
+   Expand **Encrypted backups** to change the daily 02:00 UTC schedule,
+   seven-copy retention or optional S3 destination. Save the recovery key
+   separately after the first backup. See [recovery instructions](BACKUPS.md).
 4. **Mail domain** — Finish with no mail domain, add a domain alone, or also
    create a mailbox with its own address and password. Each domain receives a
    DKIM key. By default the first mailbox receives `postmaster` and `abuse`.
@@ -145,6 +149,6 @@ It backs up the database and configuration before switching the installed binary
 Use `sudo solidmailer rollback` to return to the previous compatible binary.
 The CLI checks CPU architecture, signatures and database compatibility before
 switching versions. Rollback also requires a matching database generation.
-Updates from v0.2.0 through v0.2.2 preserve scanner settings and leave OS packages unchanged.
+Updates from v0.2.0 through v0.2.3 preserve scanner settings and leave OS packages unchanged.
 Generation 5 installations cannot switch to generation 6 through this command.
 Keep a private backup off the VPS. See [backup and recovery](BACKUPS.md).

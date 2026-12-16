@@ -30,6 +30,7 @@ interface Settings {
   allowed_ips: string[];
   requests_per_minute: number;
   keys: Key[];
+  webhook: { events: string[]; revision: string; pending: number; failed: number };
 }
 
 function Policy({ initial, saved }: { initial: Settings; saved: () => void }) {
@@ -100,6 +101,91 @@ function Policy({ initial, saved }: { initial: Settings; saved: () => void }) {
   );
 }
 
+function Webhook({ hook, saved }: { hook: Settings['webhook']; saved: () => void }) {
+  const [enabled, setEnabled] = useState(hook.events.length > 0);
+  const names = {
+    incoming: textLabel('Incoming'),
+    delivered: textLabel('Delivered'),
+    deferred: textLabel('Deferred'),
+    bounced: textLabel('Bounced'),
+  };
+  return (
+    <section className="card">
+      <div className="card-heading">
+        <h2>Mail webhook</h2>
+        <small>
+          {hook.pending} pending · {hook.failed} failed
+        </small>
+      </div>
+      <details>
+        <summary>
+          {hook.events.length
+            ? hook.events.map((e) => names[e as keyof typeof names]).join(', ')
+            : textLabel('Disabled')}
+        </summary>
+        <ActionForm
+          submit="Save webhook"
+          done={saved}
+          action={async (f) => {
+            const events = enabled ? f.getAll('events') : [];
+            if (enabled && !events.length) throw new Error('Choose at least one event.');
+            await api(endpoint + '/webhook', 'PUT', {
+              revision: hook.revision,
+              events,
+              url: text(f, 'url'),
+              signing_key: String(f.get('signing_key') || ''),
+            });
+          }}
+        >
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+            />{' '}
+            Send server-wide mail events
+          </label>
+          {enabled && (
+            <>
+              <p className="hint">
+                Includes envelope addresses for all domains. Message content stays on this server.
+              </p>
+              <div className="pair">
+                {Object.entries(names).map(([id, label]) => (
+                  <label key={id} className="checkbox">
+                    <input
+                      name="events"
+                      type="checkbox"
+                      value={id}
+                      defaultChecked={hook.events.includes(id)}
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+              <Field label="Public HTTPS endpoint">
+                <input name="url" type="url" autoComplete="off" maxLength={2048} required />
+              </Field>
+              <Field label="Signing key" help="Use 32 to 256 random characters without spaces.">
+                <input
+                  name="signing_key"
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={32}
+                  maxLength={256}
+                  required
+                />
+              </Field>
+            </>
+          )}
+          {hook.events.length > 0 && (
+            <Notice>Saving replaces the destination and clears pending events.</Notice>
+          )}
+        </ActionForm>
+      </details>
+    </section>
+  );
+}
 export function AdminApi({ notify }: { notify: Notify }) {
   const { data, error, refresh } = usePanel<Settings>('api-access', notify);
   const [create, setCreate] = useState(false);
@@ -113,7 +199,7 @@ export function AdminApi({ notify }: { notify: Notify }) {
       <Title
         action={
           <a
-            href="https://github.com/solidmailer/solidmailer/blob/v0.2.3/docs/API.md"
+            href="https://github.com/solidmailer/solidmailer/blob/v0.2.4/docs/API.md"
             target="_blank"
             rel="noreferrer"
           >
@@ -172,6 +258,16 @@ export function AdminApi({ notify }: { notify: Notify }) {
           </section>
         )}
       </div>
+      {(data.enabled || data.webhook.events.length > 0) && (
+        <Webhook
+          key={data.webhook.revision}
+          hook={data.webhook}
+          saved={() => {
+            refresh();
+            notify('Webhook saved.');
+          }}
+        />
+      )}
       {create && (
         <Modal title="Create API key" close={() => setCreate(false)}>
           <ActionForm

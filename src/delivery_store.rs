@@ -174,6 +174,25 @@ pub(crate) async fn resolve(
     }
     Ok(plan)
 }
+pub(crate) async fn recipient_room(app: &App, address: &str, bytes: i64) -> Result<bool> {
+    let mut tx = app.pool.begin().await?;
+    let plan = resolve(&mut tx, &[address.to_owned()], false, "").await?;
+    let owners: Vec<_> = plan
+        .inboxes
+        .keys()
+        .copied()
+        .chain(plan.forwards.values().flatten().map(|r| r.owner))
+        .collect();
+    let full: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM account_storage WHERE id=ANY($1) AND quota_bytes-used_bytes<$2)",
+    )
+    .bind(owners)
+    .bind(bytes)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(!full)
+}
 pub(crate) async fn lock(
     tx: &mut Transaction<'_, Postgres>,
     plans: &[&Plan],

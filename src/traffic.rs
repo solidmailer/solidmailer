@@ -24,8 +24,13 @@ pub struct Policy {
     pub expire_hours: i32,
     pub tracking_days: i32,
     pub reserve_mib: i32,
+    #[serde(default = "warning_percent")]
+    pub storage_warning_percent: i32,
 }
 
+fn warning_percent() -> i32 {
+    90
+}
 impl Policy {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -42,6 +47,10 @@ impl Policy {
         ensure!(
             (0..=1_048_576).contains(&self.reserve_mib),
             invalid("Disk reserve must be between 0 and 1048576 MiB")
+        );
+        ensure!(
+            (1..=100).contains(&self.storage_warning_percent),
+            invalid("Choose a disk warning threshold of 1 to 100 percent")
         );
         Ok(())
     }
@@ -217,13 +226,14 @@ impl App {
         lock_admin(&mut tx, actor).await?;
         sqlx::query(
             "UPDATE traffic_policy SET retry_minutes=$1,max_retry_minutes=$2,expire_hours=$3,
-            tracking_days=$4,reserve_mib=$5 WHERE singleton",
+            tracking_days=$4,reserve_mib=$5,storage_warning_percent=$6 WHERE singleton",
         )
         .bind(input.retry_minutes)
         .bind(input.max_retry_minutes)
         .bind(input.expire_hours)
         .bind(input.tracking_days)
         .bind(input.reserve_mib)
+        .bind(input.storage_warning_percent)
         .execute(&mut *tx)
         .await?;
         directory::audit(&mut tx, actor, "traffic.updated", "").await?;
@@ -369,6 +379,7 @@ mod tests {
             expire_hours: 30,
             tracking_days: 7,
             reserve_mib: 0,
+            storage_warning_percent: 90,
         };
         assert_eq!(
             [1, 2, 3, 4, 50].map(|n| policy.delay(n)),

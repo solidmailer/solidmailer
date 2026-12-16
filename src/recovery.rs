@@ -31,6 +31,14 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
         acquired,
         "Stop solidMailer and other database CLI operations before completing a restore"
     );
+    finish(config, validity_floor, connection).await
+}
+
+pub(crate) async fn finish(
+    config: &Config,
+    validity_floor: Option<u32>,
+    mut connection: sqlx::PgConnection,
+) -> Result<Report> {
     let mut migrations = sqlx::migrate!("./migrations");
     migrations.set_ignore_missing(true);
     migrations.run(&mut connection).await?;
@@ -95,9 +103,13 @@ pub async fn complete(config: &Config, validity_floor: Option<u32>) -> Result<Re
     sqlx::raw_sql(
         "DELETE FROM console_sessions; DELETE FROM console_factors WHERE pending_until IS NOT NULL; DELETE FROM console_recovery; DELETE FROM browser_access_sessions;
          DELETE FROM api_keys;
+         DELETE FROM mail_webhook_jobs;
+         UPDATE mail_webhook SET events='{}',revision=gen_random_uuid();
+         DELETE FROM service_secrets WHERE purpose IN ('mail-hook-url','mail-hook-key');
          UPDATE api_access SET enabled=false,revision=gen_random_uuid();
          DELETE FROM mail_factors WHERE pending_until IS NOT NULL;
          UPDATE browser_access SET version=gen_random_uuid();
+         UPDATE snapshot_policy SET schedule='off' WHERE storage IS NOT NULL;
          UPDATE snapshot_jobs SET status='failed',finished_at=now(),message='Interrupted by recovery'
             WHERE status IN ('pending','running');
          UPDATE imports SET status='failed',updated_at=now() WHERE status='running';

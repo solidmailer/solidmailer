@@ -208,6 +208,7 @@ impl Fixture {
     }
     fn setup() -> Setup {
         Setup {
+            backups: None,
             webmail: None,
             api: None,
             hostname: "mail.example.test".into(),
@@ -3685,6 +3686,18 @@ async fn native_protocols_work_with_independent_clients() {
     use tokio::{net::TcpListener, process::Command};
     let fixture = Fixture::new().await;
     fixture.admin().await;
+    fixture
+        .app
+        .create_user(
+            &fixture.operator().await,
+            "full@example.test",
+            "Full",
+            "fixture only password".into(),
+            "user",
+            32,
+        )
+        .await
+        .unwrap();
     let tls = TlsManager::open(&fixture.app.config).await.unwrap();
     let mut listeners = tokio::task::JoinSet::new();
     let mut ports = Vec::new();

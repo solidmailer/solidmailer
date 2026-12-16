@@ -214,6 +214,23 @@ pub fn postgres_command(program: &str, database_url: &str) -> Result<Command> {
 }
 
 /// Back up durable PostgreSQL data and the private configuration/certificate pair.
+pub(crate) async fn preflight(
+    config: &Config,
+    parent: &Path,
+    copies: u64,
+    extra: u64,
+) -> Result<()> {
+    let mut connection = crate::db::maintenance(config).await?;
+    let (size,reserve):(i64,i32)=sqlx::query_as("SELECT pg_database_size(current_database()),reserve_mib FROM traffic_policy WHERE singleton")
+        .fetch_one(&mut connection).await?;
+    crate::volumes::mail_space(config, reserve, 1)?;
+    crate::volumes::require(
+        parent,
+        reserve,
+        (size as u64).saturating_mul(copies).saturating_add(extra),
+    )
+}
+
 pub async fn create(config: &Config, _config_path: &Path, output: &Path) -> Result<()> {
     create_archive(config, output, false).await
 }
@@ -223,6 +240,7 @@ pub(crate) async fn create_archive(config: &Config, output: &Path, indexed: bool
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    preflight(config, parent, if indexed { 3 } else { 2 }, 1024 * 1024).await?;
     let temporary = tempfile::Builder::new()
         .prefix(".solidmailer-backup-")
         .tempdir_in(parent)?;

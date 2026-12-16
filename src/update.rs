@@ -283,6 +283,13 @@ pub async fn update(
         return Ok(());
     }
     ensure_schema(config).await?;
+    backup::preflight(
+        config,
+        root,
+        0,
+        release.asset.size.saturating_add(128 * 1024 * 1024),
+    )
+    .await?;
     let service = Service::detect()?;
     let temporary = tempfile::Builder::new()
         .prefix(".download-")
@@ -363,6 +370,7 @@ pub async fn update(
         uuid::Uuid::new_v4()
     ));
     // A failed update must not discard the last successful rollback target.
+    backup::preflight(config, &backups, 2, 1024 * 1024).await?;
     let prior = previous_state(root, &previous);
     service.run("stop").await?;
     if let Err(error) = backup::create(config, config_path, &backup_path).await {
@@ -402,6 +410,46 @@ pub async fn update(
         release.manifest.version,
         backup_path.display()
     );
+    if let Err(e) = rotate_backups(&backups, &backup_path, config.update_backup_retention) {
+        eprintln!("Update completed. Backup rotation needs attention. {e}");
+    }
+    Ok(())
+}
+
+fn rotate_backups(dir: &Path, current: &Path, keep: usize) -> Result<()> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path == current {
+            continue;
+        }
+        let Some(stem) = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.strip_prefix("before-v"))
+            .and_then(|v| v.strip_suffix(".tar.gz"))
+        else {
+            continue;
+        };
+        if !stem.is_ascii() || stem.len() <= 37 {
+            continue;
+        }
+        let (version, suffix) = stem.split_at(stem.len() - 37);
+        if Version::parse(version).is_err()
+            || !suffix.starts_with('-')
+            || uuid::Uuid::parse_str(&suffix[1..]).is_err()
+        {
+            continue;
+        }
+        let file = fs::symlink_metadata(&path)?;
+        if file.is_file() {
+            files.push((file.modified()?, path));
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in files.into_iter().skip(keep.saturating_sub(1)) {
+        fs::remove_file(path)?;
+    }
     Ok(())
 }
 
@@ -806,7 +854,14 @@ async fn healthy(config: &Config, version: &str) -> Result<()> {
                     .await
                 {
                     if let Ok(status) = response.json::<serde_json::Value>().await {
-                        if status["version"].as_str() == Some(version) {
+                        if status["version"].as_str() == Some(version)
+                            && (status["configured"] == false
+                                || client
+                                    .get(format!("http://{address}/readyz"))
+                                    .send()
+                                    .await
+                                    .is_ok_and(|r| r.status().is_success()))
+                        {
                             return Ok(());
                         }
                     }
@@ -840,6 +895,23 @@ async fn ensure_schema(config: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn backup_rotation_preserves_current_custom_and_linked_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let generated = || root.join(format!("before-v0.2.3-{}.tar.gz", uuid::Uuid::new_v4()));
+        let current = generated();
+        let old = generated();
+        let unrelated = root.join("before-v0.2.3-personal.tar.gz");
+        let link = generated();
+        for path in [&current, &old, &unrelated] {
+            fs::write(path, "test").unwrap();
+        }
+        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+        rotate_backups(root, &current, 1).unwrap();
+        assert!(current.exists() && unrelated.exists() && link.is_symlink());
+        assert!(!old.exists());
+    }
     #[test]
     fn only_a_completed_switch_to_the_active_release_is_a_rollback_point() {
         let dir = tempfile::tempdir().unwrap();

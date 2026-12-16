@@ -1,5 +1,7 @@
 //! Managed backups. A single database lease covers manual and scheduled jobs.
 mod archive;
+mod full;
+pub use full::restore_server;
 mod remote;
 mod restore;
 pub use archive::unlock;
@@ -64,44 +66,68 @@ impl App {
         .fetch_all(&self.pool)
         .await?;
         Ok(
-            json!({"settings":policy,"jobs":jobs,"directory":self.config.data_dir.join("backups"),"key":self.recovery_path(),"key_created":self.recovery_path().is_file()}),
+            json!({"health":self.backup_health().await?,"settings":policy,"jobs":jobs,"directory":self.config.data_dir.join("backups"),"key":self.recovery_path(),"key_created":self.recovery_path().is_file()}),
         )
     }
-    pub async fn backup_schedule(&self, actor: &User, policy: Schedule) -> Result<()> {
+    pub(crate) async fn set_backup_policy(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        policy: Schedule,
+    ) -> Result<()> {
         ensure!(
             matches!(policy.schedule.as_str(), "off" | "daily" | "weekly")
                 && (0..24).contains(&policy.hour_utc)
                 && (1..=365).contains(&policy.retention),
             invalid("Invalid backup schedule")
         );
-        let mut tx = self.pool.begin().await?;
-        lock_admin(&mut tx, actor).await?;
         if let Some(s) = &policy.storage {
             s.validate()?;
             if !s.secret.is_empty() {
-                self.save_service_secret(&mut tx, "s3", Some(&s.secret))
-                    .await?;
+                self.save_service_secret(tx, "s3", Some(&s.secret)).await?;
             } else {
                 ensure!(
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS(SELECT 1 FROM snapshot_policy WHERE storage=$1)"
                     )
                     .bind(json!(s))
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?,
                     invalid("Enter the secret for this storage destination")
                 );
             }
         } else {
-            self.save_service_secret(&mut tx, "s3", None).await?;
+            self.save_service_secret(tx, "s3", None).await?;
         }
         sqlx::query("UPDATE snapshot_policy SET schedule=$1,hour_utc=$2,retention=$3,storage=$4")
             .bind(policy.schedule)
             .bind(policy.hour_utc)
             .bind(policy.retention)
             .bind(policy.storage.map(|s| json!(s)))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
+        Ok(())
+    }
+    pub(crate) async fn backup_health(&self) -> Result<Value> {
+        let policy = self.schedule().await?;
+        let remote = policy.storage.as_ref().map(|s| s.id());
+        let latest:Option<chrono::DateTime<chrono::Utc>>=sqlx::query_scalar("SELECT max(created_at) FROM snapshot_jobs WHERE remote=$1 AND remote_pruned_at IS NULL AND verified_at IS NOT NULL")
+            .bind(&remote).fetch_one(&self.pool).await?;
+        let age = if policy.schedule == "weekly" { 192 } else { 30 };
+        let offsite = if remote.is_none() {
+            "disabled"
+        } else if latest.is_none() {
+            "missing"
+        } else if latest.is_some_and(|t| t < chrono::Utc::now() - chrono::Duration::hours(age)) {
+            "stale"
+        } else {
+            "verified"
+        };
+        Ok(json!({"offsite":offsite,"last_offsite":latest,"schedule":policy.schedule}))
+    }
+    pub async fn backup_schedule(&self, actor: &User, policy: Schedule) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_admin(&mut tx, actor).await?;
+        self.set_backup_policy(&mut tx, policy).await?;
         directory::audit(&mut tx, actor, "backups.updated", "").await?;
         tx.commit().await?;
         Ok(())
@@ -218,8 +244,19 @@ impl App {
         let estimate: i64 = sqlx::query_scalar("SELECT pg_database_size(current_database())")
             .fetch_one(&mut *tx)
             .await?;
-        self.check_space(&mut tx, (estimate as u64).saturating_mul(3))
+        let reserve: i32 = sqlx::query_scalar("SELECT reserve_mib FROM traffic_policy")
+            .fetch_one(&mut *tx)
             .await?;
+        let source_size = if action == "create" {
+            0
+        } else {
+            fs::metadata(&dest)?.len()
+        };
+        crate::volumes::require(
+            root,
+            reserve,
+            (estimate as u64).max(source_size).saturating_mul(3),
+        )?;
         tx.commit().await?;
         if action == "create" {
             let plain = tmp.path().join("source.tar.gz");

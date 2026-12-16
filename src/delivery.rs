@@ -1,7 +1,7 @@
 use crate::{core::App, net::BoxConnection};
 use anyhow::{Context, Result, bail, ensure};
 use hickory_resolver::TokioResolver;
-use mail_send::{Credentials, SmtpClient, SmtpClientBuilder, smtp::message::Message};
+use mail_send::{Credentials, SmtpClient, SmtpClientBuilder, smtp::AssertReply};
 use sqlx::Row;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -55,33 +55,96 @@ pub async fn worker(app: Arc<App>, shutdown: CancellationToken) {
             }
         }
     };
-    while !shutdown.is_cancelled() {
-        if let Err(error) = attempt_notice(&app).await {
-            tracing::warn!(error=%error,"delivery failure notification remains pending");
-        }
-        // Stop taking new work, but let a claimed job record its SMTP result.
-        if shutdown.is_cancelled() {
-            break;
-        }
-        let delay = match attempt(&app, &resolver).await {
-            Ok(true) => continue,
-            Ok(false) => 2,
-            Err(error) => {
-                tracing::error!(error=%error,"outbound queue worker failed; stored messages remain queued");
-                5
+    // Keep outbound memory bounded independently of client transfer slots.
+    let budget = crate::limits::memory_limit() / 12 / app.config.max_message_bytes.max(1);
+    let count = app.config.outbound_workers.min(budget.clamp(2, 16));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..count {
+        let (app, resolver, shutdown) = (app.clone(), resolver.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            while !shutdown.is_cancelled() {
+                if index == 0
+                    && let Err(error) = attempt_notice(&app).await
+                {
+                    tracing::warn!(error=%error,"delivery failure notification remains pending");
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let delay = match attempt_unless_stopping(&app, &resolver, &shutdown).await {
+                    Ok(true) => continue,
+                    Ok(false) => 2,
+                    Err(error) => {
+                        tracing::error!(error=%error,"outbound delivery worker error");
+                        5
+                    }
+                };
+                tokio::select! {
+                    _=shutdown.cancelled()=>break,
+                    _=tokio::time::sleep(Duration::from_secs(delay))=>{}
+                }
             }
-        };
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        });
+    }
+    while let Some(join) = tasks.join_next().await {
+        if let Err(error) = join {
+            tracing::error!(error=%error,"delivery worker stopped");
         }
     }
 }
 
+async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::postgres::PgRow>> {
+    let mut tx = app.pool.begin().await?;
+    // Serialize only selection so simultaneous processes observe the same
+    // per-domain bound. No lock is held during DNS, SMTP or notice delivery.
+    sqlx::query("SELECT pg_advisory_xact_lock(833742956)")
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query(
+        "WITH busy AS (
+      SELECT lower(split_part(recipient,'@',2)) domain FROM queue
+      WHERE status='pending' AND NOT recovery_hold AND lease_until>now()
+      GROUP BY 1 HAVING count(*) >= $1
+    ), candidate AS (
+      SELECT q.id, lower(split_part(q.recipient,'@',2)) domain FROM queue q
+      LEFT JOIN delivery_turns d ON d.domain=lower(split_part(q.recipient,'@',2))
+      WHERE q.status='pending' AND NOT q.recovery_hold AND q.next_attempt<=now()
+        AND (q.lease_until IS NULL OR q.lease_until<=now())
+        AND lower(split_part(q.recipient,'@',2)) NOT IN (SELECT domain FROM busy)
+      ORDER BY d.started_at NULLS FIRST,q.next_attempt,q.id
+      LIMIT 1 FOR UPDATE OF q SKIP LOCKED
+    ), turn AS (
+      INSERT INTO delivery_turns SELECT domain,clock_timestamp() FROM candidate
+      ON CONFLICT(domain) DO UPDATE SET started_at=excluded.started_at
+    )
+    UPDATE queue q SET lease_until=now()+interval '15 minutes',lease_token=gen_random_uuid(),
+      attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*",
+    )
+    .bind(app.config.outbound_per_domain as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // A worker might have been waiting on the pool or the selection lock
+    // while another worker began draining. Do not commit any new lease then.
+    if shutdown.is_cancelled() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(row)
+}
+
 pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
-    let row=sqlx::query("WITH candidate AS (SELECT id FROM queue WHERE status='pending' AND NOT recovery_hold AND next_attempt<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_attempt,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue q SET lease_until=now()+interval '15 minutes',lease_token=gen_random_uuid(),attempts=attempts+1 FROM candidate c WHERE q.id=c.id RETURNING q.*")
-        .fetch_optional(&app.pool).await?;
-    let Some(row) = row else { return Ok(false) };
+    attempt_unless_stopping(app, resolver, &CancellationToken::new()).await
+}
+
+async fn attempt_unless_stopping(
+    app: &App,
+    resolver: &TokioResolver,
+    shutdown: &CancellationToken,
+) -> Result<bool> {
+    let Some(row) = claim(app, shutdown).await? else {
+        return Ok(false);
+    };
     let id: Uuid = row.get("id");
     let lease: Uuid = row.get("lease_token");
     let blob: Uuid = row.get("blob_id");
@@ -93,21 +156,24 @@ pub async fn attempt(app: &App, resolver: &TokioResolver) -> Result<bool> {
         .bind(blob)
         .fetch_one(&app.pool)
         .await?;
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(180),
-        send(
-            app,
-            resolver,
-            &sender,
-            &recipient,
-            &raw,
-            !row.get::<bool, _>("tls_report"),
-        ),
-    )
-    .await;
-    let outcome = match outcome {
-        Ok(value) => value,
-        Err(_) => Err(anyhow::anyhow!("Delivery attempt timed out")),
+    let delivery = send(
+        app,
+        resolver,
+        &sender,
+        &recipient,
+        &raw,
+        !row.get::<bool, _>("tls_report"),
+    );
+    tokio::pin!(delivery);
+    let outcome = loop {
+        tokio::select! {
+            result=&mut delivery => break result,
+            _=tokio::time::sleep(Duration::from_secs(240))=>{
+                let held=sqlx::query("UPDATE queue SET lease_until=now()+interval '15 minutes' WHERE id=$1 AND lease_token=$2 AND status='pending'")
+                    .bind(id).bind(lease).execute(&app.pool).await?;
+                ensure!(held.rows_affected()==1,"Delivery lease expired");
+            }
+        }
     };
     match outcome {
         Ok(client) => {
@@ -269,7 +335,7 @@ async fn send(
             .map_err(anyhow::Error::msg)?
             .implicit_tls(relay.implicit_tls)
             .helo_host(&settings.hostname)
-            .timeout(Duration::from_secs(60));
+            .timeout(Duration::from_secs(300));
         if managed.is_some() {
             let addresses = crate::transport::public_addresses(resolver, &relay.host).await?;
             builder.addr = SocketAddr::new(addresses[0], relay.port).to_string();
@@ -289,11 +355,14 @@ async fn send(
                         .parse::<IpAddr>()
                         .is_ok_and(|ip| ip.is_loopback()) =>
             {
-                boxed(builder.connect_plain().await?)
+                boxed(
+                    tokio::time::timeout(Duration::from_secs(600), builder.connect_plain())
+                        .await??,
+                )
             }
             Err(error) => return Err(error.into()),
         };
-        client.send(Message::new(sender, [recipient], raw)).await?;
+        transmit(&mut client, sender, recipient, raw).await?;
         return Ok(client);
     }
     let domain = recipient
@@ -399,7 +468,7 @@ async fn send(
                 .map_err(anyhow::Error::msg)?
                 .implicit_tls(false)
                 .helo_host(&settings.hostname)
-                .timeout(Duration::from_secs(30));
+                .timeout(Duration::from_secs(300));
             builder.addr = SocketAddr::new(address, 25).to_string();
             if let Some(connector) = &route.connector {
                 builder.tls_connector = connector.clone();
@@ -419,7 +488,10 @@ async fn send(
             let client = match connected {
                 Ok(client) => Ok(boxed(client)),
                 Err(mail_send::Error::MissingStartTls) if !route.strict => {
-                    builder.connect_plain().await.map(boxed)
+                    tokio::time::timeout(Duration::from_secs(600), builder.connect_plain())
+                        .await
+                        .unwrap_or(Err(mail_send::Error::Timeout))
+                        .map(boxed)
                 }
                 Err(mail_send::Error::Tls(_)) if !route.strict => builder
                     .clone()
@@ -430,7 +502,7 @@ async fn send(
                 Err(error) => Err(error),
             };
             match client {
-                Ok(mut client) => match client.send(Message::new(sender, [recipient], raw)).await {
+                Ok(mut client) => match transmit(&mut client, sender, recipient, raw).await {
                     Ok(_) => return Ok(client),
                     Err(error) => {
                         let permanent = matches!(&error,mail_send::Error::UnexpectedReply(reply) if reply.code/100==5);
@@ -448,6 +520,50 @@ async fn send(
         Some(error) => Err(error),
         None => bail!("No permitted public SMTP destination is available for this domain"),
     }
+}
+
+// RFC 5321 `4.5.3.2. The final DATA reply can legitimately take
+// ten minutes. Do not spend that budget on the upload or on earlier commands.
+async fn transmit(
+    client: &mut SmtpClient<BoxConnection>,
+    sender: &str,
+    recipient: &str,
+    raw: &[u8],
+) -> mail_send::Result<()> {
+    use tokio::{io::AsyncWriteExt, time::timeout};
+    client.timeout = Duration::from_secs(300);
+    client.mail_from(sender, &Default::default()).await?;
+    client.rcpt_to(recipient, &Default::default()).await?;
+    client.timeout = Duration::from_secs(120);
+    client.cmd(b"DATA\r\n").await?.assert_code(354)?;
+    let mut start = true;
+    let mut buffer = Vec::with_capacity(32770);
+    for chunk in raw.chunks(16384) {
+        buffer.clear();
+        for &b in chunk {
+            if start && b == b'.' {
+                buffer.push(b'.');
+            }
+            buffer.push(b);
+            start = b == b'\n';
+        }
+        timeout(Duration::from_secs(180), client.stream.write_all(&buffer))
+            .await
+            .map_err(|_| mail_send::Error::Timeout)??;
+    }
+    timeout(Duration::from_secs(180), async {
+        if !raw.ends_with(b"\r\n") {
+            client.stream.write_all(b"\r\n").await?;
+        }
+        client.stream.write_all(b".\r\n").await?;
+        client.stream.flush().await
+    })
+    .await
+    .map_err(|_| mail_send::Error::Timeout)??;
+    timeout(Duration::from_secs(600), client.read())
+        .await
+        .map_err(|_| mail_send::Error::Timeout)??
+        .assert_positive_completion()
 }
 
 fn boxed<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(

@@ -1,3 +1,4 @@
+mod pitr;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -40,6 +41,9 @@ enum Command {
         /// Disable local Rspamd scanning at first setup.
         #[arg(long)]
         without_rspamd: bool,
+        /// Extra local mail storage mounts (PostgreSQL, WAL or tablespaces).
+        #[arg(long)]
+        storage_volume: Vec<PathBuf>,
     },
     /// Validate configuration and database connectivity.
     Check,
@@ -55,6 +59,9 @@ enum Command {
     /// Schedule, run, verify and recover encrypted backups.
     #[command(subcommand)]
     Snapshots(SnapshotCommand),
+    /// Archive PostgreSQL WAL and stage point-in-time recovery as the cluster owner.
+    #[command(subcommand)]
+    Pitr(pitr::Action),
     /// Transfer messages, accounts, contacts and calendars.
     #[command(subcommand)]
     Migrate(MigrationCommand),
@@ -103,6 +110,18 @@ enum Command {
     Backup {
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Validate or restore a full backup on a fresh, stopped installation.
+    Restore {
+        source: PathBuf,
+        /// Required for encrypted .smbak snapshots.
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Write the checked backup to the empty destination, then run recovery.
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        uid_validity_floor: Option<u32>,
     },
     /// Complete an offline database/file restore and invalidate cached client state.
     Recover {
@@ -333,6 +352,8 @@ enum TrafficCommand {
         tracking_days: Option<i32>,
         #[arg(long)]
         reserve_mib: Option<i32>,
+        #[arg(long)]
+        storage_warning_percent: Option<i32>,
     },
     Track {
         #[arg(default_value = "")]
@@ -541,6 +562,9 @@ fn main() -> Result<()> {
         ))
         .init();
     let cli = Cli::parse();
+    if let Command::Pitr(action) = cli.command {
+        return pitr::run(action);
+    }
     let mut inputs = Inputs::default();
     let data_operation = matches!(
         cli.command,
@@ -562,6 +586,7 @@ fn main() -> Result<()> {
             | Command::Snapshots(_)
             | Command::Migrate(_)
             | Command::Spam(_)
+            | Command::Restore { .. }
             | Command::Recover { .. }
     );
     if data_operation && rustix::process::geteuid().is_root() {
@@ -649,6 +674,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
             data_dir,
             http_bind,
             without_rspamd,
+            storage_volume,
         } => {
             let database_url = std::env::var("SOLIDMAILER_DATABASE_URL")
                 .context("Set SOLIDMAILER_DATABASE_URL before creating the configuration")?;
@@ -657,6 +683,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
                 data_dir,
                 http_bind,
                 setup_rspamd: !without_rspamd,
+                storage_volumes: storage_volume,
                 ..Config::default()
             };
             config.validate()?;
@@ -719,6 +746,33 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
         Command::Rollback => {
             let config = load_config(&cli.config, &inputs)?;
             solidmailer::update::rollback(&config).await?;
+        }
+        Command::Restore {
+            source,
+            key,
+            apply,
+            uid_validity_floor,
+        } => {
+            let config = load_config(&cli.config, &inputs)?;
+            match solidmailer::snapshots::restore_server(
+                &config,
+                &source,
+                key.as_deref(),
+                apply,
+                uid_validity_floor,
+            )
+            .await?
+            {
+                None => println!(
+                    "Backup and empty destination verified. Repeat with --apply to restore."
+                ),
+                Some(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    println!(
+                        "Recovery complete. Review restored-config.toml in the data directory against the installed configuration. Run solidmailer check, start the service and review held deliveries."
+                    );
+                }
+            }
         }
         Command::Recover { uid_validity_floor } => {
             let config = load_config(&cli.config, &inputs)?;
@@ -1081,6 +1135,7 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                     expire_hours,
                     tracking_days,
                     reserve_mib,
+                    storage_warning_percent,
                 } => {
                     let old: Policy = serde_json::from_value(
                         app.traffic_settings(&actor).await?["policy"].clone(),
@@ -1091,6 +1146,8 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                         expire_hours: expire_hours.unwrap_or(old.expire_hours),
                         tracking_days: tracking_days.unwrap_or(old.tracking_days),
                         reserve_mib: reserve_mib.unwrap_or(old.reserve_mib),
+                        storage_warning_percent: storage_warning_percent
+                            .unwrap_or(old.storage_warning_percent),
                     };
                     app.update_traffic_policy(&actor, policy).await?;
                     json!(policy)

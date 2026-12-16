@@ -26,6 +26,7 @@ pub async fn connection(
     let mut greeting = String::new();
     let mut sender: Option<Principal> = None;
     let mut envelope: Option<String> = None;
+    let mut expected_bytes = 1i64;
     let mut recipients = Vec::new();
     let mut authentication_failures = 0;
     let mut messages = 0;
@@ -170,9 +171,11 @@ pub async fn connection(
                 match address_argument(argument, "FROM", true) {
                     Ok((address, parameters)) => {
                         let mut valid = true;
+                        expected_bytes = 1;
                         for parameter in parameters.split_whitespace() {
                             if let Some((name, value)) = parameter.split_once('=') {
                                 if name.eq_ignore_ascii_case("SIZE") {
+                                    expected_bytes = value.parse::<i64>().unwrap_or(1).max(1);
                                     if !value
                                         .parse::<usize>()
                                         .is_ok_and(|size| size <= app.config.max_message_bytes)
@@ -229,6 +232,28 @@ pub async fn connection(
                             wire.write("550 5.7.1 Recipient unavailable or relaying denied\r\n")
                                 .await?;
                             continue;
+                        }
+                        // A 452 here applies only to this address. DATA still
+                        // commits atomically and rechecks the actual stored size.
+                        if local.is_some() {
+                            match crate::delivery_store::recipient_room(
+                                &app,
+                                &address,
+                                expected_bytes,
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    wire.write("452 4.2.2 Mailbox quota exceeded\r\n").await?;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    wire.write("451 4.3.0 Unable to check recipient storage\r\n")
+                                        .await?;
+                                    continue;
+                                }
+                            }
                         }
                         if !recipients.contains(&address) {
                             recipients.push(address);

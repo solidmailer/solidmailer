@@ -66,6 +66,8 @@ impl App {
     }
     pub(crate) async fn sample(&self) -> Result<Value> {
         let start = cpu();
+        let threshold = self.traffic_policy().await?.storage_warning_percent;
+        let volumes = crate::volumes::status(&self.config, threshold);
         let data = rustix::fs::statvfs(&self.config.data_dir)?;
         let (ram, available) = memory().unwrap_or_default();
         let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('database',pg_database_size(current_database()),'postgres',current_setting('server_version'),
@@ -125,7 +127,7 @@ impl App {
             .map(|(name, address)| json!({"service":name,"port":address.map(|a|a.port())}))
             .collect();
         Ok(
-            json!({"cpu":load,"memory":ram,"memory_used":ram.saturating_sub(available),"disk":data.f_blocks.saturating_mul(data.f_frsize),
+            json!({"volumes":volumes,"storage_warning_percent":threshold,"cpu":load,"memory":ram,"memory_used":ram.saturating_sub(available),"disk":data.f_blocks.saturating_mul(data.f_frsize),
             "disk_free":data.f_bavail.saturating_mul(data.f_frsize),"database":row["database"],"details":row,"rspamd":scanner,"clamav":clam,
             "services":services,"time":chrono::Utc::now()}),
         )

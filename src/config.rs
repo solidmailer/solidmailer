@@ -65,6 +65,10 @@ pub struct Config {
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
     pub database_connections: u32,
+    pub outbound_workers: usize,
+    pub outbound_per_domain: usize,
+    pub storage_volumes: Vec<PathBuf>,
+    pub update_backup_retention: usize,
     pub database_statement_timeout_secs: u32,
     pub database_lock_timeout_secs: u32,
     pub allow_insecure_auth_on_loopback: bool,
@@ -133,6 +137,10 @@ impl Default for Config {
             max_connections: 256,
             max_connections_per_ip: 64,
             database_connections: 16,
+            outbound_workers: 3,
+            outbound_per_domain: 1,
+            storage_volumes: Vec::new(),
+            update_backup_retention: 2,
             database_statement_timeout_secs: 60,
             database_lock_timeout_secs: 15,
             allow_insecure_auth_on_loopback: false,
@@ -167,11 +175,26 @@ impl Config {
         if let Ok(value) = std::env::var("SOLIDMAILER_DATABASE_URL") {
             config.database_url = value;
         }
+        crate::volumes::discover_local(&mut config);
         config.validate()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=16).contains(&self.outbound_workers)
+                && (1..=self.outbound_workers).contains(&self.outbound_per_domain),
+            "Invalid outbound concurrency"
+        );
+        ensure!(
+            (1..=30).contains(&self.update_backup_retention),
+            "Invalid storage policy"
+        );
+        ensure!(
+            self.storage_volumes.len() <= 16
+                && self.storage_volumes.iter().all(|p| p.is_absolute()),
+            "Use absolute storage volume paths"
+        );
         ensure!(
             (1..=4096).contains(&self.max_connections_per_ip),
             "max_connections_per_ip must be between 1 and 4096"

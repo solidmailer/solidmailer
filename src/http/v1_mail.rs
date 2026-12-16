@@ -15,8 +15,9 @@ use axum::{
     routing::{get, post, put},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<HttpState> {
@@ -28,6 +29,7 @@ pub(super) fn routes() -> Router<HttpState> {
         )
         .route("/api/v1/messages", get(messages))
         .route("/api/v1/messages/send", post(send))
+        .route("/api/v1/deliveries/{id}", get(delivery))
         .route("/api/v1/messages/{id}", get(message))
         .route("/api/v1/messages/{id}/raw", get(raw))
         .route("/api/v1/messages/{id}/attachments/{index}", get(attachment))
@@ -284,14 +286,14 @@ async fn move_message(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Attachment {
     name: String,
     content_type: String,
     content_base64: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Outgoing {
     from: Option<String>,
@@ -407,6 +409,7 @@ impl Outgoing {
 async fn send(
     State(s): State<HttpState>,
     Extension(c): Extension<Client>,
+    headers: axum::http::HeaderMap,
     Json(input): Json<Outgoing>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let slot = s
@@ -417,25 +420,60 @@ async fn send(
         .map_err(|_| CoreError::RateLimited)?;
     let primary = c.actor.email.clone();
     let max = s.app.config.max_message_bytes;
-    let prepared = tokio::task::spawn_blocking(move || {
+    ensure_key(&headers)?;
+    let key = headers
+        .get("idempotency-key")
+        .map(|v| Sha256::digest(v.as_bytes()).to_vec());
+    let (prepared, payload) = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        input.build(primary, max)
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &input)?;
+        Ok::<_, anyhow::Error>((input.build(primary, max)?, digest.finalize().to_vec()))
     })
     .await??;
-    let jobs = s
-        .app
-        .deliver_with_sent(
+    let mut receipt = crate::mail_events::Receipt {
+        id: Uuid::new_v4(),
+        owner: c.actor.id,
+        key_id: c.key_id,
+        key,
+        payload,
+        result: json!({"message_id":prepared.message_id,"accepted":prepared.recipients.len()}),
+    };
+    s.app
+        .deliver_transaction(
             &prepared.from,
             &prepared.recipients,
             prepared.raw,
             Some(&c.actor),
             true,
+            receipt.id,
+            None,
+            Some(&mut receipt),
         )
         .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(
-            json!({"message_id":prepared.message_id,"accepted":prepared.recipients.len(),"queued":jobs.len()}),
-        ),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(receipt.result)))
+}
+
+fn ensure_key(headers: &axum::http::HeaderMap) -> Result<()> {
+    ensure!(
+        headers.get_all("idempotency-key").iter().count() <= 1
+            && headers
+                .get("idempotency-key")
+                .is_none_or(|v| (1..=128).contains(&v.len())
+                    && v.as_bytes().iter().all(u8::is_ascii_graphic)),
+        invalid("Use one Idempotency-Key with 1 to 128 visible ASCII characters")
+    );
+    Ok(())
+}
+
+async fn delivery(
+    State(s): State<HttpState>,
+    Extension(c): Extension<Client>,
+    Path(id): Path<Uuid>,
+) -> Output {
+    let v:Value=sqlx::query_scalar("SELECT a.result || jsonb_build_object('created_at',a.created_at,
+      'recipients',(SELECT jsonb_agg(jsonb_build_object('recipient',r.recipient,'status',r.state,'attempts',r.attempts,'updated_at',r.updated_at) ORDER BY r.recipient) FROM api_send_recipients r WHERE r.send_id=a.id))
+      FROM api_sends a WHERE a.id=$1 AND a.owner_id=$2 AND a.key_id=$3")
+        .bind(id).bind(c.actor.id).bind(c.key_id).fetch_optional(&s.app.pool).await?.ok_or(CoreError::NotFound)?;
+    Ok(Json(v))
 }

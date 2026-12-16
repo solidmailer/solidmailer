@@ -174,6 +174,9 @@ try {
   await page.getByLabel(/^Password/).fill(fixture.operatorPassword);
   await page.getByLabel('Confirm password', { exact: true }).fill(fixture.operatorPassword);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await page.getByText('Encrypted backups', { exact: true }).click();
+  await expect(page.getByLabel('Schedule', { exact: true })).toHaveValue('daily');
+  await expect(page.getByLabel('Copies to keep')).toHaveValue('7');
   await page.getByLabel('TLS certificates', { exact: true }).selectOption('manual');
   await expect(page.getByLabel('Certificate contact email')).toHaveCount(0);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();

@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.4 · 2026-12-16
+
+- Send to independent destinations in parallel. Limit concurrent deliveries
+  per domain, rotate destinations fairly and renew leases during long SMTP
+  exchanges. Warn when the queue is delayed or stalled.
+- Check mailbox and forwarding quotas at each SMTP recipient. Recheck actual
+  storage atomically after DATA.
+- Add [retry-safe API sends](docs/API.md#safe-retries-and-delivery-status),
+  per-recipient delivery status and optional signed mail webhooks.
+- Show [storage usage](docs/OPERATIONS.md#storage) and configurable warnings for
+  mail, PostgreSQL and backup volumes. Check available space before backups
+  and updates. Rotate old pre-update backups after successful upgrades.
+- Default new setups to seven daily encrypted backups. Report off-site backup
+  health. Add [guided full recovery](docs/BACKUPS.md#restore-to-a-fresh-vps)
+  and optional PostgreSQL point-in-time recovery. Upgrades keep the existing
+  backup policy.
+
 ## v0.2.3 · 2026-12-16
 
 - Rename the Linux installer to `install_solidmailer.sh`. Existing installations

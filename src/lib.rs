@@ -23,6 +23,7 @@ pub mod jmap;
 pub mod limits;
 pub mod logging;
 pub mod mail;
+mod mail_events;
 mod mail_index;
 mod mail_security;
 mod mailbox_store;
@@ -46,6 +47,7 @@ pub mod traffic;
 pub mod transport;
 mod two_factor;
 pub mod update;
+mod volumes;
 mod web;
 pub mod xml;
 

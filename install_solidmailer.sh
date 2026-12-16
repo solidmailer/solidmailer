@@ -19,7 +19,7 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install_solidmailer.sh [--version 0.2.3] [--database-url-file /private/file]
+Usage: sh install_solidmailer.sh [--version 0.2.4] [--database-url-file /private/file]
                                 [--release-dir /path/to/signed/release]
                                 [--no-start] [--without-rspamd]
 
@@ -451,6 +451,24 @@ install -d -o solidmailer -g solidmailer -m 700 /var/lib/solidmailer
 mv -- "$sm_stage" "$sm_root/releases/v$sm_version"
 sm_stage=
 set -- init
+if [ -z "$sm_database_file" ] && "$sm_root/releases/v$sm_version/solidmailer" init --help | grep -q -- '--storage-volume'; then
+    # Monitor the actual filesystems without granting access to PGDATA.
+    sm_pg_data=$(as_postgres "$sm_pg_bin/psql" -XAt -p "$sm_pg_port" -c 'SHOW data_directory')
+    python3 -I - "$sm_pg_data" > "$sm_tmp/storage-mounts" <<'PY'
+import os,pathlib,sys
+data=pathlib.Path(sys.argv[1])
+mounts=set()
+for target in [data,data/'pg_wal',*(data/'pg_tblspc').iterdir()]:
+    p=target.resolve(strict=True)
+    while not os.path.ismount(p):
+        p=p.parent
+    if '\n' in str(p):
+        raise SystemExit("Invalid PostgreSQL mount")
+    mounts.add(str(p))
+print(*sorted(mounts),sep='\n')
+PY
+    while IFS= read -r sm_mount; do set -- "$@" --storage-volume "$sm_mount"; done < "$sm_tmp/storage-mounts"
+fi
 if [ "$sm_rspamd" = no ]; then set -- "$@" --without-rspamd; fi
 SOLIDMAILER_DATABASE_URL="$sm_database_url" "$sm_root/releases/v$sm_version/solidmailer" "$@"
 chown root:solidmailer /etc/solidmailer/config.toml

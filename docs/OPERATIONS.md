@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.3
+# Operating solidMailer 0.2.4
 
 Start with **Overview** for the setup checklist, resource use and the previous
 24 hourly buckets. The main service runs the mail protocols, both browser
@@ -45,6 +45,47 @@ Retention defaults to 14 days. The queue holds at most 25,000 messages or
 alignment. Mailbox feedback is retained for 90 days.
 
 ## Delivery and DNS
+
+During SMTP, the server checks local recipient storage at `RCPT TO`, including
+aliases and forwarding targets. A full destination gets `452 4.2.2`. The
+sender can continue with the other recipients. A declared `SIZE` allows an
+early check against that size. The final transaction checks actual storage
+again. A larger message, extra headers, concurrent mail or an omitted size can
+still cause the entire DATA transaction to be deferred without partial writes.
+
+Outbound delivery uses up to three concurrent workers by default, with one
+active delivery per recipient domain. The oldest turn gets priority after
+domains that have yet to send. Configure `outbound_workers` (1–16) and
+`outbound_per_domain` (1 up to the worker count) in the server configuration.
+The memory budget can reduce the active count. Restart to apply changes.
+The [SMTP phase timeouts](https://www.rfc-editor.org/rfc/rfc5321#section-4.5.3.2)
+allow up to five minutes for MAIL and RCPT, two for starting DATA, three per
+write block and ten for the final reply. Workers renew leases during long
+deliveries. Delivery alerts flag mail waiting over an hour and overdue
+queues with no new attempts for ten minutes. Held recovery items are excluded.
+
+### Storage
+
+**Monitoring → Storage** lists paths with free and total capacity. Paths
+on the same volume share free space. In **Server settings → Delivery &
+storage**, choose a warning threshold (default 90% used) and disk reserve.
+Mail writes and readiness check the mail data volume and configured local
+database mounts. Snapshot and update checks also estimate working space on
+their destination. Keep additional headroom for database growth, WAL and
+concurrent activity. These estimates cannot reserve disk blocks.
+
+The installer records local PostgreSQL data, WAL and tablespace mounts in
+`storage_volumes`. On existing installations, conventional local mounts are
+detected when the list is empty. For other local layouts, configure absolute
+mount paths accessible to the service, for example `storage_volumes = ["/pgdata",
+"/pgwal"]`. Monitor remote PostgreSQL storage on its own host.
+
+After a successful update, `update_backup_retention` keeps the latest two
+automatic pre-update archives by default (1–30). This setting is independent
+of the [scheduled backup policy](BACKUPS.md). Existing backup schedules stay
+unchanged when you upgrade.
+
+### Daily operations
 
 - Use **Tracking** to follow a trace across recipients and retries. Search by
   address, message ID or dates. **Queue** shows pending mail and retry controls.
@@ -118,7 +159,7 @@ sudo solidmailer restart
 
 ## Move data
 
-Versions 0.2.0 through 0.2.3 share database generation 6. For a migration from
+Versions 0.2.0 through 0.2.4 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

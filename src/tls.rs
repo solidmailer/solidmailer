@@ -493,7 +493,7 @@ fn certificate_info(pem: &[u8]) -> Result<CertificateInfo> {
     })
 }
 
-fn install_pair(directory: &Path, certificate: &str, key: &str) -> Result<()> {
+pub(crate) fn install_pair(directory: &Path, certificate: &str, key: &str) -> Result<()> {
     make_config(certificate.as_bytes(), key.as_bytes())?;
     let name = Uuid::new_v4().to_string();
     let version = directory.join("versions").join(&name);

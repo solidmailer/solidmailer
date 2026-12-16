@@ -177,6 +177,14 @@ impl Prepared {
         .bind(self.rate)
         .execute(&mut **tx)
         .await?;
+        if !self.enabled {
+            // Keep the configured destination but never resume an old event backlog.
+            sqlx::raw_sql(
+                "UPDATE mail_webhook SET revision=gen_random_uuid(); DELETE FROM mail_webhook_jobs",
+            )
+            .execute(&mut **tx)
+            .await?;
+        }
         sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'api.settings',$2)")
             .bind(actor)
             .bind(if self.enabled { "enabled" } else { "disabled" })
@@ -219,7 +227,7 @@ impl App {
         .await?;
         Ok(
             json!({"enabled":p.enabled,"basic_username":p.basic_username,"allowed_ips":p.allowed_ips,
-            "requests_per_minute":p.requests_per_minute,"revision":p.revision,"keys":keys}),
+            "requests_per_minute":p.requests_per_minute,"revision":p.revision,"keys":keys,"webhook":self.hook_status().await?}),
         )
     }
 

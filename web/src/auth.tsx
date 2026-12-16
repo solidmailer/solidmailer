@@ -1,3 +1,4 @@
+import { BackupFields, backupSettings } from './backup-fields';
 import { textLabel } from './ui';
 import { useState } from 'react';
 import { SetupApi, basicSettings } from './api-access';
@@ -293,6 +294,7 @@ function SetupWizard() {
             claim_token: text(data, 'claim_token'),
             hostname: text(data, 'hostname'),
             webmail: webmailSettings(data, server),
+            backups: backupSettings(data),
             api: data.has('api_enabled')
               ? { enabled: true, basic: basicSettings(data) }
               : undefined,
@@ -412,6 +414,11 @@ function SetupWizard() {
           )}
           <Alerts />
           <SetupApi />
+          <details>
+            <summary>Encrypted backups</summary>
+            <BackupFields />
+            <small>Save a separate copy of the recovery key after your first backup.</small>
+          </details>
         </div>
         <div hidden={step !== 3}>
           <label className="checkbox">

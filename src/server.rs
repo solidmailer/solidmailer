@@ -102,6 +102,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     let cleanup = tokio::spawn(housekeeping(app.clone()));
     let scheduled = tokio::spawn(crate::jmap::scheduled_worker(app.clone()));
     let backups = tokio::spawn(crate::snapshots::worker(app.clone()));
+    let hooks = tokio::spawn(crate::mail_events::worker(app.clone()));
     let monitor = tokio::spawn(provider_loop(app.clone()));
     let outcome = tokio::select! {
         signal=shutdown_signal()=>signal,
@@ -132,7 +133,8 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     scheduled.abort();
     backups.abort();
     monitor.abort();
-    let _ = tokio::join!(renewal, cleanup, monitor, backups, scheduled);
+    hooks.abort();
+    let _ = tokio::join!(renewal, cleanup, monitor, backups, scheduled, hooks);
     app.pool.close().await;
     outcome
 }
@@ -280,6 +282,7 @@ async fn housekeeping(app: Arc<App>) {
             app.trim_spam().await?;
             sqlx::query("DELETE FROM dkim_rotation WHERE retire_at<now()").execute(&app.pool).await?;
             sqlx::query("DELETE FROM aggregate_reports WHERE received_at<now()-interval '90 days'").execute(&app.pool).await?;
+            sqlx::raw_sql("DELETE FROM delivery_turns WHERE started_at<now()-interval '7 days'; DELETE FROM api_sends WHERE created_at<now()-interval '90 days' AND NOT EXISTS(SELECT FROM api_send_recipients r WHERE r.send_id=api_sends.id AND r.state IN ('queued','deferred')); DELETE FROM mail_webhook_jobs WHERE created_at<now()-interval '7 days'").execute(&app.pool).await?;
             app.server_alerts().await?;
             app.tls_maintenance().await?;
             Ok::<_,anyhow::Error>(())

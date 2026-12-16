@@ -98,6 +98,10 @@ impl App {
         let long_polls = (config.max_connections / 4).clamp(1, 128);
         std::fs::create_dir_all(&config.data_dir).context("Cannot create data directory")?;
         let mut database_lease = db::maintenance(&config).await?;
+        ensure!(
+            !config.data_dir.join(".restore-in-progress").try_exists()?,
+            "Offline restore incomplete. See the recovery guide before starting"
+        );
         sqlx::query("SET idle_session_timeout=0")
             .execute(&mut database_lease)
             .await?;
@@ -726,6 +730,31 @@ impl App {
         trace: Uuid,
         screening: Option<crate::screening::Decision>,
     ) -> Result<Vec<Uuid>> {
+        self.deliver_transaction(
+            envelope_from,
+            recipients,
+            raw,
+            sender,
+            save_sent,
+            trace,
+            screening,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deliver_transaction(
+        &self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw: Vec<u8>,
+        sender: Option<&User>,
+        save_sent: bool,
+        trace: Uuid,
+        screening: Option<crate::screening::Decision>,
+        mut receipt: Option<&mut crate::mail_events::Receipt>,
+    ) -> Result<Vec<Uuid>> {
         let raw = mail::canonicalize(raw).map_err(invalid)?;
         let normalized_from = if envelope_from.is_empty() && sender.is_none() {
             String::new()
@@ -779,6 +808,12 @@ impl App {
                 ensure!(permitted, CoreError::Forbidden);
             }
         }
+        if let Some(record) = receipt.as_deref_mut()
+            && record.replay(&mut tx).await?
+        {
+            tx.commit().await?;
+            return Ok(vec![]);
+        }
         let mut plan =
             crate::delivery_store::resolve(&mut tx, recipients, sender.is_some(), envelope_from)
                 .await?;
@@ -806,6 +841,11 @@ impl App {
             None,
         )
         .await?;
+        if let Some(record) = receipt {
+            record
+                .finish(&mut tx, recipients, outcome.jobs.len())
+                .await?;
+        }
         tx.commit().await?;
         for (owner, seq) in outcome.notices {
             self.notify(owner, seq, "Email");

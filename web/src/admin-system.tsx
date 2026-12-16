@@ -1,18 +1,8 @@
+import { BackupFields, backupSettings, type BackupPolicy } from './backup-fields';
 import { useState } from 'react';
 import { api, bytes, date } from './api';
 import { ActionForm, Field, Modal, Notice, text } from './ui';
-import {
-  Check,
-  Fields,
-  NumberField,
-  Password,
-  Pending,
-  Table,
-  Title,
-  root,
-  secret,
-  usePanel,
-} from './admin-tools';
+import { Check, Pending, Table, Title, root, secret, usePanel } from './admin-tools';
 import type { Notify, Row } from './admin-tools';
 
 interface Job {
@@ -27,12 +17,8 @@ interface Job {
   bytes: number;
 }
 interface Archives {
-  settings: {
-    schedule: string;
-    hour_utc: number;
-    retention: number;
-    storage?: Record<string, string>;
-  };
+  settings: BackupPolicy;
+  health: { offsite: 'disabled' | 'missing' | 'stale' | 'verified'; last_offsite: string | null };
   key: string;
   directory: string;
   key_created: boolean;
@@ -40,12 +26,10 @@ interface Archives {
 }
 export function Backups({ notify }: { notify: Notify }) {
   const panel = usePanel<Archives>('backups', notify, 12000);
-  const [remote, setRemote] = useState<boolean>();
   const [restore, pick] = useState<Job>();
   if (!panel.data) return <Pending error={panel.error} />;
   const data = panel.data,
-    s = data.settings,
-    enabled = remote ?? !!s.storage;
+    s = data.settings;
   const busy = data.jobs.some((j) => ['pending', 'running'].includes(j.status));
   const run = (action: string, snapshot?: string) =>
     panel.act(() => api(root + 'backups', 'POST', { action, snapshot }), 'Operation queued.');
@@ -64,6 +48,24 @@ export function Backups({ notify }: { notify: Notify }) {
       <section className="card">
         <h2>Encrypted snapshots</h2>
         <p className="muted">{data.directory}</p>
+        {data.health.offsite === 'verified' ? (
+          <p>Off-site backup verified · {date(data.health.last_offsite!)}</p>
+        ) : (
+          <Notice error={data.health.offsite === 'stale'}>
+            {data.health.offsite === 'disabled'
+              ? 'Backups are local only.'
+              : data.health.offsite === 'stale'
+                ? 'The last off-site backup is overdue.'
+                : 'No verified off-site backup yet.'}
+          </Notice>
+        )}
+        <a
+          href="https://github.com/solidmailer/solidmailer/blob/v0.2.4/docs/BACKUPS.md"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Recovery guide
+        </a>
         <Notice>
           Keep an offline copy of the recovery key{' '}
           {data.key_created ? '' : 'after the first backup '}at <code>{data.key}</code>.
@@ -73,64 +75,12 @@ export function Backups({ notify }: { notify: Notify }) {
           <ActionForm
             key={JSON.stringify(s)}
             action={async (f) => {
-              await api(root + 'backups', 'PUT', {
-                schedule: text(f, 'schedule'),
-                hour_utc: Number(f.get('hour_utc')),
-                retention: Number(f.get('retention')),
-                storage: enabled
-                  ? {
-                      endpoint: text(f, 'endpoint'),
-                      bucket: text(f, 'bucket'),
-                      region: text(f, 'region'),
-                      access_key: text(f, 'access_key'),
-                      secret: secret(f, 'secret'),
-                    }
-                  : null,
-              });
+              await api(root + 'backups', 'PUT', backupSettings(f));
               notify('Backup schedule saved.');
               panel.refresh();
             }}
           >
-            <div className="pair">
-              <Field label="Schedule">
-                <select name="schedule" defaultValue={s.schedule}>
-                  <option value="off">Manual</option>
-                  <option value="daily">Daily</option>
-                  <option value="weekly">Weekly</option>
-                </select>
-              </Field>
-              <NumberField name="hour_utc" label="Hour (UTC)" value={s.hour_utc} max={23} />
-            </div>
-            <NumberField
-              name="retention"
-              label="Copies to keep"
-              value={s.retention}
-              min={1}
-              max={365}
-            />
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setRemote(e.target.checked)}
-              />{' '}
-              Also send to S3-compatible storage
-            </label>
-            {enabled && (
-              <>
-                <Fields
-                  names={{
-                    endpoint: 'HTTPS endpoint',
-                    bucket: 'Bucket',
-                    region: 'Region',
-                    access_key: 'Access key ID',
-                  }}
-                  source={s.storage || {}}
-                />
-                <Password label="Secret key" name="secret" />
-                <small>Retention also removes copies from the configured bucket.</small>
-              </>
-            )}
+            <BackupFields settings={s} />
           </ActionForm>
         </details>
       </section>

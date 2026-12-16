@@ -79,6 +79,7 @@ pub(super) fn routes(state: HttpState) -> Router<HttpState> {
         .layer(middleware::from_fn_with_state(state, access));
     Router::new()
         .route("/api/admin/api-access", get(settings).put(update))
+        .route("/api/admin/api-access/webhook", put(webhook))
         .route("/api/admin/api-access/keys", post(issue))
         .route("/api/admin/api-access/keys/{id}", delete(revoke))
         .merge(v1)
@@ -89,6 +90,15 @@ async fn settings(State(s): State<HttpState>, actor: Actor) -> Output {
 }
 async fn update(State(s): State<HttpState>, actor: Actor, Json(input): Json<Update>) -> Done {
     s.app.update_api(&actor.user, input).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn webhook(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(config): Json<crate::mail_events::Hook>,
+) -> Done {
+    s.app.configure_hook(&actor.user, config).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -115,6 +125,7 @@ impl Client {
         match path {
             "/api/v1" | "/api/v1/" => read,
             "/api/v1/messages/send" => method == Method::POST && self.scope.send_mail(),
+            p if p.starts_with("/api/v1/deliveries/") => read && self.scope.send_mail(),
             p if p == "/api/v1/messages"
                 || p == "/api/v1/folders"
                 || p.starts_with("/api/v1/messages/")
@@ -302,7 +313,7 @@ async fn index(Extension(client): Extension<Client>) -> Json<Value> {
         resources.extend(["folders", "messages"]);
     }
     if scope.send_mail() {
-        resources.push("messages/send");
+        resources.extend(["messages/send", "deliveries"]);
     }
     if scope == Scope::Webmail {
         resources.extend(["mail", "mail/jmap"]);

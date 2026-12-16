@@ -1,6 +1,61 @@
 # Backups
 
-Create a private backup with the CLI installed on the server:
+New setups default to encrypted daily backups at 02:00 UTC, with seven local
+copies. The first run can occur shortly after setup if today's slot has passed.
+Existing installations keep their schedules. Use **Admin → Backups** to check
+the first successful run. Save the recovery key separately and take a copy of
+your backups off the server. A local archive alone cannot recover a lost VPS.
+
+## Restore to a fresh VPS
+
+Use a trusted backup and a fresh destination. Keep the recovered instance
+isolated from clients and outbound traffic during verification. The installer
+can provision an empty database without starting solidMailer. Avoid rebooting
+before recovery because the installer enables the service at boot.
+
+```sh
+sudo sh install_solidmailer.sh --version 0.2.4 --no-start
+dir=/var/lib/solidmailer/transfer
+sudo install -d -o solidmailer -g solidmailer -m 700 "$dir"
+sudo install -o solidmailer -g solidmailer -m 600 /mnt/backup/server.smbak "$dir/server.smbak"
+sudo install -o solidmailer -g solidmailer -m 600 /mnt/key/backup-recovery.key "$dir/key"
+sudo solidmailer restore "$dir/server.smbak" --key "$dir/key"
+```
+
+The CLI runs with the data directory owner's privileges. The first command to
+`restore` checks the empty target, verifies the archive manifest, checks the
+PostgreSQL dump table of contents and stages the private files temporarily.
+Allow space for extraction and database growth. Use a disposable restore to
+verify the complete recovery path. For a trusted private `.tar.gz` created by
+the CLI or updater, stage that file instead and omit `--key`.
+
+Apply only after verification succeeds.
+
+```sh
+sudo solidmailer restore "$dir/server.smbak" --key "$dir/key" --apply
+sudo solidmailer check
+```
+
+The command imports PostgreSQL in a transaction, installs the private files
+and TLS pair, and completes offline recovery automatically. It preserves the
+destination database connection and data path. Review
+`/var/lib/solidmailer/restored-config.toml` privately and merge any needed
+listener or relay settings into `/etc/solidmailer/config.toml`. Keep the
+installed file root-owned, group `solidmailer` and mode `0640`. Remove the
+temporary transfer copies when done. Keep the offline originals. If applying
+fails after import, leave the service stopped and repeat on a new empty
+destination. The `.restore-in-progress` marker blocks an incomplete startup.
+
+Start with `sudo systemctl start solidmailer` or
+`sudo rc-service solidmailer start` on OpenRC. Review `sudo solidmailer doctor`,
+the certificate, held deliveries and backup policy before opening traffic.
+Re-enable scheduled remote backups after checking the bucket and retention.
+API access and mail webhooks are disabled by recovery. A plain backup does
+not supply the original recovery key for other encrypted archives.
+
+## Private manual archives
+
+Create a private backup with the installed CLI.
 
 ```sh
 sudo install -d -m 700 /var/backups/solidmailer
@@ -22,8 +77,11 @@ archive. Credential-key bytes are checked against the captured database before
 an archive is published. Missing or mismatched required keys refuse the backup.
 The dump has a one-hour deadline; failed backups do not publish their destination.
 
-Restore requires a matching PostgreSQL `pg_restore` client and an explicit file
-restore. Stop the service and restore into a fresh database and private data
+## Manual recovery
+
+If you use the guided restore above, skip these manual steps.
+Manual recovery requires a matching PostgreSQL `pg_restore` client and an
+explicit file restore. Stop the service and restore into a fresh database and private data
 directory. Preserve the credential key with its database; regenerating it makes
 stored application credentials, Cloudflare tokens, site certificate keys, provider
 settings and authenticator keys unusable. Set the restored configuration's database
@@ -77,7 +135,7 @@ and `solidmailer doctor` using the destination configuration before accepting ma
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
 
-Versions 0.2.0 through 0.2.3 use generation 6 for independent server administrators.
+Versions 0.2.0 through 0.2.4 use generation 6 for independent server administrators.
 Configured generation 5 databases cannot be
 upgraded or restored into this build. Restore older backups with a compatible
 version. Generation 6 recovery clears panel sessions, pending enrollments and
@@ -86,6 +144,11 @@ Completing recovery also disables `/api/v1` and revokes API keys. Review
 **Admin → API** and issue new keys before reconnecting integrations.
 
 ## Scheduled encrypted backups
+
+The dashboard flags missing off-site storage and reports the last successful
+verified upload for the current endpoint and bucket. A copy becomes stale
+after 30 hours, or eight days for weekly schedules. The check uses recorded
+upload history. Verify independently that objects remain accessible.
 
 Use **Admin → Backups** or the `snapshots` CLI. Choose manual, daily or
 weekly (Sunday), the hour in UTC and how many verified copies to retain.
@@ -135,3 +198,75 @@ sudo solidmailer unlock-backup /private/FILE.smbak \
 After `recover`, review held queue entries. Scheduled messages require the
 owner to cancel the restored schedule and reschedule the draft explicitly.
 Interrupted import and snapshot jobs require operator review.
+
+
+## Optional point-in-time recovery
+
+This is an operator option for a **dedicated local PostgreSQL 19 cluster**
+without external tablespaces. It recovers the whole cluster. It also requires
+the matching solidMailer configuration and private files from a separate
+backup. Base backups and archived write-ahead logs (WAL) contain private data.
+Use protected encrypted storage on a separate volume. Copy complete bases,
+the repository metadata and all required WAL to independent storage.
+
+Run as the PostgreSQL system account with the PostgreSQL 19 server and client
+tools on its PATH. Select the local cluster via `PGHOST` and `PGPORT`.
+Use real absolute paths without spaces or symlinks. The repository must be
+new and its parent writable by the cluster owner.
+
+```sh
+export PGHOST=/var/run/postgresql PGPORT=5432
+data=$(psql -XAtw -d postgres -c 'SHOW data_directory')
+solidmailer pitr init /srv/postgres/sm-archive --data-dir "$data"
+```
+
+Review the printed settings and apply them to the intended cluster's
+PostgreSQL configuration. Restart the cluster in a maintenance window.
+The archive command checks the cluster ID and refuses conflicting files.
+Check `pg_stat_archiver` and free space on both the archive and WAL volumes.
+An archive failure can cause WAL to accumulate until PostgreSQL runs out of
+space. Allow for the write rate, segment switches and periodic full bases.
+
+```sh
+solidmailer pitr base /srv/postgres/sm-archive
+psql -X -d postgres -c 'SELECT archived_count, failed_count, last_archived_time FROM pg_stat_archiver'
+```
+
+The base command streams a physical backup and verifies its SHA-256 manifest
+and required WAL with `pg_verifybackup`. Record the resulting directory and
+schedule regular base backups with your existing scheduler. Plan retention
+explicitly. Keep an uninterrupted WAL chain from the oldest retained base.
+The CLI never automatically deletes WAL or base backups.
+
+For a recovery drill, choose a verified base completed **before** the target.
+Supply a timestamp with timezone and an unused short path outside the
+repository. The following example assumes the source used port 5432.
+
+```sh
+base=/srv/postgres/sm-archive/base-REPLACE_WITH_UUID
+target=/srv/postgres/inspect
+solidmailer pitr prepare "$base" "$target" --at 2026-12-16T08:30:00Z
+```
+
+Inspect the staged settings before starting. Match the source cluster's
+required extensions and recovery parameters, including any settings stored
+outside PGDATA. The prepared copy has archiving disabled, an owner-only
+socket directory, local peer authentication, no TCP listener and a pause at
+the chosen recovery target. No cluster is started automatically.
+
+```sh
+pg_ctl -D "$target" -l "$target/replay.log" -w start
+psql -h "$target" -d postgres -c 'SELECT pg_is_in_recovery(), pg_is_wal_replay_paused(), pg_last_xact_replay_timestamp()'
+```
+
+Confirm replay reached the intended pause and inspect the data. A missing WAL
+segment or a target beyond the available history can prevent recovery.
+For a drill, stop the copy with `pg_ctl -D "$target" -m fast -w stop`.
+For an actual recovery, have the database operator complete promotion and
+configure isolated access to the recovered database. Restore matching
+application keys and run `solidmailer recover` once before serving mail.
+Review every held send and resume archiving against a separate repository.
+
+PostgreSQL documents [continuous archiving and recovery](https://www.postgresql.org/docs/19/continuous-archiving.html),
+[base backups](https://www.postgresql.org/docs/19/app-pgbasebackup.html) and
+[backup verification](https://www.postgresql.org/docs/19/app-pgverifybackup.html).

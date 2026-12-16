@@ -76,7 +76,8 @@ with smtplib.SMTP(host, smtp_port, timeout=15) as smtp:
     assert smtp.mail("sender@example.org")[0] == 250
     assert smtp.rcpt("somebody@example.net")[0] == 550
     smtp.rset()
-    smtp.sendmail("sender@example.org", ["admin+testing@example.test"], raw)
+    refused = smtp.sendmail("sender@example.org", ["full@example.test", "admin+testing@example.test"], raw)
+    assert list(refused) == ["full@example.test"] and refused["full@example.test"][0] == 452
 
 # Submission requires TLS and authorizes both envelope and message From.
 with smtplib.SMTP(host, submit_port, timeout=15) as smtp:

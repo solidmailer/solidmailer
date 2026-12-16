@@ -110,7 +110,7 @@ pub(super) fn pg_restore() -> &'static str {
         "pg_restore"
     }
 }
-fn check(path: &Path, dir: &Path) -> Result<()> {
+fn check(path: &Path, dir: &Path, full: bool) -> Result<()> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(path)?));
     let mut expected = None;
     let mut files = serde_json::Map::new();
@@ -131,7 +131,33 @@ fn check(path: &Path, dir: &Path) -> Result<()> {
             expected = Some(manifest["files"].clone());
             continue;
         }
-        let mut output = if matches!(name.as_str(), "database.dump" | "mail-index.jsonl") {
+        let mut output = if full
+            && matches!(
+                name.as_str(),
+                "config.toml"
+                    | "bootstrap-token"
+                    | "tls/certificate.pem"
+                    | "tls/private-key.pem"
+                    | "tls/acme-account.json"
+            ) {
+            ensure!(
+                entry.size() <= 1024 * 1024,
+                "Unexpected configuration file size"
+            );
+            Some(private(&dir.join(&name))?)
+        } else if full
+            && name.strip_prefix("keys/").is_some_and(|n| {
+                !n.is_empty()
+                    && n != "."
+                    && n != ".."
+                    && n.len() <= 128
+                    && n.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            })
+        {
+            ensure!(entry.size() <= 65536, "Unexpected key size");
+            Some(private(&dir.join(&name))?)
+        } else if matches!(name.as_str(), "database.dump" | "mail-index.jsonl") {
             Some(private(&dir.join(&name))?)
         } else {
             None
@@ -157,7 +183,7 @@ fn check(path: &Path, dir: &Path) -> Result<()> {
     ensure!(
         files.contains_key("config.toml")
             && files.contains_key("database.dump")
-            && files.contains_key("mail-index.jsonl")
+            && (full || files.contains_key("mail-index.jsonl"))
             && expected == Some(Value::Object(files)),
         "Backup manifest verification failed"
     );
@@ -169,10 +195,27 @@ fn check(path: &Path, dir: &Path) -> Result<()> {
     ensure!(status.success(), "PostgreSQL archive verification failed");
     Ok(())
 }
+pub(super) fn stage(source: &Path, key: Option<&Path>, dir: &Path) -> Result<()> {
+    for sub in ["tls", "keys"] {
+        fs::DirBuilder::new().mode(0o700).create(dir.join(sub))?;
+    }
+    if let Some(key) = key {
+        let archive = dir.join("verified.tar.gz");
+        decrypt(source, &archive, key)?;
+        check(&archive, dir, true)?;
+        let bytes = load(key, false)?;
+        let mut file = private(&dir.join("backup-recovery.key"))?;
+        file.write_all(bytes.as_ref())?;
+        file.sync_all()?;
+    } else {
+        check(source, dir, true)?;
+    }
+    Ok(())
+}
 pub(super) fn verify(source: &Path, recovery: &Path, dir: &Path) -> Result<()> {
     let archive = dir.join("verified.tar.gz");
     decrypt(source, &archive, recovery)?;
-    check(&archive, dir)
+    check(&archive, dir, false)
 }
 /// Offline path for a full restore even when PostgreSQL is unavailable.
 pub fn unlock(source: &Path, key: &Path, destination: &Path) -> Result<()> {

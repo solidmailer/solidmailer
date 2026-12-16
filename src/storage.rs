@@ -57,14 +57,7 @@ impl App {
             sqlx::query_scalar("SELECT reserve_mib FROM traffic_policy WHERE singleton")
                 .fetch_one(&mut **tx)
                 .await?;
-        if reserve > 0 {
-            let usage = rustix::fs::statvfs(&self.config.data_dir)?;
-            let available = usage.f_bavail.saturating_mul(usage.f_frsize);
-            if available.saturating_sub(bytes) < (reserve as u64) * 1024 * 1024 {
-                return Err(anyhow::Error::new(CoreError::Quota).context(DiskReserve));
-            }
-        }
-        Ok(())
+        crate::volumes::mail_space(&self.config, reserve, bytes)
     }
 
     pub(crate) async fn write_blob(

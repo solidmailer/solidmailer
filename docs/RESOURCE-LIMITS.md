@@ -96,3 +96,13 @@ attachment continues to use its original bytes.
 Current state and object change keys survive history compaction. Expired JMAP
 states return `cannotCalculateChanges`; DAV returns `valid-sync-token`; Exchange
 returns `ErrorInvalidSyncStateData`. Clients must perform a full synchronization.
+
+## Outbound delivery
+
+The default is three workers and one active job per destination domain.
+The worker ceiling is the smaller of `outbound_workers` and the number of
+maximum-sized messages fitting one twelfth of the memory budget, with that
+memory-based ceiling clamped to 2–16. Each SMTP DATA stream uses a reusable
+dot-stuffing buffer. Set `outbound_workers = 1` to serialize delivery.
+The optional mail webhook uses a single background task with a bounded
+request time. See [delivery and disk settings](OPERATIONS.md#delivery-and-dns).

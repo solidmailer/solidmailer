@@ -156,6 +156,7 @@ With `base` and `api_key` set as above, substitute a real recipient and run
 
 ```sh
 printf 'X-API-Key: %s\n' "$api_key" | curl -fsS --header @- \
+  --header 'Idempotency-Key: invoice-2026-1201' \
   --json '{"to":["sam@example.com"],"subject":"Hello","text":"First API message."}' \
   "$base/messages/send"
 ```
@@ -180,9 +181,72 @@ For example, one attachment can be represented as
 
 The JSON request is limited to 8 MiB or the server's lower JSON budget.
 The encoded MIME message must also fit the server message size limit.
-HTTP 202 returns the generated `message_id`, the number of unique recipients
-in `accepted` and the number of queued jobs in `queued`. A remote server may
-still defer or reject a delivery. Repeating the POST sends another message.
+HTTP 202 returns `message_id`, `delivery_id`, the count of unique recipients
+in `accepted` and the number of queued jobs in `queued`. This acknowledges
+acceptance by solidMailer. External delivery can still be deferred or rejected.
+
+### Safe retries and delivery status
+
+Give each logical send a unique `Idempotency-Key` of 1–128 printable ASCII
+characters without spaces. Persist the key before sending. If the response is
+lost, retry with the same API key, idempotency key and payload. The receipt and
+the mail writes commit together. Matching retries return the original 202
+receipt, even for simultaneous requests. Reusing the key with a different
+payload returns 409. The field is optional. Every request without it is a
+new send. Keys are scoped to one mailbox and one API key. A replacement API
+key has a new scope. Send records are retained for 90 days and longer while
+remote delivery is outstanding. Reconcile older sends before resubmitting.
+
+Look up a receipt using the original sending API key and its `delivery_id`.
+
+```sh
+printf 'X-API-Key: %s\n' "$api_key" | curl -fsS --header @- "$base/deliveries/$delivery_id"
+```
+
+The result includes the receipt, `created_at` and `recipients`. Each recipient
+has `recipient`, `attempts`, `updated_at` and `status`. Status can be `queued`,
+`deferred`, `delivered` or `bounced`. Delivered means the local route accepted
+the message or the remote SMTP server accepted DATA. Private forwarding targets
+are omitted. Reading the message and later downstream failures are outside this
+receipt.
+
+### Optional mail webhook
+
+With API access enabled, open **Admin → API → Mail webhook**. Choose a public
+HTTPS URL and a random signing secret of 32–256 visible ASCII characters.
+Select incoming, delivered, deferred or bounced events. This destination
+receives envelope metadata across **all** domains, including private recipients.
+Enable it only for an operator you trust. The endpoint and key are encrypted at
+rest. Replacing or disabling the hook clears pending work. Disabling API access
+stops new capture and clears the pending backlog. An in-flight request may finish.
+
+The receiver gets an HTTP POST with `Content-Type: application/json`.
+A local send can generate both an incoming and a delivered event. The following
+example shows the fields in an event.
+
+```json
+{
+  "id": "8b20aaca-230a-46aa-9980-01112c8df69e",
+  "event": "delivered",
+  "data": {
+    "trace_id": "b94def24-b74c-488a-a6a2-52642fff09b3",
+    "message_id": "invoice@example.org",
+    "sender": "billing@example.org",
+    "recipient": "sam@example.com",
+    "time": "2026-12-16T09:00:00Z",
+    "attempt": 1
+  }
+}
+```
+
+For API sends, `trace_id` matches `delivery_id`. Verify `X-Solidmailer-Signature`
+as `sha256=` followed by the lowercase hex HMAC-SHA256 of the **original
+request bytes**, using the signing key. Use a constant-time comparison.
+Deduplicate by event `id` and return a 2xx response after recording the event.
+Events can arrive out of order. Unsuccessful requests retry up to ten total
+attempts with exponential delays starting at 30 seconds, capped at one hour.
+The panel shows pending and failed counts. Jobs expire after seven days.
+The payload excludes subjects, message bodies and attachments.
 
 ## Receive messages
 
@@ -295,7 +359,7 @@ in the interactive panels. Installing updates remains a CLI operation.
 | 401 | Supply an active key and any required API Basic Auth credentials. |
 | 403 | Check HTTPS, the source IP and whether the key permits this operation. |
 | 404 | Check that the API is enabled, the hostname and listener serve administration, and the resource exists. |
-| 409 | Check for a changed folder UID validity, duplicate address or unavailable queue item. |
+| 409 | Check the idempotency key, folder UID validity, duplicate address or unavailable queue item. |
 | 429 | Wait the number of seconds in `Retry-After` before trying again. |
 
 Use the HTTP status first. Application errors include `error` and `message`

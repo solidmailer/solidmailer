@@ -810,3 +810,99 @@ async fn moving_into_an_existing_membership_updates_sync_and_keeps_the_message()
             .contains(&json!("\\Deleted"))
     );
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn idempotency_and_delivery_events_commit_together() {
+    let f = Fixture::new().await;
+    let sender = f.admin().await;
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    configure(&r, &admin, json!([]), 100, Value::Null).await;
+    let key = grant(&r, &admin, "mail_send", Some(&sender.email)).await;
+    let other = grant(&r, &admin, "mail_read_send", Some(&sender.email)).await;
+    let access = read(&r, SETTINGS, &admin).await;
+    assert_eq!(access["webhook"]["events"], json!([]));
+    // Exercise durable capture without opening an external HTTP connection.
+    sqlx::query("UPDATE mail_webhook SET events='{incoming,delivered,deferred,bounced}'")
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    let send = |subject: &str| {
+        let req = axum::http::Request::builder()
+            .uri("/api/v1/messages/send")
+            .method("POST")
+            .header("host", "mail.example.test")
+            .header("x-api-key", &key)
+            .header("idempotency-key", "payment-7")
+            .header("content-type", "application/json")
+            .extension(Transport {
+                secure: true,
+                peer: LOCAL.parse().unwrap(),
+                channel_binding: None,
+            })
+            .body(axum::body::Body::from(
+                json!({"to":[sender.email,"r@external.test"],"text":"hello","subject":subject})
+                    .to_string(),
+            ))
+            .unwrap();
+        r.clone().oneshot(req)
+    };
+    let (a, b) = tokio::join!(send("hello"), send("hello"));
+    let mut receipts = vec![];
+    for v in [a.unwrap(), b.unwrap()] {
+        assert_eq!(v.status(), 202);
+        let b = axum::body::to_bytes(v.into_body(), 4096).await.unwrap();
+        receipts.push(serde_json::from_slice::<Value>(&b).unwrap());
+    }
+    assert_eq!(receipts[0], receipts[1]);
+    assert_eq!(send("new").await.unwrap().status(), 409);
+    let path = format!(
+        "/api/v1/deliveries/{}",
+        receipts[0]["delivery_id"].as_str().unwrap()
+    );
+    call(&r, "GET", &path, &other, Value::Null, 404).await;
+    let v = read(&r, &path, &key).await;
+    assert_eq!(v["recipients"][0]["status"], "delivered");
+    assert_eq!(v["recipients"][1]["status"], "queued");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM queue WHERE recipient='r@external.test'"
+        )
+        .fetch_one(&f.app.pool)
+        .await
+        .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE queue SET lease_token=gen_random_uuid() WHERE recipient='r@external.test'")
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE queue SET lease_token=NULL,last_error='fixture',attempts=1 WHERE recipient='r@external.test'").execute(&f.app.pool).await.unwrap();
+    assert_eq!(
+        read(&r, &path, &key).await["recipients"][1]["status"],
+        "deferred"
+    );
+    sqlx::query("UPDATE queue SET status='failed',completed_at=now(),blob_id=NULL WHERE recipient='r@external.test'").execute(&f.app.pool).await.unwrap();
+    assert_eq!(
+        read(&r, &path, &key).await["recipients"][1]["status"],
+        "bounced"
+    );
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT event FROM mail_webhook_jobs ORDER BY event")
+            .fetch_all(&f.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, ["bounced", "deferred", "delivered", "incoming"]);
+    call(
+        &r,
+        "PUT",
+        "/api/admin/api-access/webhook",
+        &admin,
+        json!({"revision":access["webhook"]["revision"],"events":[]}),
+        204,
+    )
+    .await;
+    assert_eq!(read(&r, SETTINGS, &admin).await["webhook"]["pending"], 0);
+    f.close().await;
+}

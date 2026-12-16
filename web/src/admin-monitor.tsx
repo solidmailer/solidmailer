@@ -20,6 +20,8 @@ interface MonitorData {
   memory_used: number;
   disk: number;
   disk_free: number;
+  storage_warning_percent: number;
+  volumes: { path: string; total: number; free: number; warning: boolean; available: boolean }[];
   database: number;
   rspamd: boolean | null;
   clamav: boolean | null;
@@ -108,6 +110,23 @@ export function Monitoring({ notify, compact = false }: { notify: Notify; compac
                 {m.details.heartbeat && date(m.details.heartbeat)}
               </span>
             </div>
+            <details open={m.volumes.some((v) => v.warning)}>
+              <summary>Storage · {m.storage_warning_percent}% warning</summary>
+              {m.volumes.map((v) => (
+                <div key={v.path} className="device">
+                  <code>{v.path}</code>
+                  <span className={v.warning ? 'danger-text' : ''}>
+                    {v.available ? (
+                      <>
+                        {bytes(v.free)} free / {bytes(v.total)}
+                      </>
+                    ) : (
+                      textLabel('Unavailable')
+                    )}
+                  </span>
+                </div>
+              ))}
+            </details>
             <details>
               <summary>Listeners &amp; metrics</summary>
               <div className="inline-actions">
@@ -417,6 +436,7 @@ interface Policy {
   expire_hours: number;
   tracking_days: number;
   reserve_mib: number;
+  storage_warning_percent: number;
 }
 interface Limits {
   target: string;
@@ -522,6 +542,13 @@ export function TrafficConfig({ notify }: { notify: Notify }) {
               value={p.tracking_days}
               min={1}
               max={365}
+            />
+            <NumberField
+              name="storage_warning_percent"
+              label="Storage warning (% used)"
+              value={p.storage_warning_percent}
+              min={1}
+              max={100}
             />
             <NumberField name="reserve_mib" label="Disk reserve (MiB)" value={p.reserve_mib} />
           </div>
