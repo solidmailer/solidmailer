@@ -290,6 +290,10 @@ impl App {
             UNION ALL SELECT 1 FROM forward_routes WHERE split_part(address,'@',2)=$1
             UNION ALL SELECT 1 FROM queue WHERE (status IN ('pending','local') OR notification_pending) AND (split_part(envelope_from,'@',2)=$1 OR split_part(recipient,'@',2)=$1))")
             .bind(&name).fetch_one(&mut *tx).await?,invalid("Remove mailboxes, aliases and forwarders and finish queued deliveries first"));
+        sqlx::query("DELETE FROM sender_routes WHERE domain=$1")
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
         ensure!(
             sqlx::query("DELETE FROM domains WHERE name=$1")
                 .bind(&name)

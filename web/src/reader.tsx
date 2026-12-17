@@ -29,6 +29,7 @@ export function Reader({
   change: (patch: Record<string, unknown>) => void;
   destroy: () => void;
 }) {
+  const allowed = (r: string) => !user.teamRights || user.teamRights.includes(r);
   const [expanded, expand] = useState(false);
   const conversation = useLoad(async () => {
     if (!expanded) return [];
@@ -77,7 +78,7 @@ export function Reader({
       return;
     }
     try {
-      const queued = await api<Scheduled[]>('/api/mail/scheduled');
+      const queued = user.teamRights ? [] : await api<Scheduled[]>('/api/mail/scheduled');
       if (queued.some((item) => item.email_id === email.id)) {
         notify('Cancel the scheduled send before editing this draft.', true);
         return;
@@ -96,12 +97,12 @@ export function Reader({
           <Icon name="arrow" />
         </button>
         {email.keywords.$draft ? (
-          <button className="button" onClick={editDraft}>
+          <button className="button" disabled={!allowed('p') || !allowed('e')} onClick={editDraft}>
             <Icon name="draft" size={17} />
             Edit draft
           </button>
         ) : (
-          <button className="button" onClick={() => reply('reply')}>
+          <button className="button" disabled={!allowed('p')} onClick={() => reply('reply')}>
             <Icon name="arrow" size={17} />
             Reply
           </button>
@@ -121,18 +122,22 @@ export function Reader({
           }}
         >
           <option value="">More…</option>
-          {!email.keywords.$draft && (
+          {allowed('p') && !email.keywords.$draft && (
             <>
               <option value="replyAll">Reply all</option>
               <option value="forward">Forward</option>
               <option value="eml">Forward as attachment</option>
-              <option value="report">{isSpam ? 'Not spam' : 'Report spam'}</option>
+              <option hidden={!!user.teamRights} value="report">
+                {isSpam ? 'Not spam' : 'Report spam'}
+              </option>
             </>
           )}
-          <option value="unread">Mark unread</option>
+          <option disabled={!allowed('w')} value="unread">
+            Mark unread
+          </option>
           <option value="print">Print</option>
         </select>
-        {archive && (
+        {allowed('i') && archive && (
           <button
             className="icon-button"
             aria-label="Archive message"
@@ -144,6 +149,7 @@ export function Reader({
         <button
           className="icon-button"
           aria-label={email.keywords.$flagged ? 'Unstar message' : 'Star message'}
+          disabled={!allowed('w')}
           aria-pressed={!!email.keywords.$flagged}
           onClick={() => change({ 'keywords/$flagged': email.keywords.$flagged ? null : true })}
         >
@@ -151,6 +157,7 @@ export function Reader({
         </button>
         <button
           className="icon-button"
+          disabled={!trash || email.mailboxIds[trash.id] ? !allowed('e') : !allowed('i')}
           aria-label="Delete message"
           onClick={() => {
             if (!trash || email.mailboxIds[trash.id]) destroy();
@@ -159,7 +166,7 @@ export function Reader({
         >
           <Icon name="trash" />
         </button>
-        <label className="move-picker">
+        <label hidden={!allowed('i')} className="move-picker">
           <span className="sr-only">Move to folder</span>
           <select
             value=""

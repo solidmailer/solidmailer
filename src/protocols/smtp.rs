@@ -201,7 +201,10 @@ pub async fn connection(
                             continue;
                         }
                         if let Some(user) = &sender {
-                            if address.is_empty() || !app.can_send_as(&user.user, &address).await? {
+                            if address.is_empty()
+                                || (!app.can_send_as(&user.user, &address).await?
+                                    && app.team_sender(&user.user, &address).await?.is_none())
+                            {
                                 wire.write("553 5.7.1 Sender address is not authorized\r\n")
                                     .await?;
                                 continue;
@@ -358,6 +361,33 @@ pub async fn connection(
                         traced.extend(raw);
                         None
                     };
+                    if let (Some(principal), Some(address)) = (&sender, &envelope)
+                        && let Some(grant) = app.team_sender(&principal.user, address).await?
+                    {
+                        let team = crate::db::user(&app.pool, grant.owner)
+                            .await?
+                            .ok_or(CoreError::Forbidden)?;
+                        ensure!(
+                            crate::mail::sender_addresses(&traced)?
+                                .iter()
+                                .all(|from| from.eq_ignore_ascii_case(&team.email)),
+                            CoreError::Forbidden
+                        );
+                        return crate::teams::ACCESS
+                            .scope(
+                                grant,
+                                app.deliver_traced(
+                                    address,
+                                    &recipients,
+                                    traced,
+                                    Some(&team),
+                                    true,
+                                    identifier,
+                                    screening,
+                                ),
+                            )
+                            .await;
+                    }
                     app.deliver_traced(
                         envelope.as_deref().unwrap_or_default(),
                         &recipients,

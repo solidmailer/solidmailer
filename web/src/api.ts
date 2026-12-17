@@ -1,4 +1,5 @@
 export interface User {
+  teamRights?: string;
   id: string;
   email: string;
   display_name: string;

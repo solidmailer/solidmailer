@@ -30,6 +30,8 @@ const ENTITIES: [&str; 6] = [
 ];
 #[derive(Deserialize)]
 pub(super) struct Parameters {
+    #[serde(rename = "accountId")]
+    account: Option<Uuid>,
     types: Option<String>,
     closeafter: Option<String>,
     ping: Option<u64>,
@@ -61,10 +63,15 @@ pub(super) async fn events(
         return problem(StatusCode::BAD_REQUEST, "invalidArguments");
     }
     let ping = parameters.ping.unwrap_or(30).clamp(30, 300);
+    let owner = parameters.account.unwrap_or(actor.user.id);
+    if http.app.grant(&actor.user, owner).await.is_err() {
+        return problem(StatusCode::NOT_FOUND, "accountNotFound");
+    }
     let rx = http.app.changes.subscribe();
     struct Stream {
         http: HttpState,
         owner: Uuid,
+        actor: crate::model::User,
         rx: broadcast::Receiver<crate::core::ChangeNotice>,
         headers: HeaderMap,
         transport: Transport,
@@ -78,7 +85,8 @@ pub(super) async fn events(
     }
     let initial = Stream {
         http,
-        owner: actor.user.id,
+        owner,
+        actor: actor.user,
         rx,
         headers,
         transport,
@@ -97,6 +105,16 @@ pub(super) async fn events(
         loop {
             if stream.initial {
                 stream.initial = false;
+                if stream.owner != stream.actor.id
+                    && stream
+                        .http
+                        .app
+                        .grant(&stream.actor, stream.owner)
+                        .await
+                        .is_err()
+                {
+                    return None;
+                }
                 let (changed, seq) =
                     match snapshot(&stream.http.app, stream.owner, &stream.types).await {
                         Ok(value) => value,
@@ -118,7 +136,7 @@ pub(super) async fn events(
                     }
                 }
                 _=tokio::time::sleep_until(stream.authorize_at)=>{
-                    match http::authenticate(&stream.http,&stream.headers,stream.transport.peer.ip()).await {Ok(actor) if actor.user.id==stream.owner=>{},_=>return None}
+                    match http::authenticate(&stream.http,&stream.headers,stream.transport.peer.ip()).await {Ok(actor) if actor.user.id==stream.actor.id=>{if stream.http.app.grant(&actor.user,stream.owner).await.is_err(){return None}},_=>return None}
                     stream.authorize_at=tokio::time::Instant::now()+Duration::from_secs(stream.ping);
                     return Some((Ok::<_,Infallible>(Event::default().event("ping").data(json!({"interval":stream.ping}).to_string())),stream));
                 }

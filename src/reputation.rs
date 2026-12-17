@@ -91,6 +91,12 @@ impl App {
         .bind(&domain)
         .execute(&mut *tx)
         .await?;
+        if action == "activate" {
+            sqlx::query("UPDATE domain_automation SET rotated_at=now() WHERE domain=$1")
+                .bind(&domain)
+                .execute(&mut *tx)
+                .await?;
+        }
         directory::audit(&mut tx, actor, &format!("dkim.{action}"), &domain).await?;
         tx.commit().await?;
         self.reputation(actor, &domain).await

@@ -371,3 +371,43 @@ Use the HTTP status first. Application errors include `error` and `message`
 in JSON. The shared HTTP layer may return an empty response for requests
 rejected before routing. Browser endpoints under `/api/admin/` are internal to
 the panel and use separate authentication.
+
+## Mail operations
+
+Paths below are relative to `/api/v1`. Read operations require an admin read
+or write key. Changes require admin write. The last three rows use a full
+webmail key. See [mail operations](MAIL-OPERATIONS.md) for defaults and limits.
+
+| Path | Operation |
+| --- | --- |
+| `GET /admin/routing` | Redacted routes, pacing and recent destination activity |
+| `PUT /admin/routing` | Apply one rule by domain, as shown below |
+| `GET /admin/domains/{domain}/records` | Desired DNS records including discovery |
+| `GET`, `PUT /admin/domains/{domain}/automation` | Use `certificate` (`off`, `services` or `wildcard`), `accept_acme_terms`, `monitor` and `rotation_days` |
+| `GET`, `PUT /admin/retention` | Read or replace `trash_days`, `junk_days`, `recover_days` and `limit_mib` |
+| `GET /admin/recovery/messages?q=alex` | Up to 100 recoverable messages matching mailbox, sender or subject |
+| `POST /admin/recovery/messages/{id}/restore` | Restore once to the original Inbox, with normal quota checks |
+| `GET`, `PUT /admin/teams` | List teams. Set `mailbox` and `enabled` to enable or stop sharing. Set `mailbox`, `member` and `rights` to grant rights or revoke with an empty string |
+| `GET`, `PUT /mail/teams` | List personal memberships or manage grants with permission |
+| `GET /mail/device` | Address, hostname, secure ports and retention policy |
+| `GET /mail/device/apple.mobileconfig` | Apple Mail profile for the authenticated mailbox |
+
+The delivery rule body accepts one of the following shapes.
+
+```json
+{"kind":"destination","domain":"gmail.com","per_minute":30}
+```
+
+```json
+{"kind":"route","domain":"example.org","transactional":false,"relays":[{"host":"relay.example.net","port":465,"implicit_tls":true},{"host":"fallback.example.net","port":587,"implicit_tls":false}]}
+```
+
+```json
+{"kind":"remove","domain":"example.org"}
+```
+
+A relay may include `username` and `password`. Omit the password to retain
+the secret for an unchanged relay. Set `per_minute` to zero to clear a fixed
+destination limit. Add `"transactional":true` to `POST /messages/send` to
+prioritize an individual delivery. Public API keys still cannot select a
+different mailbox through a JMAP account ID.

@@ -76,6 +76,9 @@ pub fn relevant(record: &Record, content: &str) -> bool {
     if record.kind != "TXT" {
         return true;
     }
+    if record.name.starts_with("_ua-auto-config.") {
+        return content.starts_with("v=UAAC1");
+    }
     if record.name.starts_with("_mta-sts.") {
         return content.starts_with("v=STSv1");
     }
@@ -92,6 +95,16 @@ pub fn relevant(record: &Record, content: &str) -> bool {
 }
 pub fn matches(record: &Record, content: &str, priority: Option<u16>) -> bool {
     match record.kind.as_str() {
+        "SRV" => content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&record.content),
+        "TXT" if record.name.starts_with("_ua-auto-config.") => content == record.content,
+        "CNAME" => content
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&record.content),
         "MX" => {
             content
                 .trim_end_matches('.')
@@ -223,8 +236,18 @@ impl App {
                 .bind(&domain)
                 .fetch_optional(&self.pool)
                 .await?;
-        let mut names = vec![hostname.clone(), settings.webmail_hostname.clone()];
-        let sites:Vec<String>=sqlx::query_scalar("SELECT hostname FROM browser_names WHERE right(hostname,length($1)+1)='.'||$1 AND hostname<>$2").bind(&domain).bind(&hostname).fetch_all(&self.pool).await?;
+        records.extend(crate::http::devices::records(
+            &self.config,
+            &domain,
+            &hostname,
+        ));
+        let mut names = vec![
+            hostname.clone(),
+            settings.webmail_hostname.clone(),
+            format!("autoconfig.{domain}"),
+            format!("ua-auto-config.{domain}"),
+        ];
+        let sites:Vec<String>=sqlx::query_scalar("SELECT hostname FROM browser_names WHERE left(hostname,2)<>'*.' AND right(hostname,length($1)+1)='.'||$1 AND hostname<>$2").bind(&domain).bind(&hostname).fetch_all(&self.pool).await?;
         names.extend(sites);
         if let Some((revision, reports)) = publish {
             records.push(Record {
@@ -244,6 +267,21 @@ impl App {
             names.push(format!("mta-sts.{domain}"));
         }
         let identity = self.dns_identity().await?;
+        if identity.ipv4.is_none() && identity.ipv6.is_none() {
+            for name in [
+                format!("autoconfig.{domain}"),
+                format!("ua-auto-config.{domain}"),
+            ] {
+                if name != hostname {
+                    records.push(Record {
+                        kind: "CNAME".into(),
+                        name,
+                        content: hostname.clone(),
+                        priority: None,
+                    });
+                }
+            }
+        }
         names.sort();
         names.dedup();
         for (kind, ip) in [
@@ -288,6 +326,8 @@ impl App {
         for record in desired {
             let kind = match record.kind.as_str() {
                 "MX" => RecordType::MX,
+                "SRV" => RecordType::SRV,
+                "CNAME" => RecordType::CNAME,
                 "A" => RecordType::A,
                 "AAAA" => RecordType::AAAA,
                 _ => RecordType::TXT,

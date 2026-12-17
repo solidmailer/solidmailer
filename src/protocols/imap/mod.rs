@@ -1,3 +1,4 @@
+mod acl;
 mod fetch;
 mod index;
 mod search;
@@ -116,7 +117,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
             }
             _ => {}
         }
-        let result = execute(&app, &mut wire, &mut session, &name, args).await;
+        let result = acl::run(&app, &mut wire, &mut session, &name, args).await;
         match result {
             Ok(None) => break,
             Ok(Some(code)) => {
@@ -156,7 +157,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
 
 fn capabilities(app: &App, wire: &Wire, authenticated: bool) -> String {
     let mut value =
-        "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ID LITERAL+ SASL-IR UNSELECT ENABLE CONDSTORE QRESYNC".to_string();
+        "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ID LITERAL+ SASL-IR UNSELECT ENABLE CONDSTORE QRESYNC ACL RIGHTS=texk".to_string();
     if !authenticated {
         if !wire.secure {
             value.push_str(" STARTTLS");
@@ -190,18 +191,7 @@ async fn execute(
         "NOOP" | "CHECK" => {
             ensure!(args.is_empty(), "unexpected arguments");
             if let Some(selected) = &mut session.selected {
-                refresh(
-                    app,
-                    wire,
-                    session
-                        .authentication
-                        .as_ref()
-                        .context("missing user")?
-                        .user
-                        .id,
-                    selected,
-                )
-                .await?;
+                refresh(app, wire, selected.mailbox.owner_id, selected).await?;
             }
             return Ok(Some(String::new()));
         }
@@ -261,7 +251,10 @@ async fn execute(
         .authentication
         .as_ref()
         .ok_or(CoreError::Unauthorized)?;
-    let owner = principal.user.id;
+    let grant = crate::teams::ACCESS
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| crate::teams::Grant::personal(&principal.user));
+    let owner = grant.owner;
     match name {
         "ENABLE" => {
             ensure!(
@@ -281,7 +274,8 @@ async fn execute(
         }
         "NAMESPACE" => {
             ensure!(args.is_empty(), "unexpected arguments");
-            wire.write("* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n").await?;
+            wire.write("* NAMESPACE ((\"\" \"/\")) NIL ((\"Shared/\" \"/\"))\r\n")
+                .await?;
         }
         "LIST" | "LSUB" => {
             ensure!(args.len() == 2, "LIST requires reference and pattern");
@@ -296,7 +290,7 @@ async fn execute(
                 } else {
                     format!("{reference}{pattern}")
                 };
-                let boxes = app.mailboxes(owner).await?;
+                let boxes = acl::list(app, &principal.user).await?;
                 let mut entries: HashMap<String, Option<&Mailbox>> = HashMap::new();
                 for mailbox in &boxes {
                     if name == "LSUB" && !mailbox.subscribed {
@@ -391,7 +385,7 @@ async fn execute(
             let mailbox = app
                 .mailbox_named(owner, &decode_name(args.first())?)
                 .await?;
-            let read_only = name == "EXAMINE";
+            let read_only = name == "EXAMINE" || !grant.rights.contains(['w', 'i', 'e']);
             let mut mailbox = mailbox;
             let (entries, highest, next) = snapshot(app, owner, mailbox.id, read_only).await?;
             mailbox.uid_next = next;
@@ -477,7 +471,11 @@ async fn execute(
             }
             wire.write(format!(
                 "* STATUS {} ({})\r\n",
-                quoted(&utf7_encode(&mailbox.name)),
+                quoted(&utf7_encode(&if grant.delegated() {
+                    format!("Shared/{}/{}", grant.email, mailbox.name)
+                } else {
+                    mailbox.name
+                })),
                 values.join(" ")
             ))
             .await?;
@@ -513,6 +511,9 @@ async fn execute(
                 offset += 1;
             }
             ensure!(offset == args.len() - 1, "invalid APPEND arguments");
+            if flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")) {
+                grant.require('t')?;
+            }
             let (_, uid) = app
                 .append_with_date(owner, mailbox.id, raw.clone(), flags, received)
                 .await?;
@@ -524,7 +525,7 @@ async fn execute(
                 .selected
                 .as_ref()
                 .context("select a mailbox first")?;
-            if name == "CLOSE" && !selected.read_only {
+            if name == "CLOSE" && !selected.read_only && grant.has('e') {
                 expunge(app, owner, selected, None).await?;
             }
             session.selected = None;
@@ -957,7 +958,11 @@ async fn fetch_messages(
             ensure!(response_bytes <= 128 * 1024 * 1024, CoreError::RateLimited);
             parts.push((value, None));
         }
-        if mark_seen && !selected.read_only && !record.flags.iter().any(|flag| flag == "\\Seen") {
+        if mark_seen
+            && crate::teams::current(owner).is_none_or(|g| g.has('s'))
+            && !selected.read_only
+            && !record.flags.iter().any(|flag| flag == "\\Seen")
+        {
             let (changed, revision) = app
                 .conditional_flags(
                     owner,
@@ -1032,6 +1037,22 @@ async fn store(
         _ => bail!("invalid STORE operation"),
     };
     let flags = syntax::flag_arguments(&args[2..])?;
+    if let Some(g) = crate::teams::current(owner) {
+        let deleted = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"));
+        if deleted {
+            g.require('t')?;
+        }
+        if flags.iter().any(|f| !f.eq_ignore_ascii_case("\\Deleted")) || action == "replace" {
+            g.require('w')?;
+        }
+        if action == "replace" && !g.has('t') {
+            ensure!(
+                !selected.entries.iter().any(|r| ids.contains(&r.id)
+                    && r.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"))),
+                CoreError::Forbidden
+            );
+        }
+    }
     for (index, record) in selected.entries.iter_mut().enumerate() {
         if ids.contains(&record.id) {
             let Some((changed, revision)) = app
@@ -1123,7 +1144,7 @@ async fn refresh_idle(
     match sync::advance(
         app,
         wire,
-        principal.user.id,
+        selected.mailbox.owner_id,
         selected,
         true,
         Some(principal),
@@ -1148,7 +1169,7 @@ async fn idle(
     principal: &Principal,
     selected: &mut Selected,
 ) -> Result<bool> {
-    let owner = principal.user.id;
+    let owner = selected.mailbox.owner_id;
     let mut changes = app.changes.subscribe();
     if !refresh_idle(app, wire, principal, selected).await? {
         return Ok(false);

@@ -296,6 +296,8 @@ struct Attachment {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Outgoing {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transactional: bool,
     from: Option<String>,
     to: Vec<String>,
     #[serde(default)]
@@ -424,6 +426,7 @@ async fn send(
     let key = headers
         .get("idempotency-key")
         .map(|v| Sha256::digest(v.as_bytes()).to_vec());
+    let transactional = input.transactional;
     let (prepared, payload) = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut digest = Sha256::new();
@@ -435,6 +438,7 @@ async fn send(
         id: Uuid::new_v4(),
         owner: c.actor.id,
         key_id: c.key_id,
+        transactional,
         key,
         payload,
         result: json!({"message_id":prepared.message_id,"accepted":prepared.recipients.len()}),

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.6 · 2026-12-17
+
+- Pace remote delivery by destination, pause after temporary SMTP replies and
+  review local reputation warnings. Choose sender-domain relay chains and
+  prioritize transactional sends.
+- Discover accounts through Thunderbird Autoconfig, SRV and the PACC draft.
+  View manual settings and download an Apple Mail profile in webmail.
+- Share team mailboxes under individual logins across IMAP, JMAP, SMTP
+  submission and webmail. Manage inherited permissions and shared Sent.
+- Restore individual messages under **Admin → Recovery**. Trash and Junk
+  now expire after 30 days by default. Existing folder entries get 30 days
+  from upgrade. Recovery defaults to 14 days and 256 MiB per mailbox.
+- Opt in to Cloudflare DNS-01 for service or wildcard certificates, scheduled
+  DKIM rotation with public DNS verification, and DNS monitoring.
+- See [mail operations](docs/MAIL-OPERATIONS.md) for setup, limits and CLI commands.
+
 ## v0.2.5 · 2026-12-16
 
 - Restore failed forwards and deliveries with attachments to the responsible inbox,

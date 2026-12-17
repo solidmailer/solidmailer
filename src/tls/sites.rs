@@ -25,6 +25,13 @@ impl ResolvesServerCert for Resolver {
         {
             return Some(key.clone());
         }
+        if let Some((_, suffix)) = hello.server_name().and_then(|n| n.split_once('.'))
+            && let Some(key) = self
+                .sites
+                .get(&format!("*.{}", suffix.to_ascii_lowercase()))
+        {
+            return Some(key.clone());
+        }
         self.default.resolve(hello)
     }
 }
@@ -92,7 +99,7 @@ impl TlsManager {
     pub async fn certificates(&self, app: &App, actor: &User) -> Result<Value> {
         app.require_admin(actor).await?;
         let entries:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('hostname',n.hostname,'mode',COALESCE(c.mode,'default'),
-            'status',COALESCE(c.status,'default'),'expires',c.expires_at,'next',c.next_order)
+            'automated',coalesce(c.automated,false),'status',COALESCE(c.status,'default'),'expires',c.expires_at,'next',c.next_order)
             FROM browser_names n LEFT JOIN host_certificates c ON n.hostname=c.hostname ORDER BY n.hostname").fetch_all(&app.pool).await?;
         let history: Vec<Value> = sqlx::query_scalar(
             "SELECT to_jsonb(h) FROM certificate_history h ORDER BY id DESC LIMIT 100",
@@ -124,7 +131,15 @@ impl TlsManager {
         name: &str,
         input: Action,
     ) -> Result<()> {
-        let name = crate::config::domain(name).map_err(invalid)?;
+        let name = if let Some(domain) = name.strip_prefix("*.") {
+            ensure!(
+                input.action == "renew",
+                invalid("Manage wildcard certificates in domain automation")
+            );
+            format!("*.{}", crate::config::domain(domain).map_err(invalid)?)
+        } else {
+            crate::config::domain(name).map_err(invalid)?
+        };
         let mut tx = app.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
         let (primary, automatic): (String, bool) =
@@ -193,6 +208,7 @@ impl TlsManager {
         Ok(())
     }
     pub(super) async fn renew_site(&self, app: &App) -> Result<()> {
+        app.sync_certificates().await?;
         self.load_sites(app).await?;
         let due:Option<(String,Uuid)>=sqlx::query_as("SELECT hostname,revision FROM host_certificates WHERE mode='automatic' AND next_order<=now()
             AND hostname IN (SELECT hostname FROM browser_names) ORDER BY next_order LIMIT 1").fetch_optional(&app.pool).await?;
@@ -202,7 +218,7 @@ impl TlsManager {
         let Some(mut lock) = try_order_lock(app).await? else {
             return Ok(());
         };
-        let issued = tokio::time::timeout(Duration::from_secs(300), self.obtain(&name, "")).await;
+        let issued = self.obtain(app, &name, "").await;
         self.challenges.write().await.clear();
         lock.ping().await?;
         let mut tx = app.pool.begin().await?;
@@ -218,8 +234,10 @@ impl TlsManager {
             return Ok(());
         }
         let result = match issued {
-            Ok(Ok((chain, key))) => store(app, &mut tx, &name, "automatic", &chain, &key).await,
-            _ => Err(anyhow::anyhow!("Check public DNS and HTTP validation")),
+            Ok((chain, key)) => store(app, &mut tx, &name, "automatic", &chain, &key).await,
+            _ => Err(anyhow::anyhow!(
+                "Check public DNS and certificate validation"
+            )),
         };
         if result.is_err() {
             sqlx::query("UPDATE host_certificates SET status='error',next_order=now()+interval '1 hour' WHERE hostname=$1").bind(&name).execute(&mut *tx).await?;
@@ -257,7 +275,7 @@ async fn store(
     let encrypted = app.credential_key.protect(&purpose(host), key.as_bytes())?;
     sqlx::query("INSERT INTO host_certificates(hostname,mode,certificate,encrypted_key,expires_at,status,next_order)
        VALUES($1,$2,$3,$4,to_timestamp($5),'ready',greatest(now()+interval '1 hour',to_timestamp($5)-interval '30 days'))
-       ON CONFLICT(hostname) DO UPDATE SET mode=$2,revision=gen_random_uuid(),certificate=$3,encrypted_key=$4,expires_at=excluded.expires_at,status='ready',next_order=excluded.next_order")
+       ON CONFLICT(hostname) DO UPDATE SET automated=host_certificates.automated AND $2='automatic',mode=$2,revision=gen_random_uuid(),certificate=$3,encrypted_key=$4,expires_at=excluded.expires_at,status='ready',next_order=excluded.next_order")
        .bind(host).bind(mode).bind(chain).bind(encrypted).bind(info.not_after as f64).execute(&mut **tx).await?;
     Ok(())
 }

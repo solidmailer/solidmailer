@@ -37,7 +37,10 @@ struct Existing {
     #[serde(rename = "type")]
     kind: String,
     name: String,
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    data: Value,
     #[serde(default)]
     priority: Option<u16>,
     #[serde(default)]
@@ -149,6 +152,9 @@ impl Cloudflare {
     async fn zone(&self, name: &str) -> Result<Zone> {
         let labels: Vec<_> = name.trim_end_matches('.').split('.').collect();
         for i in 0..labels.len().saturating_sub(1) {
+            if labels[i].starts_with('_') {
+                continue;
+            }
             let candidate = labels[i..].join(".");
             let zones: Vec<Zone> = self
                 .request(
@@ -187,14 +193,25 @@ impl Cloudflare {
                 None,
             )
             .await?;
+        for entry in &mut entries {
+            if entry.kind == "SRV"
+                && let Some(target) = entry.data["target"].as_str()
+            {
+                entry.content = format!(
+                    "{} {} {} {target}",
+                    entry.data["priority"], entry.data["weight"], entry.data["port"]
+                );
+            }
+        }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         ensure!(
             entries.len() < 500,
             CoreError::Invalid("Too many records at this DNS name to make a safe plan".into())
         );
-        let cname = entries
-            .iter()
-            .any(|e| e.name.eq_ignore_ascii_case(&record.name) && e.kind == "CNAME");
+        let incompatible = entries.iter().any(|e| {
+            e.name.eq_ignore_ascii_case(&record.name)
+                && ((e.kind == "CNAME") != (record.kind == "CNAME"))
+        });
         let relevant: Vec<_> = entries
             .iter()
             .filter(|e| {
@@ -203,19 +220,19 @@ impl Cloudflare {
                     && dns::relevant(record, &dns::txt(&e.content))
             })
             .collect();
-        let correct = !cname
+        let correct = !incompatible
             && relevant.len() == 1
             && relevant
                 .iter()
                 .any(|e| !e.proxied && dns::matches(record, &dns::txt(&e.content), e.priority));
         let status = if correct {
             "correct"
-        } else if relevant.is_empty() && !cname {
+        } else if relevant.is_empty() && !incompatible {
             "missing"
         } else {
             "conflict"
         };
-        let existing=relevant.iter().map(|e|json!({"type":e.kind,"content":e.content,"priority":e.priority,"proxied":e.proxied})).chain(entries.iter().filter(|e|e.kind=="CNAME").map(|e|json!({"type":e.kind,"content":e.content}))).collect();
+        let existing=relevant.iter().map(|e|json!({"type":e.kind,"content":e.content,"priority":e.priority,"proxied":e.proxied})).chain(entries.iter().filter(|e|(e.kind=="CNAME")!=(record.kind=="CNAME")).map(|e|json!({"type":e.kind,"content":e.content}))).collect();
         let fingerprint = serde_json::to_string(&entries)?;
         Ok((Item {record:record.clone(),zone:zone.name,status:status.into(),existing,
             detail:match status {"correct"=>"Already configured; existing valid SPF and DMARC policies are preserved.","missing"=>"Will create this missing record in DNS-only mode.",_=>"Review this conflict in Cloudflare. Automatic addition preserves existing records."}.into()},format!("{}:{fingerprint}",zone.id)))
@@ -357,16 +374,7 @@ impl App {
                 continue;
             }
             let zone = client.zone(&item.record.name).await?;
-            let mut body = json!({"type":item.record.kind,"name":item.record.name,"content":item.record.content,"ttl":1,"comment":"solidMailer mail configuration"});
-            if item.record.kind == "TXT" {
-                body["content"] = json!(quoted_txt(&item.record.content));
-            }
-            if let Some(priority) = item.record.priority {
-                body["priority"] = json!(priority);
-            }
-            if matches!(item.record.kind.as_str(), "A" | "AAAA") {
-                body["proxied"] = json!(false);
-            }
+            let body = dns_payload(&item.record)?;
             let _: Value = client
                 .request(
                     Method::POST,
@@ -413,6 +421,7 @@ pub(crate) async fn validate_key(
     connection: &mut sqlx::PgConnection,
     key: Option<&crate::credentials::Key>,
 ) -> Result<()> {
+    crate::routing::validate_key(connection, key).await?;
     crate::two_factor::validate_key(connection, key).await?;
     crate::tls::validate_key(connection, key).await?;
     if sqlx::query_scalar::<_, bool>("SELECT to_regclass('service_secrets') IS NOT NULL")
@@ -446,4 +455,110 @@ pub(crate) async fn validate_key(
         }
     }
     Ok(())
+}
+
+impl App {
+    pub(crate) async fn publish_selector(&self, record: &Record) -> Result<()> {
+        let (client, _) = self.cloudflare().await?;
+        let (plan, _) = client.inspect(record).await?;
+        match plan.status.as_str() {
+            "correct" => return Ok(()),
+            "missing" => {}
+            _ => return Err(CoreError::Conflict.into()),
+        }
+        client
+            .create_txt(&record.name, &record.content, "solidMailer DKIM")
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn create_challenge(&self, name: &str, value: &str) -> Result<String> {
+        let (client, _) = self.cloudflare().await?;
+        let (zone, id) = client
+            .create_txt(name, value, "solidMailer ACME validation")
+            .await?;
+        if let Err(e) = sqlx::query("INSERT INTO acme_txt(zone_id,record_id) VALUES($1,$2)")
+            .bind(&zone)
+            .bind(&id)
+            .execute(&self.pool)
+            .await
+        {
+            let _ = client.delete_txt(&zone, &id).await;
+            return Err(e.into());
+        }
+        Ok(id)
+    }
+
+    pub(crate) async fn clear_challenges(&self, issued: &[String]) -> Result<()> {
+        let stale:Vec<(String,String)>=sqlx::query_as("SELECT zone_id,record_id FROM acme_txt WHERE expires_at<=now() OR record_id=ANY($1) ORDER BY expires_at LIMIT 20").bind(issued).fetch_all(&self.pool).await?;
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let (client, _) = self.cloudflare().await?;
+        for (zone, id) in stale {
+            if client.delete_txt(&zone, &id).await.is_err() {
+                sqlx::query(
+                    "UPDATE acme_txt SET expires_at=now()+interval '1 hour' WHERE record_id=$1",
+                )
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+                tracing::warn!("Could not remove a DNS challenge record. Cleanup will retry.");
+                continue;
+            }
+            sqlx::query("DELETE FROM acme_txt WHERE record_id=$1")
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+}
+impl Cloudflare {
+    async fn delete_txt(&self, zone: &str, id: &str) -> Result<()> {
+        ensure!(
+            [zone, id]
+                .iter()
+                .all(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit())),
+            CoreError::Conflict
+        );
+        let _: Value = self
+            .request(
+                Method::DELETE,
+                &format!("/zones/{zone}/dns_records/{id}"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+    async fn create_txt(&self, name: &str, value: &str, comment: &str) -> Result<(String, String)> {
+        let zone = self.zone(name).await?;
+        let response:Value=self.request(Method::POST,&format!("/zones/{}/dns_records",zone.id),&[],
+            Some(json!({"type":"TXT","name":name,"content":quoted_txt(value),"ttl":60,"comment":comment}))).await?;
+        let id = response["id"]
+            .as_str()
+            .filter(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+            .ok_or(CoreError::Conflict)?;
+        Ok((zone.id, id.into()))
+    }
+}
+
+fn dns_payload(record: &Record) -> Result<Value> {
+    let mut body = json!({"type":record.kind,"name":record.name,"content":record.content,"ttl":1,"comment":"solidMailer mail configuration"});
+    if record.kind == "SRV" {
+        let parts: Vec<_> = record.content.split_whitespace().collect();
+        ensure!(parts.len() == 4, CoreError::Conflict);
+        body = json!({"name":record.name,"type":"SRV","ttl":1,"data":{"priority":parts[0].parse::<u16>()?,"weight":parts[1].parse::<u16>()?,"port":parts[2].parse::<u16>()?,"target":parts[3]}});
+    }
+    if record.kind == "TXT" {
+        body["content"] = json!(quoted_txt(&record.content));
+    }
+    if let Some(priority) = record.priority {
+        body["priority"] = json!(priority);
+    }
+    if matches!(record.kind.as_str(), "A" | "AAAA" | "CNAME") {
+        body["proxied"] = json!(false);
+    }
+    Ok(body)
 }

@@ -1,5 +1,7 @@
 #[path = "support/imap_scale.rs"]
 mod imap_scale;
+#[path = "support/mail_operations.rs"]
+mod mail_operations;
 #[path = "support/meetings.rs"]
 mod meetings;
 use solidmailer::{
@@ -4919,6 +4921,11 @@ async fn certificate_orders_cannot_overwrite_a_changed_server_identity() {
 #[ignore = "requires isolated PostgreSQL; executed by the integration test job"]
 async fn uploaded_and_queued_blobs_keep_owner_acls_and_cannot_bypass_quota() {
     let fixture = Fixture::new().await;
+    // Isolate upload/queue references from the independent deleted-mail store.
+    sqlx::query("UPDATE retention SET recover_days=0")
+        .execute(&fixture.app.pool)
+        .await
+        .unwrap();
     let admin = fixture.admin().await;
     let alice = fixture
         .app

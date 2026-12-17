@@ -3,6 +3,7 @@ import { api, type User } from './api';
 import { bytes } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Modal, Notice, text, useLoad } from './ui';
 import { DnsIdentity } from './admin-integrations';
+import { Automation, ServiceRecords } from './admin-operations';
 import { DomainDnsCheck } from './admin-domain-check';
 export interface Domain {
   name: string;
@@ -27,6 +28,7 @@ export function AdminDomains({
   hostname: string;
   notify: (message: string, error?: boolean) => void;
 }) {
+  const [automation, automate] = useState('');
   const [epoch, setEpoch] = useState(0);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Domain>();
@@ -132,6 +134,9 @@ export function AdminDomains({
                     >
                       Check Cloudflare
                     </button>
+                    <button className="button" onClick={() => automate(domain.name)}>
+                      Automation
+                    </button>
                     {!domain.mailboxes && !domain.aliases && !domain.forwarders && (
                       <button className="text-button" onClick={() => setRemoving(domain)}>
                         Remove empty domain
@@ -167,6 +172,17 @@ export function AdminDomains({
               <input required name="confirm" autoComplete="off" />
             </Field>
           </ActionForm>
+        </Modal>
+      )}
+      {automation && (
+        <Modal title="Domain automation" close={() => automate('')}>
+          <Automation
+            domain={automation}
+            done={() => {
+              automate('');
+              notify('Automation updated.');
+            }}
+          />
         </Modal>
       )}
       {identity && (
@@ -282,6 +298,7 @@ export function AdminDomains({
                 </button>
               </div>
             ))}
+            {server && dns.active && <ServiceRecords domain={dns.name} />}
           </div>
           <p className="hint">
             Set the server IP’s reverse DNS at your hosting provider to {hostname}. Check that the

@@ -1,3 +1,4 @@
+import { Teams, Devices } from './teams';
 import { Personal } from './personal';
 import { clean } from './rich-editor';
 import { useState } from 'react';
@@ -43,6 +44,8 @@ export function AccountSettings({
           </p>
         </div>
       </div>
+      <Devices />
+      <Teams notify={notify} />
       <Personal switched={switched} user={user} notify={notify} />
       {data.error && <Notice error>{data.error}</Notice>}
       <div className="settings-grid">

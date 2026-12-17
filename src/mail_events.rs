@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 pub(crate) struct Receipt {
     pub id: Uuid,
+    pub transactional: bool,
     pub owner: Uuid,
     pub key_id: Uuid,
     pub key: Option<Vec<u8>>,
@@ -57,6 +58,14 @@ impl Receipt {
             .bind(&self.result)
             .execute(&mut **tx)
             .await?;
+        if self.transactional {
+            sqlx::query(
+                "UPDATE queue SET transactional=true WHERE trace_id=$1 AND automation IS NULL",
+            )
+            .bind(self.id)
+            .execute(&mut **tx)
+            .await?;
+        }
         // Never expose internal expansion of aliases, lists or private forwarding rules.
         sqlx::query("INSERT INTO api_send_recipients(send_id,recipient,job,state)
             SELECT $1,d,q.id,CASE WHEN q.id IS NULL THEN 'delivered' ELSE 'queued' END

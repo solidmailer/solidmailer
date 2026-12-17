@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod administration;
 mod console;
+pub(crate) mod devices;
 mod directory;
 mod mail_security;
 pub(crate) mod management_access;
@@ -236,6 +237,7 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
 fn panel_actions(max: usize) -> Router<HttpState> {
     Router::new()
         .merge(operations::panel_actions())
+        .merge(devices::panel())
         .merge(organizer::routes(max))
         .route("/admin/domains/{domain}", delete(console::remove_domain))
         .route("/admin/alerts/test", post(console::test))
@@ -314,6 +316,7 @@ pub fn router(state: HttpState) -> Router {
         .merge(console::routes())
         .merge(v1::routes(state.clone()))
         .merge(operations::routes())
+        .merge(devices::public())
         .nest("/api", panel_actions(state.app.config.max_message_bytes))
         .merge(mail_security::routes())
         .merge(crate::dav::http::routes())

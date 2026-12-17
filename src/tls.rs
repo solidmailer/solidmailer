@@ -173,11 +173,26 @@ impl TlsManager {
         Ok(())
     }
 
-    async fn obtain(&self, hostname: &str, webmail: &str) -> Result<(String, String)> {
-        ensure!(
-            self.config.acme_bind.is_some(),
-            "automatic TLS requires an HTTP-01 listener"
-        );
+    async fn obtain(&self, app: &App, hostname: &str, webmail: &str) -> Result<(String, String)> {
+        let mut cleanup = Vec::new();
+        let issued = tokio::time::timeout(
+            Duration::from_secs(300),
+            self.order(app, hostname, webmail, &mut cleanup),
+        )
+        .await;
+        self.challenges.write().await.clear();
+        if let Err(e) = app.clear_challenges(&cleanup).await {
+            tracing::warn!(error=%e,"DNS challenge cleanup pending");
+        }
+        issued.context("certificate order timed out")?
+    }
+    async fn order(
+        &self,
+        app: &App,
+        hostname: &str,
+        webmail: &str,
+        cleanup: &mut Vec<String>,
+    ) -> Result<(String, String)> {
         let path = self.config.data_dir.join("tls/acme-account.json");
         let account = if path.exists() {
             let credentials: AccountCredentials = serde_json::from_slice(&fs::read(&path)?)?;
@@ -209,6 +224,24 @@ impl TlsManager {
                     AuthorizationStatus::Pending => {}
                     _ => bail!("certificate authorization is not pending or valid"),
                 }
+                let identifier=authorization.identifier().to_string();
+                let subject=identifier.trim_start_matches("*.");
+                ensure!([hostname,webmail].iter().any(|h|h.trim_start_matches("*.")==subject),"Unexpected ACME name");
+                let dns:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM domain_automation a JOIN domains d ON a.domain=d.name AND d.active WHERE a.certificate<>'off' AND ($1=a.domain OR right($1,length(a.domain)+1)='.'||a.domain))").bind(subject).fetch_one(&app.pool).await?;
+                if dns{
+                    let mut challenge=authorization.challenge(ChallengeType::Dns01).context("DNS-01 unavailable")?;
+                    let name=format!("_acme-challenge.{subject}");
+                    let value=challenge.key_authorization().dns_value();
+                    cleanup.push(app.create_challenge(&name,&value).await?);
+                    loop{
+                        let resolver=hickory_resolver::TokioResolver::builder_tokio()?.build()?;
+                        if crate::dns::lookup(&resolver,&name,hickory_resolver::proto::rr::RecordType::TXT).await.is_ok_and(|values|values.iter().any(|item|crate::dns::txt(item)==value)){break}
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    challenge.set_ready().await?;
+                    continue;
+                }
+                ensure!(self.config.acme_bind.is_some() && !identifier.starts_with("*."),"HTTP validation unavailable");
                 let mut challenge = authorization
                     .challenge(ChallengeType::Http01)
                     .context("certificate authority did not offer HTTP-01")?;
@@ -307,16 +340,9 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             let Some(mut coordination) = try_order_lock(&app).await? else {
                 return Ok(false);
             };
-            let issued = tokio::time::timeout(
-                Duration::from_secs(300),
-                tls.obtain(&settings.hostname, &settings.webmail_hostname),
-            )
-            .await;
-            // A timeout cancels obtain before its normal challenge cleanup.
-            tls.challenges.write().await.clear();
-            let issued = issued
-                .context("certificate order timed out")
-                .and_then(|result| result);
+            let issued = tls
+                .obtain(&app, &settings.hostname, &settings.webmail_hostname)
+                .await;
             tokio::time::timeout(Duration::from_secs(10), coordination.ping())
                 .await
                 .context("certificate coordination check timed out")??;
@@ -337,7 +363,7 @@ pub async fn maintain(app: Arc<App>, tls: Arc<TlsManager>) {
             Err(error) => {
                 failures = failures.saturating_add(1);
                 let description = error.to_string().chars().take(1000).collect::<String>();
-                tracing::warn!(error=%description,"automatic TLS is pending; check hostname DNS and public port 80");
+                tracing::warn!(error=%description,"automatic TLS is pending; check hostname DNS and validation settings");
                 retry_at = tokio::time::Instant::now()
                     + Duration::from_secs(
                         (60u64.saturating_mul(2u64.pow(failures.min(6)))).min(3600),

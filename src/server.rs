@@ -100,6 +100,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     let renewal = tokio::spawn(tls::maintain(app.clone(), manager));
     let mut delivery = tokio::spawn(crate::delivery::worker(app.clone(), cancel.clone()));
     let cleanup = tokio::spawn(housekeeping(app.clone()));
+    let automation = tokio::spawn(crate::automation::worker(app.clone()));
     let scheduled = tokio::spawn(crate::jmap::scheduled_worker(app.clone()));
     let backups = tokio::spawn(crate::snapshots::worker(app.clone()));
     let hooks = tokio::spawn(crate::mail_events::worker(app.clone()));
@@ -130,11 +131,14 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         let _ = delivery.await;
     }
     cleanup.abort();
+    automation.abort();
     scheduled.abort();
     backups.abort();
     monitor.abort();
     hooks.abort();
-    let _ = tokio::join!(renewal, cleanup, monitor, backups, scheduled, hooks);
+    let _ = tokio::join!(
+        renewal, cleanup, automation, monitor, backups, scheduled, hooks
+    );
     app.pool.close().await;
     outcome
 }
@@ -287,6 +291,8 @@ async fn housekeeping(app: Arc<App>) {
         maintain!(sqlx::query("DELETE FROM dav_locks WHERE expires_at<now()").execute(&app.pool));
         maintain!(sqlx::query("DELETE FROM uploads WHERE expires_at<now()").execute(&app.pool));
         maintain!(app.expire_aliases());
+        maintain!(app.expire_mail());
+        maintain!(sqlx::query("DELETE FROM destination_pacing WHERE per_minute=0 AND paused_until<now()-interval '1 day'").execute(&app.pool));
         maintain!(app.collect_exchange_state());
         maintain!(
             sqlx::query(
@@ -312,6 +318,7 @@ async fn housekeeping(app: Arc<App>) {
         );
         maintain!(sqlx::raw_sql("DELETE FROM delivery_turns WHERE started_at<now()-interval '7 days'; DELETE FROM api_sends WHERE created_at<now()-interval '90 days' AND NOT EXISTS(SELECT FROM api_send_recipients r WHERE r.send_id=api_sends.id AND r.state IN ('queued','deferred')); DELETE FROM mail_webhook_jobs WHERE created_at<now()-interval '7 days'").execute(&app.pool));
         maintain!(app.server_alerts());
+
         maintain!(app.tls_maintenance());
         maintain!(sqlx::query("WITH old AS (DELETE FROM imap_removed WHERE removed_at<now()-interval '30 days' RETURNING mailbox_id,revision)
         UPDATE mailboxes m SET imap_floor=greatest(imap_floor,s.revision) FROM (SELECT mailbox_id,max(revision) revision FROM old GROUP BY mailbox_id) s WHERE m.id=s.mailbox_id").execute(&app.pool));

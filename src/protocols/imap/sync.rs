@@ -202,7 +202,9 @@ pub(super) async fn advance(
     core::lock_owner(&mut tx, owner).await?;
     if let Some(p) = principal {
         ensure!(
-            p.user.id == owner && p.valid_locked(&mut tx).await?,
+            (p.user.id == owner
+                || crate::teams::current(owner).is_some_and(|g| g.member == p.user.id))
+                && p.valid_locked(&mut tx).await?,
             CoreError::Unauthorized
         );
     }

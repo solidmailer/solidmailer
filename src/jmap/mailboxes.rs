@@ -16,6 +16,7 @@ const PROPERTIES: &[&str] = &[
     "totalThreads",
     "unreadThreads",
     "myRights",
+    "shareWith",
     "isSubscribed",
 ];
 #[derive(Clone, sqlx::FromRow)]
@@ -66,6 +67,45 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
         ensure!(rows.len() <= MAX_GET, fail("requestTooLarge"));
         for row in rows {
             list.push(select(&row.value(), &properties));
+        }
+    }
+    let delegated = crate::teams::current(user.id);
+    let managed = match &delegated {
+        Some(g) => g.has('a'),
+        None => {
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM teams WHERE owner_id=$1)")
+                .bind(user.id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+    let mut shares = Value::Null;
+    if managed && args.get("properties").is_some() && properties.iter().any(|p| p == "shareWith") {
+        shares = json!({});
+        for g in sqlx::query_as::<_,crate::teams::Grant>("SELECT owner_id AS owner,u.email,member_id AS member,rights FROM team_members JOIN users u ON u.id=member_id WHERE owner_id=$1").bind(user.id).fetch_all(&mut *tx).await?{
+            shares[g.member.to_string()]=super::sharing::rights(&g);
+        }
+        ensure!(
+            shares.to_string().len().saturating_mul(list.len()) < context.budget,
+            fail("requestTooLarge")
+        );
+    }
+    for mailbox in &mut list {
+        if mailbox.get("myRights").is_some() {
+            if let Some(g) = &delegated {
+                let mut projected = super::sharing::rights(g);
+                for field in ["mayRename", "mayDelete"] {
+                    if mailbox["myRights"][field] == false {
+                        projected[field] = json!(false);
+                    }
+                }
+                mailbox["myRights"] = projected;
+            } else {
+                mailbox["myRights"]["mayAdmin"] = json!(managed);
+            }
+        }
+        if args.get("properties").is_some() && properties.iter().any(|p| p == "shareWith") {
+            mailbox["shareWith"] = shares.clone();
         }
     }
     tx.commit().await?;

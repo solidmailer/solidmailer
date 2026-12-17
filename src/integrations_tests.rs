@@ -38,6 +38,11 @@ async fn provider(
     if path == "/zones" {
         return Json(json!({"success":true,"result":if query.get("name").is_none_or(|v|v=="example.test"){vec![json!({"id":"0123456789abcdef0123456789abcdef","name":"example.test","status":"active"})]}else{vec![]}})).into_response();
     }
+    if method == Method::DELETE {
+        let id = path.rsplit('/').next().unwrap();
+        state.lock().unwrap().entries.retain(|e| e["id"] != id);
+        return Json(json!({"success":true,"result":{"id":id}})).into_response();
+    }
     if path.ends_with("/dns_records") && method == Method::POST {
         let mut body: Value =
             serde_json::from_slice(&to_bytes(request.into_body(), 16384).await.unwrap()).unwrap();
@@ -106,6 +111,52 @@ async fn cloudflare_preserves_other_txt_records_and_detects_conflicts_and_proxie
     record.content = "203.0.113.10".into();
     state.lock().unwrap().entries.push(json!({"id":"4","type":"A","name":"mail.example.test","content":"203.0.113.10","proxied":true}));
     assert_eq!(client.inspect(&record).await.unwrap().0.status, "conflict");
+    let srv = Record {
+        name: "_imaps._tcp.example.test".into(),
+        kind: "SRV".into(),
+        content: "0 1 993 mail.example.test".into(),
+        priority: None,
+    };
+    let body = dns_payload(&srv).unwrap();
+    assert_eq!(
+        body["data"],
+        json!({"weight":1,"priority":0,"port":993,"target":"mail.example.test"})
+    );
+    let _: Value = client
+        .request(
+            Method::POST,
+            "/zones/0123456789abcdef0123456789abcdef/dns_records",
+            &[],
+            Some(body),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.inspect(&srv).await.unwrap().0.status, "correct");
+    let (zone, keep) = client
+        .create_txt("_acme-challenge.example.test", "independent", "existing")
+        .await
+        .unwrap();
+    let (_, issued) = client
+        .create_txt("_acme-challenge.example.test", "temporary", "validation")
+        .await
+        .unwrap();
+    client.delete_txt(&zone, &issued).await.unwrap();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e["id"] == keep)
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e["id"] == issued)
+    );
     let rejected = Cloudflare {
         client: client.client.clone(),
         base,

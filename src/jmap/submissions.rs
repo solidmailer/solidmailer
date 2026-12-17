@@ -167,6 +167,9 @@ async fn prepare(
         .into_iter()
         .find(|address| model::identity_id(user.id, address) == identity)
         .ok_or_else(|| invalid(&["identityId"]))?;
+    if crate::teams::current(user.id).is_some() {
+        ensure!(identity == user.email, fail("forbidden"));
+    }
     let email = uuid(
         &context
             .resolve(string(value, "emailId").map_err(|_| invalid(&["emailId"]))?)
@@ -213,6 +216,9 @@ async fn prepare(
         .collect::<Vec<_>>();
     ensure!(senders.len() <= 1, fail("invalidEmail"));
     for sender in &senders {
+        if crate::teams::current(user.id).is_some() {
+            ensure!(sender.eq_ignore_ascii_case(&user.email), fail("forbidden"));
+        }
         ensure!(
             delivery_store::allowed_sender(tx, user.id, sender).await?,
             fail("forbiddenFrom")
@@ -378,7 +384,23 @@ pub async fn set(
             .and_then(|map| map.get(&key))
             .and_then(|value| value.get("envelope"))
             .is_none_or(Value::is_null);
-        let result = commit_submission(app, &mut item, user, &prepared, generated).await;
+        let shared = crate::teams::current(user.id);
+        let file_sent = shared.is_some() && !on_update.contains_key(&format!("#{key}"));
+        let result = async{
+            let draft=if file_sent{
+                sqlx::query_scalar::<_,bool>("SELECT count(*)=1 AND bool_and(b.role='drafts') FROM mailbox_messages m JOIN mailboxes b ON b.id=m.mailbox_id WHERE m.message_id=$1").bind(prepared.email).fetch_one(&mut *item).await?
+            }else{false};
+            let mut committed=commit_submission(app,&mut item,user,&prepared,generated,file_sent&&!draft).await?;
+            if draft{
+                let sent:Uuid=sqlx::query_scalar("SELECT id FROM mailboxes WHERE owner_id=$1 AND role='sent'").bind(user.id).fetch_one(&mut *item).await?;
+                super::email_store::update(app,&mut item,user.id,prepared.email,&json!({"mailboxIds":{sent.to_string():true},"keywords/$draft":null,"keywords/$seen":true}),context).await?;
+                committed.2.notices.push((user.id,sqlx::query_scalar("SELECT change_seq FROM users WHERE id=$1").bind(user.id).fetch_one(&mut *item).await?));
+            }
+            if let Some(grant)=shared{
+                sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'team.sent',$2)").bind(grant.member).bind(&user.email).execute(&mut *item).await?;
+            }
+            Ok::<_,anyhow::Error>(committed)
+        }.await;
         match result {
             Ok((id, value, outcome)) => {
                 item.commit().await?;
@@ -536,6 +558,7 @@ async fn commit_submission(
     user: &User,
     prepared: &Prepared,
     generated: bool,
+    save_sent: bool,
 ) -> Result<(Uuid, Value, delivery_store::Outcome)> {
     ensure!(
         !sqlx::query_scalar::<_, bool>(
@@ -576,7 +599,7 @@ async fn commit_submission(
         &raw,
         &metadata,
         Some(user.id),
-        false,
+        save_sent,
         Some(id),
     )
     .await?;

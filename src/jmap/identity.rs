@@ -66,6 +66,7 @@ pub async fn get(app: &App, user: &User, args: &Value, context: &Context) -> Res
     let map = read(&mut tx, user.id, requested.as_deref(), MAX_GET)
         .await?
         .into_iter()
+        .filter(|row| crate::teams::current(user.id).is_none() || row.address == user.email)
         .map(|row| {
             (
                 model::identity_id(user.id, &row.address),

@@ -11,6 +11,8 @@ import { Alerts, TimeZone } from './auth';
 import { Administrators, Profile } from './admin-profile';
 import type { User } from './api';
 import { AdminDirectory } from './admin-users';
+import { Routing as OutboundRules, Recovery } from './admin-operations';
+import { Teams } from './teams';
 import { AdminDomains } from './admin-domains';
 import { AdminApi } from './admin-api';
 import { ManagementAccess } from './admin-access';
@@ -64,9 +66,12 @@ const navigation = [
   ['notifications', 'inbox', textLabel('Notifications'), ''],
   ['domains', 'globe', textLabel('Domains'), textLabel('Mail management')],
   ['users', 'users', textLabel('Mailboxes'), textLabel('Mail management')],
+  ['teams', 'users', textLabel('Shared mailboxes'), textLabel('Mail management')],
+  ['recovery', 'archive', textLabel('Recovery'), textLabel('Mail management')],
   ['aliases', 'link', textLabel('Aliases'), textLabel('Mail management')],
   ['forwarders', 'send', textLabel('Forwarders'), textLabel('Mail management')],
   ['lists', 'users', textLabel('Mailing lists'), textLabel('Mail management')],
+  ['routing', 'send', textLabel('Routing'), textLabel('Delivery')],
   ['tracking', 'search', textLabel('Tracking'), textLabel('Delivery')],
   ['queue', 'send', textLabel('Queue'), textLabel('Delivery')],
   ['deliverability', 'check', textLabel('Deliverability'), textLabel('Delivery')],
@@ -146,7 +151,13 @@ export function Admin({
       </aside>
       <div className="section-content" key={section}>
         {data.error && <Notice error>{data.error}</Notice>}
-        {section === 'notifications' ? (
+        {section === 'routing' ? (
+          <OutboundRules notify={notify} />
+        ) : section === 'recovery' ? (
+          <Recovery notify={notify} />
+        ) : section === 'teams' ? (
+          <Teams admin notify={notify} />
+        ) : section === 'notifications' ? (
           <Notifications notify={notify} />
         ) : section === 'tracking' || section === 'audit' ? (
           <History key={section} audit={section === 'audit'} notify={notify} />

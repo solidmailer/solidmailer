@@ -100,6 +100,34 @@ enum Command {
     /// Monitor delivery and configure queue retries and sending limits.
     #[command(subcommand)]
     Traffic(TrafficCommand),
+    /// Inspect outbound rules or apply one JSON rule from stdin.
+    Routing {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List team mailboxes or apply one JSON grant from stdin.
+    Teams {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Inspect or set expiry and recovery policy from JSON on stdin.
+    Retention {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Search recently deleted messages or restore one to its original account.
+    Deleted {
+        #[arg(long, default_value = "")]
+        search: String,
+        #[arg(long)]
+        restore: Option<uuid::Uuid>,
+    },
+    /// Inspect or configure a domain's certificate, DKIM and DNS automation.
+    Automation {
+        domain: String,
+        #[arg(long)]
+        apply: bool,
+    },
     /// TLS policies, daily reporting and optional delivery relay.
     #[command(subcommand)]
     Transport(TransportCommand),
@@ -593,6 +621,11 @@ fn main() -> Result<()> {
             | Command::ManagementAccess(_)
             | Command::Webmail(_)
             | Command::Traffic(_)
+            | Command::Routing { .. }
+            | Command::Teams { .. }
+            | Command::Retention { .. }
+            | Command::Deleted { .. }
+            | Command::Automation { .. }
             | Command::Transport(_)
             | Command::System(_)
             | Command::Snapshots(_)
@@ -1052,6 +1085,55 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 }
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Routing { apply }
+        | Command::Teams { apply }
+        | Command::Retention { apply }
+        | Command::Automation { apply, .. } => {
+            let actor = administrator(&app).await?;
+            fn input<T: serde::de::DeserializeOwned>() -> Result<T> {
+                Ok(serde_json::from_reader(io::stdin().take(131072))?)
+            }
+            let value = match command {
+                Command::Routing { .. } => {
+                    if apply {
+                        app.set_routing(&actor, input()?).await?;
+                    }
+                    app.routing(&actor).await?
+                }
+                Command::Teams { .. } => {
+                    if apply {
+                        app.change_team(&actor, true, input()?).await?;
+                    }
+                    json!(app.teams(&actor, true).await?)
+                }
+                Command::Retention { .. } => {
+                    if apply {
+                        app.set_retention(&actor, input()?).await?;
+                    }
+                    json!(app.retention().await?)
+                }
+                Command::Automation { domain, .. } => {
+                    if apply {
+                        app.set_automation(&actor, &domain, input()?).await?;
+                    }
+                    app.automation(&actor, &domain).await?
+                }
+                _ => unreachable!(),
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::Deleted { search, restore } => {
+            let actor = administrator(&app).await?;
+            if let Some(id) = restore {
+                app.recover_mail(&actor, id).await?;
+                println!("Message restored to Inbox");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&app.deleted_mail(&actor, &search).await?)?
+                );
+            }
         }
         Command::Transport(command) => {
             let actor = administrator(&app).await?;

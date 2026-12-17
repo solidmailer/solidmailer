@@ -60,7 +60,7 @@ export function Backups({ notify }: { notify: Notify }) {
           </Notice>
         )}
         <a
-          href="https://github.com/solidmailer/solidmailer/blob/v0.2.5/docs/BACKUPS.md"
+          href="https://github.com/solidmailer/solidmailer/blob/v0.2.6/docs/BACKUPS.md"
           target="_blank"
           rel="noreferrer"
         >
@@ -396,6 +396,7 @@ export function Hosts({ notify, consoleOnly = false }: { notify: Notify; console
   );
 }
 interface Site {
+  automated?: boolean;
   hostname: string;
   mode: string;
   status: string;
@@ -419,6 +420,7 @@ export function Certificates({ notify }: { notify: Notify }) {
   const rows = [
     {
       hostname: c.hostname,
+      automated: false,
       mode: c.mode,
       status: c.status,
       expires: new Date(c.primary.not_after * 1000).toISOString(),
@@ -436,6 +438,8 @@ export function Certificates({ notify }: { notify: Notify }) {
             <>
               {s.hostname === c.hostname ? (
                 <a href="#admin/security">Primary TLS</a>
+              ) : s.automated || s.hostname.startsWith('*.') ? (
+                <a href="#admin/domains">Domain automation</a>
               ) : (
                 <button
                   className="text-button"

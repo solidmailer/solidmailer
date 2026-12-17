@@ -1,6 +1,7 @@
 //! Shared state and management operations for solidMailer.
 pub mod api_access;
 pub mod auth;
+pub mod automation;
 pub mod backup;
 pub mod config;
 pub mod console;
@@ -38,10 +39,13 @@ pub mod operations;
 pub mod protocols;
 pub mod recovery;
 pub mod reputation;
+pub mod retention;
+pub mod routing;
 pub mod screening;
 pub mod server;
 pub mod snapshots;
 pub mod storage;
+pub mod teams;
 pub mod tls;
 pub mod traffic;
 pub mod transport;

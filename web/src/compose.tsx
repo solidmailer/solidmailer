@@ -85,7 +85,7 @@ export function Compose({
   const [index, reload] = useState(0);
   const templates = useLoad(() => api<Template[]>('/api/mail/templates'), [user.id, index]);
   const [when, setWhen] = useState('');
-  const [delay, setDelay] = useState(Number(preference('delay', '0')));
+  const [delay, setDelay] = useState(user.teamRights ? 0 : Number(preference('delay', '0')));
   const [automatic, setAutomatic] = useState('');
   const saving = useRef(false);
   const saved = useRef('');
@@ -222,6 +222,7 @@ export function Compose({
   const latest = useRef(() => {});
   latest.current = () => {
     if (
+      (!user.teamRights || user.teamRights.includes('e')) &&
       dirty.current &&
       selected &&
       !busy &&
@@ -333,7 +334,10 @@ export function Compose({
         setAttachments(parts);
       }
       for (const id of retiredDrafts.current) {
-        await api('/api/mail/drafts/' + id, 'DELETE');
+        if (user.teamRights) {
+          if (user.teamRights.includes('e'))
+            checkSet(await jmap<SetResult>(user.id, 'Email/set', { destroy: [id] }));
+        } else await api('/api/mail/drafts/' + id, 'DELETE');
         retiredDrafts.current.delete(id);
       }
       saved.current = key;
@@ -365,13 +369,15 @@ export function Compose({
           {
             accountId: user.id,
             create: { send: { emailId, identityId: selected.id } },
-            onSuccessUpdateEmail: {
-              '#send': {
-                mailboxIds: { [sentFolder!.id]: true },
-                'keywords/$draft': null,
-                'keywords/$seen': true,
-              },
-            },
+            onSuccessUpdateEmail: user.teamRights
+              ? undefined
+              : {
+                  '#send': {
+                    mailboxIds: { [sentFolder!.id]: true },
+                    'keywords/$draft': null,
+                    'keywords/$seen': true,
+                  },
+                },
           },
           'send',
         ],
@@ -383,8 +389,10 @@ export function Compose({
       // never offer to send it again.
       let message: string = textLabel('Message submitted for delivery.');
       try {
-        if (responses[1]?.[0] !== 'Email/set') throw new Error();
-        checkSet(responses[1][1] as unknown as SetResult);
+        if (!user.teamRights) {
+          if (responses[1]?.[0] !== 'Email/set') throw new Error();
+          checkSet(responses[1][1] as unknown as SetResult);
+        }
       } catch {
         message = textLabel(
           'Message submitted for delivery. Its Sent-folder update could not be completed.',
@@ -572,6 +580,8 @@ export function Compose({
               )}
             </select>
             <select
+              hidden={!!user.teamRights}
+              disabled={!!user.teamRights}
               aria-label="Delivery time"
               value={when ? 'schedule' : String(delay)}
               onChange={(e) => {

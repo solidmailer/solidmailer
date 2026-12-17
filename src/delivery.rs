@@ -108,11 +108,14 @@ async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::p
     ), candidate AS (
       SELECT q.id, lower(split_part(q.recipient,'@',2)) domain FROM queue q
       LEFT JOIN delivery_turns d ON d.domain=lower(split_part(q.recipient,'@',2))
+      LEFT JOIN destination_pacing p ON p.domain=lower(split_part(q.recipient,'@',2))
       WHERE q.status IN ('pending','local') AND NOT q.recovery_hold AND (q.next_attempt<=now() OR
          q.created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now())
+        AND (q.status='local' OR q.created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now()
+          OR ((p.next_slot IS NULL OR p.next_slot<=now()) AND (p.paused_until IS NULL OR p.paused_until<=now())))
         AND (q.lease_until IS NULL OR q.lease_until<=now())
         AND lower(split_part(q.recipient,'@',2)) NOT IN (SELECT domain FROM busy)
-      ORDER BY d.started_at NULLS FIRST,q.next_attempt,q.id
+      ORDER BY d.started_at NULLS FIRST,q.next_attempt-CASE WHEN q.transactional THEN interval '5 minutes' ELSE interval '0' END,q.id
       LIMIT 1 FOR UPDATE OF q SKIP LOCKED
     ), turn AS (
       INSERT INTO delivery_turns SELECT domain,clock_timestamp() FROM candidate
@@ -124,6 +127,13 @@ async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::p
     .bind(app.config.outbound_per_domain as i64)
     .fetch_optional(&mut *tx)
     .await?;
+    if let Some(item) = &row
+        && item.get::<&str, _>("status") == "pending"
+    {
+        sqlx::query("UPDATE destination_pacing SET next_slot=clock_timestamp()+interval '60 seconds'/per_minute
+          WHERE domain=lower(split_part($1,'@',2)) AND per_minute>0 AND $2::timestamptz+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))>now()")
+            .bind(item.get::<&str,_>("recipient")).bind(item.get::<chrono::DateTime<chrono::Utc>,_>("created_at")).execute(&mut *tx).await?;
+    }
     // A worker might have been waiting on the pool or the selection lock
     // while another worker began draining. Do not commit any new lease then.
     if shutdown.is_cancelled() {
@@ -251,10 +261,20 @@ async fn attempt_unless_stopping(
                 0,
             )
             .await?;
+            if let Err(e)=sqlx::query("UPDATE destination_pacing SET strikes=0 WHERE domain=lower(split_part($1,'@',2)) AND strikes>0 AND paused_until<=now()").bind(&recipient).execute(&app.pool).await{
+                tracing::warn!(error=%e,"could not reset destination backoff");
+            }
             tracing::info!(queue_id=%id,"outbound delivery completed");
             let _ = tokio::time::timeout(Duration::from_secs(2), client.quit()).await;
         }
         Err(error) => {
+            if matches!(error.downcast_ref::<mail_send::Error>(),Some(mail_send::Error::UnexpectedReply(r)) if r.code/100==4)
+            {
+                sqlx::query("INSERT INTO destination_pacing AS p(domain,strikes,paused_until) VALUES(lower(split_part($1,'@',2)),1,now()+interval '30 seconds')
+                   ON CONFLICT(domain) DO UPDATE SET strikes=least(p.strikes+1,7),
+                   paused_until=now()+make_interval(secs=>least(1800,30*(1<<p.strikes)))")
+                  .bind(&recipient).execute(&app.pool).await?;
+            }
             let permanent=error.downcast_ref::<Permanent>().is_some() || error.downcast_ref::<mail_send::Error>().is_some_and(|error|matches!(error,mail_send::Error::UnexpectedReply(response) if response.code/100==5));
             let policy = app.traffic_policy().await?;
             let age = chrono::Utc::now() - created;
@@ -369,6 +389,57 @@ async fn record_outcome(
     Ok(())
 }
 
+async fn connect_relay(
+    app: &App,
+    resolver: &TokioResolver,
+    relay: &crate::config::Relay,
+    hostname: &str,
+    managed: bool,
+) -> Result<SmtpClient<BoxConnection>> {
+    let mut builder = SmtpClientBuilder::new(relay.host.clone(), relay.port)
+        .map_err(anyhow::Error::msg)?
+        .implicit_tls(relay.implicit_tls)
+        .helo_host(hostname)
+        .timeout(Duration::from_secs(300));
+    if managed {
+        let addresses = crate::transport::public_addresses(resolver, &relay.host).await?;
+        builder.addr = SocketAddr::new(addresses[0], relay.port).to_string();
+    }
+    if let (Some(username), Some(password)) = (&relay.username, &relay.password) {
+        builder = builder.credentials(Credentials::Plain {
+            username: username.clone(),
+            secret: password.clone(),
+        });
+    }
+    let client = match builder.connect().await {
+        Ok(client) => boxed(client),
+        Err(mail_send::Error::MissingStartTls)
+            if app.config.allow_insecure_auth_on_loopback
+                && relay
+                    .host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()) =>
+        {
+            boxed(tokio::time::timeout(Duration::from_secs(600), builder.connect_plain()).await??)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(client)
+}
+
+async fn relay_chain<'a, T, F: std::future::Future<Output = Result<T>>>(
+    routes: &'a [crate::config::Relay],
+    mut connect: impl FnMut(&'a crate::config::Relay) -> F,
+) -> Result<T> {
+    for relay in routes {
+        match connect(relay).await {
+            Ok(client) => return Ok(client),
+            Err(_) => tracing::warn!(host=%relay.host,"relay connection unavailable"),
+        }
+    }
+    bail!("No configured relay is available for this sender")
+}
+
 async fn send(
     app: &App,
     resolver: &TokioResolver,
@@ -379,6 +450,16 @@ async fn send(
 ) -> Result<SmtpClient<BoxConnection>> {
     let settings = app.settings().await?;
     let transport = app.transport().await?;
+    let routes = app.relays_for(sender).await?;
+    if !routes.is_empty() {
+        let mut client = relay_chain(&routes, |relay| {
+            connect_relay(app, resolver, relay, &settings.hostname, true)
+        })
+        .await?;
+        // Never fail over after MAIL. A lost final reply can mean acceptance.
+        transmit(&mut client, sender, recipient, raw).await?;
+        return Ok(client);
+    }
     let mut managed = transport.relay;
     if let Some(r) = &mut managed
         && r.username.is_some()
@@ -394,37 +475,8 @@ async fn send(
         r.password = Some(std::str::from_utf8(&secret)?.to_owned());
     }
     if let Some(relay) = managed.as_ref().or(app.config.outbound_relay.as_ref()) {
-        let mut builder = SmtpClientBuilder::new(relay.host.clone(), relay.port)
-            .map_err(anyhow::Error::msg)?
-            .implicit_tls(relay.implicit_tls)
-            .helo_host(&settings.hostname)
-            .timeout(Duration::from_secs(300));
-        if managed.is_some() {
-            let addresses = crate::transport::public_addresses(resolver, &relay.host).await?;
-            builder.addr = SocketAddr::new(addresses[0], relay.port).to_string();
-        }
-        if let (Some(username), Some(password)) = (&relay.username, &relay.password) {
-            builder = builder.credentials(Credentials::Plain {
-                username: username.clone(),
-                secret: password.clone(),
-            });
-        }
-        let mut client = match builder.connect().await {
-            Ok(client) => boxed(client),
-            Err(mail_send::Error::MissingStartTls)
-                if app.config.allow_insecure_auth_on_loopback
-                    && relay
-                        .host
-                        .parse::<IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()) =>
-            {
-                boxed(
-                    tokio::time::timeout(Duration::from_secs(600), builder.connect_plain())
-                        .await??,
-                )
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let mut client =
+            connect_relay(app, resolver, relay, &settings.hostname, managed.is_some()).await?;
         transmit(&mut client, sender, recipient, raw).await?;
         return Ok(client);
     }
@@ -797,4 +849,33 @@ mod tests {
             "IPv6 delivery configuration did not survive serialization"
         );
     }
+}
+
+#[tokio::test]
+async fn relay_fallback_stops_at_first_success() {
+    let routes = [1, 2, 3].map(|port| crate::config::Relay {
+        host: "fixture.test".into(),
+        port,
+        implicit_tls: true,
+        username: None,
+        password: None,
+    });
+    let mut attempts = vec![];
+    let chosen = relay_chain(&routes, |relay| {
+        attempts.push(relay.port);
+        async move {
+            ensure!(relay.port != 1, "connection not available");
+            Ok(relay.port)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((attempts, chosen), (vec![1, 2], 2));
+    assert!(
+        relay_chain(&routes, |_| async {
+            Err::<(), _>(anyhow::anyhow!("offline"))
+        })
+        .await
+        .is_err()
+    );
 }

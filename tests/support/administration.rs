@@ -167,7 +167,15 @@ async fn administration_routes_require_admin_and_report_actual_protocol_configur
         .desired_dns(&admin, "example.test")
         .await
         .unwrap();
-    assert_eq!(desired.len(), 5);
+    assert_eq!(desired.len(), 14);
+    assert!(desired.iter().any(|r| r.kind == "SRV"
+        && r.name == "_imaps._tcp.example.test"
+        && r.content == "0 1 993 mail.example.test"));
+    assert!(
+        desired
+            .iter()
+            .any(|r| r.name == "_ua-auto-config.example.test" && r.content.starts_with("v=UAAC1;"))
+    );
     assert!(
         desired
             .iter()

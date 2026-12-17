@@ -812,6 +812,15 @@ impl App {
                 ensure!(permitted, CoreError::Forbidden);
             }
         }
+        if let Some(user) = sender
+            && let Some(grant) = crate::teams::current(user.id)
+        {
+            sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'team.sent',$2)")
+                .bind(grant.member)
+                .bind(&user.email)
+                .execute(&mut *tx)
+                .await?;
+        }
         if let Some(record) = receipt.as_deref_mut()
             && record.replay(&mut tx).await?
         {
@@ -1273,7 +1282,7 @@ pub async fn lock_owner(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Resu
             .is_some(),
         CoreError::NotFound
     );
-    Ok(())
+    crate::teams::check_locked(tx, owner).await
 }
 
 pub async fn change(

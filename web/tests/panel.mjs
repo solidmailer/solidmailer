@@ -208,6 +208,25 @@ try {
   await account.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(account).not.toBeVisible({ timeout: 30000 });
   await expect(page.getByText('bob@example.test', { exact: true })).toBeVisible();
+  await page.getByRole('link', { name: 'Shared mailboxes', exact: true }).click();
+  await page.getByRole('button', { name: 'Share mailbox' }).click();
+  await page.getByLabel('Mailbox address').fill('bob@example.test');
+  await page.getByRole('button', { name: 'Enable sharing' }).click();
+  await page.getByRole('button', { name: 'Add member' }).click();
+  await page.getByLabel('Member email').fill('admin@example.test');
+  await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+  await page.screenshot({ path: path.join(artifacts, 'shared-mail.png') });
+  await page.getByRole('link', { name: 'Routing', exact: true }).click();
+  await page.getByRole('button', { name: 'Set limit' }).click();
+  await page.getByLabel('Recipient domain').fill('example.org');
+  await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByText('example.org', { exact: true })).toBeVisible();
+  await page.screenshot({ path: path.join(artifacts, 'outbound.png') });
+  await page.getByRole('link', { name: 'Recovery', exact: true }).click();
+  await page.getByRole('button', { name: 'Retention settings' }).click();
+  await expect(page.getByLabel('Trash · days')).toHaveValue('30');
+  await page.getByRole('button', { name: 'Close dialog' }).click();
   await page.getByRole('link', { name: 'Aliases', exact: true }).click();
   await page.getByRole('button', { name: 'Add alias', exact: true }).click();
   const alias = page.getByRole('dialog', { name: 'Add alias', exact: true });
@@ -222,6 +241,9 @@ try {
   await expect(records.getByText('sm1._domainkey.example.test', { exact: true })).toBeVisible();
   await expect(records.locator('pre').filter({ hasText: 'v=DKIM1; k=rsa; p=' })).toBeVisible();
   await records.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await page.getByRole('button', { name: 'Automation', exact: true }).click();
+  await expect(page.getByLabel('Automatic certificates')).toHaveValue('off');
+  await page.getByRole('button', { name: 'Close dialog' }).click();
   await serverTools(page, artifacts);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByLabel('Username or delegated email')).toBeVisible();
@@ -230,6 +252,11 @@ try {
   await page.getByLabel('Password', { exact: true }).fill(fixture.adminPassword);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  const chooser = page.getByRole('combobox', { name: 'Mailbox', exact: true });
+  await chooser.selectOption({ label: 'bob@example.test' });
+  await expect(page.getByRole('button', { name: 'New message', exact: true })).toBeDisabled();
+  await chooser.selectOption({ label: 'admin@example.test' });
+  await expect(page.getByRole('button', { name: 'New message', exact: true })).toBeEnabled();
   await personalTools(page, fixture, artifacts);
   await page.getByRole('button', { name: 'New message', exact: true }).click();
   let compose = page.getByRole('dialog', { name: 'New message', exact: true });
@@ -356,6 +383,8 @@ try {
   await expect(
     page.getByRole('heading', { name: 'Make yourself at home.', exact: true }),
   ).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Connect your device' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Download Apple Mail profile' })).toBeVisible();
   // Identity/get sorts opaque IDs derived from the random account UUID.
   // Readiness requires the exact addresses, independently of their order.
   await expect

@@ -1,5 +1,8 @@
 # Mailboxes and routing
 
+See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
+client setup, delivery pacing and automated DNS and certificate maintenance.
+
 ## Add a domain
 
 Sign in at `/admin/`. Choose **Domains → Add domain** and select an existing

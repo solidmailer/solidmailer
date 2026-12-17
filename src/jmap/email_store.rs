@@ -94,6 +94,22 @@ pub(super) async fn insert_held(
     hold: Option<super::interop::Hold>,
 ) -> Result<Value> {
     validate_boxes(tx, owner, boxes).await?;
+    if let Some(grant) = crate::teams::current(owner)
+        && !grant.has('i')
+    {
+        ensure!(
+            grant.has('p')
+                && boxes.len() == 1
+                && flags.iter().any(|f| f == "\\Draft")
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM mailboxes WHERE id=$1 AND role='drafts')"
+                )
+                .bind(boxes.first())
+                .fetch_one(&mut **tx)
+                .await?,
+            fail("forbidden")
+        );
+    }
     let raw = mail::canonicalize(raw).map_err(|_| fail("invalidEmail"))?;
     ensure!(raw.len() <= maximum, fail("tooLarge"));
     let permit = app.cpu_permit()?;

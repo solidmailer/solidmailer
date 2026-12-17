@@ -6,6 +6,7 @@ import { ActionForm, Empty, Field, Icon, Loading, Modal, Notice, text, useLoad }
 import type { ComposeKind, Scheduled } from './compose';
 import { preference, storePreference } from './preferences';
 import { Compose } from './compose';
+import type { Team } from './teams';
 import { Reader } from './reader';
 
 const icons: Record<string, string> = {
@@ -46,6 +47,47 @@ export function Mail({
   user: User;
   notify: (message: string, error?: boolean) => void;
 }) {
+  const [id, choose] = useState('');
+  const teams = useLoad(() => api<Team[]>('/api/mail/teams'), [user.id]);
+  const available = teams.data?.filter((t) => t.owner !== user.id) || [];
+  const team = available.find((t) => t.owner === id);
+  const picker = available.length ? (
+    <select
+      className="team-picker"
+      aria-label="Mailbox"
+      value={team?.owner || ''}
+      onChange={(e) => choose(e.target.value)}
+    >
+      <option value="">{user.email}</option>
+      {available.map((t) => (
+        <option key={t.owner} value={t.owner}>
+          {t.email}
+        </option>
+      ))}
+    </select>
+  ) : null;
+  const account = team
+    ? {
+        ...user,
+        id: team.owner,
+        email: team.email,
+        display_name: team.email,
+        default_sender: team.email,
+        teamRights: team.rights,
+      }
+    : user;
+  return <Workspace key={account.id} user={account} picker={picker} notify={notify} />;
+}
+function Workspace({
+  user,
+  picker,
+  notify,
+}: {
+  user: User;
+  picker: React.ReactNode;
+  notify: (message: string, error?: boolean) => void;
+}) {
+  const allowed = (r: string) => !user.teamRights || user.teamRights.includes(r);
   const [epoch, setEpoch] = useState(0);
   const [draftRevision, setDraftRevision] = useState(0);
   const refresh = () => setEpoch((value) => value + 1);
@@ -150,7 +192,10 @@ export function Mail({
     [user.id, selected],
   );
   useEffect(() => {
-    const events = new EventSource('/jmap/events?types=Email,Mailbox,EmailSubmission&ping=60');
+    const events = new EventSource(
+      '/jmap/events?types=Email,Mailbox,EmailSubmission&ping=60' +
+        (user.teamRights ? '&accountId=' + user.id : ''),
+    );
     let timer: ReturnType<typeof setTimeout> | undefined;
     events.addEventListener('state', () => {
       clearTimeout(timer);
@@ -267,7 +312,7 @@ export function Mail({
           break;
         case 'e': {
           const archive = folders.data?.find((m) => m.role === 'archive');
-          if (archive)
+          if (archive && allowed('i'))
             void bulk(checked.length ? checked : selected ? [selected] : [], {
               mailboxIds: { [archive.id]: true },
             });
@@ -295,7 +340,7 @@ export function Mail({
   }
   function open(email: Email) {
     setSelected(email.id);
-    if (!email.keywords.$seen) void mutate({ 'keywords/$seen': true }, email.id);
+    if (allowed('s') && !email.keywords.$seen) void mutate({ 'keywords/$seen': true }, email.id);
   }
   const ordered = [...(folders.data || [])].sort((a, b) => {
     const rank = (value: Mailbox) =>
@@ -311,7 +356,12 @@ export function Mail({
         <div className="folder-header">
           <span className="eyebrow">WORKSPACE</span>
           <h2>Mail</h2>
-          <button className="button primary compose-button" onClick={() => setCompose('new')}>
+          {picker}
+          <button
+            disabled={!allowed('p')}
+            className="button primary compose-button"
+            onClick={() => setCompose('new')}
+          >
             <Icon name="plus" size={18} />
             New message
           </button>
@@ -337,42 +387,48 @@ export function Mail({
             </button>
           ))}
         </nav>
-        <div className="folder-actions">
-          <button className="text-button" onClick={() => setFolderAction('new')}>
-            <Icon name="plus" size={16} />
-            New folder
-          </button>
-          {active && !active.role && (
-            <>
-              <button className="text-button" onClick={() => setFolderAction('rename')}>
-                Rename folder
-              </button>
-              <button
-                className="text-button danger-text"
-                onClick={async () => {
-                  if (!window.confirm(`Delete “${active.name}”? The folder must be empty.`)) return;
-                  try {
-                    checkSet(
-                      await jmap<SetResult>(user.id, 'Mailbox/set', { destroy: [active.id] }),
-                    );
-                    setFolder('');
-                    refresh();
-                  } catch (reason) {
-                    notify(
-                      reason instanceof Error ? reason.message : 'The folder could not be deleted.',
-                      true,
-                    );
-                  }
-                }}
-              >
-                Delete folder
-              </button>
-            </>
-          )}
-        </div>
+        {allowed('k') && (
+          <div className="folder-actions">
+            <button className="text-button" onClick={() => setFolderAction('new')}>
+              <Icon name="plus" size={16} />
+              New folder
+            </button>
+            {active && !active.role && (
+              <>
+                <button className="text-button" onClick={() => setFolderAction('rename')}>
+                  Rename folder
+                </button>
+                <button
+                  disabled={!allowed('e')}
+                  className="text-button danger-text"
+                  onClick={async () => {
+                    if (!window.confirm(`Delete “${active.name}”? The folder must be empty.`))
+                      return;
+                    try {
+                      checkSet(
+                        await jmap<SetResult>(user.id, 'Mailbox/set', { destroy: [active.id] }),
+                      );
+                      setFolder('');
+                      refresh();
+                    } catch (reason) {
+                      notify(
+                        reason instanceof Error
+                          ? reason.message
+                          : 'The folder could not be deleted.',
+                        true,
+                      );
+                    }
+                  }}
+                >
+                  Delete folder
+                </button>
+              </>
+            )}
+          </div>
+        )}
         <div className="folder-note">
           <Icon name="lock" size={14} />
-          Your private mailbox
+          {user.teamRights ? 'Shared mailbox' : 'Your private mailbox'}
         </div>
       </aside>
       <div className="message-list">
@@ -384,6 +440,7 @@ export function Mail({
           <div className="inline-actions compact">
             <button
               className="icon-button"
+              hidden={!!user.teamRights}
               aria-label="Scheduled messages"
               title="Scheduled messages"
               onClick={() => showOutbox(true)}
@@ -403,6 +460,7 @@ export function Mail({
             </button>
           </div>
         </header>
+        {picker && <div className="mobile-only">{picker}</div>}
         <div className="mobile-only mobile-mail-controls">
           <select
             aria-label="Folder"
@@ -415,7 +473,11 @@ export function Mail({
               </option>
             ))}
           </select>
-          <button className="button primary" onClick={() => setCompose('new')}>
+          <button
+            disabled={!allowed('p')}
+            className="button primary"
+            onClick={() => setCompose('new')}
+          >
             <Icon name="plus" size={17} />
             Compose
           </button>
@@ -460,14 +522,14 @@ export function Mail({
             <>
               <small>{checked.length}</small>
               <button
-                disabled={changing}
+                disabled={changing || !allowed('w')}
                 className="text-button"
                 onClick={() => void bulk(checked, { 'keywords/$seen': true })}
               >
                 Read
               </button>
               <button
-                disabled={changing}
+                disabled={changing || !allowed('w')}
                 className="text-button"
                 onClick={() => void bulk(checked, { 'keywords/$seen': null })}
               >
@@ -480,7 +542,7 @@ export function Mail({
                     key={f.id}
                     className="icon-button"
                     aria-label={f.role === 'archive' ? 'Archive selected' : 'Delete selected'}
-                    disabled={changing}
+                    disabled={changing || !allowed('i')}
                     onClick={() => void bulk(checked, { mailboxIds: { [f.id]: true } })}
                   >
                     <Icon size={16} name={f.role!} />
@@ -488,7 +550,7 @@ export function Mail({
                 ))}
               <select
                 aria-label="Move selected"
-                disabled={changing}
+                disabled={changing || !allowed('i')}
                 value=""
                 onChange={(e) => {
                   if (e.target.value)
@@ -561,7 +623,7 @@ export function Mail({
                   }
                 />
                 <button
-                  draggable
+                  draggable={allowed('i')}
                   onDragStart={(e) => {
                     dragging.current = checked.includes(email.id) ? checked : [email.id];
                     e.dataTransfer.effectAllowed = 'move';
@@ -660,7 +722,7 @@ export function Mail({
           </Empty>
         )}
       </div>
-      {compose && (
+      {compose && allowed('p') && (
         <Compose
           key={user.id}
           user={user}

@@ -13,6 +13,7 @@ mod mailboxes;
 mod mime;
 mod mutation;
 mod query;
+mod sharing;
 mod snippets;
 mod submission_query;
 mod submissions;
@@ -30,7 +31,7 @@ use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -55,8 +56,13 @@ pub(crate) fn mail_routes() -> Router<HttpState> {
         .route("/jmap/upload/{account}", post(upload))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
 }
-pub(super) fn session_state(app: &App, user: &User, hostname: &str) -> String {
-    auth::digest(&json!({"sync":user.sync_id,"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"json":app.max_json_request(),"transfers":app.transfer_capacity,"role":user.role}).to_string())
+pub(super) fn session_state(
+    app: &App,
+    user: &User,
+    hostname: &str,
+    grants: &[crate::teams::Grant],
+) -> String {
+    auth::digest(&json!({"sharing":grants,"sync":user.sync_id,"version":crate::VERSION,"hostname":hostname,"user":user.email,"name":user.display_name,"upload":app.config.max_message_bytes,"json":app.max_json_request(),"transfers":app.transfer_capacity,"role":user.role}).to_string())
 }
 async fn session(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     let settings = state.app.settings().await?;
@@ -72,15 +78,25 @@ async fn session(State(state): State<HttpState>, actor: Actor) -> Result<Json<Va
             .unwrap_or_default()
     );
     let user = &actor.user;
-    Ok(Json(json!({
+    let grants = state.app.memberships_for(user).await?;
+    let mut result = json!({
         "capabilities":{CORE:{"maxSizeUpload":state.app.config.max_message_bytes.min(state.app.memory_capacity),"maxConcurrentUpload":state.app.transfer_capacity,"maxSizeRequest":state.app.max_json_request(),"maxConcurrentRequests":8,"maxCallsInRequest":MAX_CALLS,"maxObjectsInGet":MAX_GET,"maxObjectsInSet":MAX_SET,"collationAlgorithms":["i;unicode-casemap","i;ascii-casemap","i;octet"]},MAIL:{},SUBMISSION:{}},
         "accounts":{user.id.to_string():{"name":user.email,"isPersonal":true,"isReadOnly":false,"accountCapabilities":{MAIL:{"maxMailboxesPerEmail":1000,"maxMailboxDepth":32,"maxSizeMailboxName":255,"maxSizeAttachmentsPerEmail":state.app.config.max_message_bytes*3/4,"emailQuerySortOptions":query::SORTS,"mayCreateTopLevelMailbox":true},SUBMISSION:{"maxDelayedSend":0,"submissionExtensions":{"SIZE":[state.app.config.max_message_bytes.to_string()],"8BITMIME":[]}}}}},
         "primaryAccounts":{MAIL:user.id.to_string(),SUBMISSION:user.id.to_string()},"username":user.email,"apiUrl":format!("{base}/jmap"),
         "downloadUrl":format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
         "uploadUrl":format!("{base}/jmap/upload/{{accountId}}"),
         "eventSourceUrl":format!("{base}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
-        "state":session_state(&state.app,user,&settings.hostname)
-    })))
+        "state":session_state(&state.app,user,&settings.hostname,&grants)
+    });
+    for grant in grants {
+        let mut caps = result["accounts"][user.id.to_string()]["accountCapabilities"].clone();
+        caps[MAIL]["mayCreateTopLevelMailbox"] = json!(grant.has('k'));
+        if !grant.has('p') {
+            caps.as_object_mut().unwrap().remove(SUBMISSION);
+        }
+        result["accounts"][grant.owner.to_string()] = json!({"name":grant.email,"isPersonal":false,"isReadOnly":grant.rights=="lr","accountCapabilities":caps});
+    }
+    Ok(Json(result))
 }
 
 pub(super) fn problem(status: StatusCode, kind: &str) -> Response {
@@ -115,7 +131,13 @@ impl Context {
         }
     }
 }
-async fn api(State(state): State<HttpState>, actor: Actor, body: Bytes) -> Response {
+async fn api(
+    State(state): State<HttpState>,
+    actor: Actor,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Response {
+    let api_key = uri.path().starts_with("/api/v1/");
     if body.len() > state.app.max_json_request() {
         return problem(StatusCode::PAYLOAD_TOO_LARGE, "limit");
     }
@@ -214,13 +236,29 @@ async fn api(State(state): State<HttpState>, actor: Actor, body: Bytes) -> Respo
         };
         let result = match arguments {
             Ok(arguments) => {
-                dispatch(&state.app, &actor.user, name, &arguments, &mut context).await
+                sharing::run(
+                    &state.app,
+                    &actor.user,
+                    api_key,
+                    name,
+                    &arguments,
+                    &mut context,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
         record_response(&mut context, name, result, &call[2]);
         if let Some(arguments) = context.pending_email.take() {
-            let result = email_store::set(&state.app, &actor.user, &arguments, &mut context).await;
+            let result = sharing::run(
+                &state.app,
+                &actor.user,
+                api_key,
+                "Email/set",
+                &arguments,
+                &mut context,
+            )
+            .await;
             record_response(&mut context, "Email/set", result, &call[2]);
         }
     }
@@ -228,7 +266,15 @@ async fn api(State(state): State<HttpState>, actor: Actor, body: Bytes) -> Respo
         Ok(settings) => settings,
         Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "serverUnavailable"),
     };
-    let mut response = json!({"methodResponses":context.responses,"sessionState":session_state(&state.app,&actor.user,&settings.hostname)});
+    let grants = if api_key {
+        vec![]
+    } else {
+        match state.app.memberships_for(&actor.user).await {
+            Ok(v) => v,
+            Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "serverUnavailable"),
+        }
+    };
+    let mut response = json!({"methodResponses":context.responses,"sessionState":session_state(&state.app,&actor.user,&settings.hostname,&grants)});
     if include_created {
         response["createdIds"] = Value::Object(context.created);
     }
@@ -302,8 +348,7 @@ async fn dispatch(
             account(arguments, user.id)?;
             let from = string(arguments, "fromAccountId")?;
             ensure!(from != user.id.to_string(), fail("invalidArguments"));
-            // Each login currently has exactly one private account. There is
-            // no implicit administrator or cross-user mailbox sharing grant.
+            // Grants are for a whole shared account, not cross-account copies.
             Err(fail("accountNotFound"))
         }
         "Thread/changes" => changes::changes(app, user, "Thread", arguments).await,
@@ -366,13 +411,21 @@ async fn dispatch(
 async fn upload(
     State(state): State<HttpState>,
     actor: Actor,
+    OriginalUri(uri): OriginalUri,
     Path(account): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if account != actor.user.id.to_string() {
+    let Ok(grant) = sharing::account_access(
+        &state.app,
+        &actor.user,
+        &account,
+        uri.path().starts_with("/api/v1/"),
+    )
+    .await
+    else {
         return Ok(problem(StatusCode::NOT_FOUND, "accountNotFound"));
-    }
+    };
     if body.len() > state.app.config.max_message_bytes {
         return Ok(problem(StatusCode::PAYLOAD_TOO_LARGE, "limit"));
     }
@@ -383,9 +436,16 @@ async fn upload(
         .map_err(|_| CoreError::Invalid("invalid content type".into()))?
         .unwrap_or("application/octet-stream");
     let size = body.len();
-    let blob = state
-        .app
-        .upload_blob(actor.user.id, body.to_vec(), content_type, "")
+    if !grant.has('i') && !grant.has('p') {
+        return Err(CoreError::Forbidden.into());
+    }
+    let blob = crate::teams::ACCESS
+        .scope(
+            grant.clone(),
+            state
+                .app
+                .upload_blob(grant.owner, body.to_vec(), content_type, ""),
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -403,12 +463,20 @@ struct Download {
 async fn download(
     State(state): State<HttpState>,
     actor: Actor,
+    OriginalUri(uri): OriginalUri,
     Path((account, blob, name)): Path<(String, String, String)>,
     Query(query): Query<Download>,
 ) -> Result<Response, ApiError> {
-    if account != actor.user.id.to_string() {
+    let Ok(grant) = sharing::account_access(
+        &state.app,
+        &actor.user,
+        &account,
+        uri.path().starts_with("/api/v1/"),
+    )
+    .await
+    else {
         return Ok(problem(StatusCode::NOT_FOUND, "accountNotFound"));
-    }
+    };
     let _transfer = state
         .app
         .transfer_slots
@@ -426,7 +494,7 @@ async fn download(
     {
         return Err(CoreError::Invalid("invalid download type".into()).into());
     }
-    let mut response = mime::load_blob(&state.app, actor.user.id, &blob)
+    let mut response = mime::load_blob(&state.app, grant.owner, &blob)
         .await?
         .into_response();
     response.headers_mut().insert(
