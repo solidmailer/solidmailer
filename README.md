@@ -1,77 +1,98 @@
-# solidMailer
+<h1 align="center">
+  <a href="https://www.solidmailer.dev/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/images/solidMailer-on-dark.svg">
+      <img src=".github/images/solidMailer-on-light.svg" alt="solidMailer" width="292">
+    </picture>
+  </a>
+</h1>
 
-An open-source Rust mail and collaboration server, with PostgreSQL storage, an
-operator CLI, an administration panel and integrated webmail.
+<p align="center"><strong>Self-hosted email for your domain</strong><br>
+A Rust mail server with webmail, calendars, contacts and a separate admin panel.</p>
 
-Version 0.2.6 provides native SMTP, IMAP, POP3, JMAP, CalDAV, CardDAV and WebDAV.
-It includes browser mail, contacts, calendars, files and a separate administration panel.
-See [mail operations](docs/MAIL-OPERATIONS.md) for shared mailboxes,
-device setup, delivery routing, recovery and domain automation.
-Exchange is excluded from this release.
+<p align="center">
+  <a href="https://github.com/solidmailer/solidmailer/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/solidmailer/solidmailer?label=release&amp;color=126b5c"></a>
+  <a href="https://github.com/solidmailer/solidmailer/actions/workflows/checks.yml"><img alt="Build and test status" src="https://github.com/solidmailer/solidmailer/actions/workflows/checks.yml/badge.svg?branch=main"></a>
+  <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-b7410e?logo=rust"></a>
+  <a href="docs/INSTALL.md"><img alt="PostgreSQL 19" src="https://img.shields.io/badge/PostgreSQL-19-336791?logo=postgresql&amp;logoColor=white"></a>
+  <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-126b5c"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.solidmailer.dev/">Website</a> ·
+  <a href="https://www.solidmailer.dev/install/">Install</a> ·
+  <a href="https://www.solidmailer.dev/docs/">Documentation</a> ·
+  <a href="https://www.solidmailer.dev/migration/">Migration</a> ·
+  <a href="https://www.solidmailer.dev/changelog/">Changelog</a> ·
+  <a href="https://www.solidmailer.dev/contributing/">Contribute</a>
+</p>
+
+<a href="https://www.solidmailer.dev/#preview">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/images/webmail-dark.webp">
+    <img alt="solidMailer webmail showing folders, a message list and a conversation" src=".github/images/webmail.webp" width="100%">
+  </picture>
+</a>
 
 ## Install on a fresh VPS
+
+Start with a [supported distribution](docs/INSTALL.md), a public IP address and a domain you control.
+Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
 curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.6/install_solidmailer.sh
 sudo sh install_solidmailer.sh --version 0.2.6
 ```
 
-Fresh installs include PostgreSQL 19 and local Rspamd spam filtering. To skip
-Rspamd, add `--without-rspamd` to the second command.
+1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
+2. Choose a server hostname, create the administrator and configure TLS. Add your first domain and mailbox.
+3. Publish the DNS records shown under **Admin → Domains**. Run **Check DNS** and `sudo solidmailer doctor`.
 
-Open `https://YOUR_VPS_IP:8443/setup`. Check the certificate fingerprint and use
-the one-time token printed at installation. See [supported distributions and setup](docs/INSTALL.md).
+The installer provisions PostgreSQL 19 and Rspamd and installs a systemd or OpenRC service.
+To skip Rspamd, add `--without-rspamd` to the second command.
+Use `https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/` for webmail.
 
-On **v0.2.0 through v0.2.5**, run `sudo solidmailer update`. This preserves
-your scanner settings. Version 0.1.0 uses an older database generation and
-requires a [separate migration](docs/OPERATIONS.md#move-data).
+**Already running v0.2.0 through v0.2.5?** Verify a backup and run `sudo solidmailer update`.
+The updater preserves scanner settings, verifies the signed release manifest and checks the new service.
+Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
-The `solidmailer` binary provides both the server and its management CLI. The web
-panel calls the same Rust management core used by the CLI. The installer uses a
-dedicated service account and a versioned installation under
-`/opt/solidmailer`, with configuration in `/etc/solidmailer`, private runtime data
-in `/var/lib/solidmailer`, and PostgreSQL for durable messages and account state.
+## What you can run
 
-See [server administration](docs/ADMINISTRATION.md)
-for sign-in, optional two-factor authentication and recovery. You can also use
-[standalone webmail](docs/WEBMAIL.md) at a separate hostname such as
-`webmail.example.com` with its own optional browser password.
+| Area | Included in v0.2.6 |
+| --- | --- |
+| [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
+| [Webmail](docs/WEBMAIL.md) | Browser inbox, contacts, calendars and files, with an optional separate hostname |
+| [Sync](https://www.solidmailer.dev/docs/#protocols) | CalDAV, CardDAV and WebDAV |
+| [Mailboxes](docs/MAILBOXES.md) | Multiple domains, aliases, forwarding, Sieve filters, vacation replies and delegation |
+| [Administration](docs/ADMINISTRATION.md) | Separate admin accounts, optional two-factor authentication, TLS, Cloudflare DNS checks and log retention |
+| [Delivery](docs/MAIL-OPERATIONS.md) | DKIM signing, SPF and DMARC checks, local Rspamd, relay rules and a persistent queue |
+| [Recovery](docs/BACKUPS.md) | Scheduled encrypted backups, remote copies and mailbox recovery |
+| [REST API](docs/API.md) | Optional `/api/v1` for management and mail, disabled by default |
 
-The [REST API](docs/API.md) at `/api/v1` starts off. Enable it during setup or
-in **Admin → API**. Choose an administration key or give an integration access
-to one mailbox for sending, receiving or full webmail. You can also require
-Basic Auth, restrict IPs and adjust requests per minute.
+Exchange is excluded from this release. See [client compatibility](https://www.solidmailer.dev/email-clients/) for the scope of testing.
 
-Manage addresses from **Admin → Domains → Add email**. See [mailboxes and
-routing](docs/MAILBOXES.md) for aliases, forwarding, Sieve, vacation replies
-and delegation. The [administration guide](docs/ADMINISTRATION.md) covers
-DNS checks, Cloudflare, log retention and protocol settings. The
-[operations guide](docs/OPERATIONS.md) covers mail filtering, delivery
-diagnostics and monitoring. [Encrypted backups](docs/BACKUPS.md) support
-local schedules, remote copies and mailbox recovery.
+## Operate your server
 
-The [installation guide](docs/INSTALL.md) covers a fresh VPS, DNS and updates.
-Open `https://YOUR_VPS_IP:8443/setup` after installation. Use
-`https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/`
-for webmail after setup.
-The installer detects the Linux distribution and CPU architecture, provisions
-dependencies, verifies signed release assets and installs a systemd or OpenRC
-service. Identity, domains, the first administrator, DKIM records and automatic TLS
-are configured through the browser after the initial installation. The CLI updater
-verifies an Ed25519-signed manifest, creates a backup and activates a versioned
-binary with a health check and a compatible fallback.
+The `solidmailer` binary runs both the server and its CLI. The web panel uses the same Rust management core.
+The service uses a dedicated account, versioned binaries in `/opt/solidmailer`, settings under
+`/etc/solidmailer` and private runtime data in `/var/lib/solidmailer`. PostgreSQL holds mail and accounts.
 
-Direct outbound SMTP uses IPv4 by default. To enable IPv6, configure the sending
-IPv6 address, the mail hostname's AAAA and reverse DNS records, and SPF authorization,
-then set `outbound_ipv6 = true` in the server configuration. An IPv6-only destination
-stays queued while IPv6 delivery is disabled. A configured relay manages its own
-delivery identity; this setting applies to direct delivery.
+- Add an address under **Admin → Domains → Add email**. Review [routing and shared mailbox access](docs/MAIL-OPERATIONS.md).
+- Open **Admin → API** to enable the API, select an admin or mailbox key, restrict IPs, configure Basic Auth or set rate limits.
+- Check [mail filtering, delivery diagnostics and monitoring](docs/OPERATIONS.md). Direct outbound SMTP uses IPv4 by default.
+- Before setting `outbound_ipv6 = true`, configure the sending IPv6 address, AAAA, reverse DNS and SPF. IPv6-only destinations wait in the queue while IPv6 delivery is disabled. A relay manages its own delivery identity.
+
+## Join the project
+
+Read the [contribution guide](CONTRIBUTING.md) and [roadmap](https://www.solidmailer.dev/roadmap/).
+Please [report vulnerabilities privately](https://github.com/solidmailer/solidmailer/security/advisories/new).
+
+## Build and test
 
 For development, install Rust 1.100.1, Node.js 26, pnpm 12.29.0, the native build
 prerequisites and PostgreSQL 19 with ICU support. Standard PostgreSQL distribution
-packages include ICU. Build the browser application before compiling
-Rust; its assets are embedded in the resulting binary. Node.js is a build tool
-and is not required on an installed server.
+packages include ICU. Build the browser application first so Rust can embed
+its assets in the binary. Installed servers run without Node.js.
 
 ```sh
 pnpm --dir web install --frozen-lockfile --ignore-scripts
@@ -92,8 +113,8 @@ cargo test --test core -- --ignored --test-threads=2
 ```
 
 These tests create and drop uniquely named databases. Use a dedicated test server.
-Independent Python standard-library clients exercise native mail, DAV and JMAP;
-the backup test restores PostgreSQL data, checks message bytes, and verifies
+Independent Python standard-library clients exercise native mail, DAV and JMAP.
+The backup test restores PostgreSQL data, checks message bytes, and verifies
 stale client-state rejection and held deliveries after offline recovery.
 See [backups](docs/BACKUPS.md) for snapshot behavior and restore requirements.
 Chromium exercises first-run setup, account administration, webmail, attachments,
@@ -101,6 +122,8 @@ cross-account authorization, hostile HTML isolation and mobile navigation.
 See [browser development](docs/BROWSER.md) for its testing and rendering policy.
 The [Exchange development notes](docs/EXCHANGE.md) describe the experimental
 protocols and their separate test suite.
+
+## Release engineering
 
 Release packaging uses `scripts/package-release.py`. The Linux release includes
 static x86-64 and ARM64 archives, `manifest.json`, its detached signature,

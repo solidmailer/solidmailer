@@ -1,0 +1,38 @@
+name: Release links
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  links:
+    if: github.repository == 'solidmailer/solidmailer'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Include project links in the published notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          release=$(gh api "$endpoint")
+          payload=$(jq -c '
+            (.body // "") as $body
+            | [
+                ["Website", "https://www.solidmailer.dev/"],
+                ["Installation", "https://www.solidmailer.dev/install/"],
+                ["Documentation", "https://www.solidmailer.dev/docs/"]
+              ]
+            | map(. as $link | select($body | contains("(" + $link[1] + ")") | not)
+                  | "[\(.[0])](\(.[1]))")
+            | select(length > 0)
+            | {body: ($body + (if $body == "" then "" else "\n\n" end) + join(" · "))}
+          ' <<< "$release")
+          if [[ -n "$payload" ]]; then
+            gh api --method PATCH "$endpoint" --input - --silent <<< "$payload"
+          fi
