@@ -494,6 +494,15 @@ pub async fn rollback(config: &Config) -> Result<()> {
     let service = Service::detect()?;
     service.run("stop").await?;
     if let Err(error) = async {
+        // Older workers cannot interpret outbound review state. Check after
+        // draining the service so a new hold cannot race this decision.
+        if Version::parse(previous)? < Version::new(0,2,7) {
+            let mut connection=crate::db::maintenance(config).await?;
+            let held:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM sender_guard WHERE paused_at IS NOT NULL)
+                OR EXISTS(SELECT FROM queue WHERE status='pending' AND outbound_review IN ('flagged','cancel'))")
+                .fetch_one(&mut connection).await?;
+            ensure!(!held,"Resolve outbound holds in Admin → Spam and wait for cancellations before rolling back");
+        }
         activate(root, previous)?;
         service.run("start").await?;
         healthy(config, previous).await

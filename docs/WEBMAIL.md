@@ -104,6 +104,8 @@ dedicated hostname. No restart is required.
   Cancellation leaves the draft in place. A completed delivery cannot be recalled.
 - Open **More** on a message for reply all, forwarding, forwarding the
   original as an attachment, spam reporting, marking unread and printing.
+  **Why was this filed here?** shows the recorded spam decision when available.
+  See [personal Junk decisions](PROTECTION-AND-MIGRATION.md#personal-junk-decisions).
   **Conversation** displays related messages. Enable conversation grouping
   in the list to show the newest matching message from each thread.
 - Select messages with the checkboxes, then mark, move, archive or trash

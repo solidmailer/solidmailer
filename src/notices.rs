@@ -183,6 +183,12 @@ impl App {
         let event = match category {
             "Certificate error" => "certificates",
             "Storage warning" => "storage",
+            title
+                if title.starts_with("Sending paused for ")
+                    || title.starts_with("Diagnostic warning") =>
+            {
+                "delivery"
+            }
             "Delivery failures" | "Queue delayed" | "Queue stalled" => "delivery",
             "Backup error" | "Offsite backup warning" => "backup",
             "Update available" => "updates",

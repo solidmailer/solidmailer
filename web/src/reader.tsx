@@ -45,6 +45,20 @@ export function Reader({
   }, [user.id, email.threadId, expanded]);
   const junk = folders.find((f) => f.role === 'junk');
   const isSpam = !!(junk && email.mailboxIds[junk.id]);
+  async function explain() {
+    try {
+      const data = await api<{ reason: string; score: number; junk: boolean } | null>(
+        '/api/mail/spam/' + email.id,
+      );
+      notify(
+        data
+          ? data.reason + ' · ' + textLabel('Spam score') + ' ' + data.score.toFixed(2)
+          : textLabel('No delivery verdict is available for this message.'),
+      );
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not load verdict.', true);
+    }
+  }
   async function report() {
     try {
       await api('/api/mail/spam/' + email.id, 'POST', { spam: !isSpam });
@@ -118,6 +132,7 @@ export function Reader({
               change({ 'keywords/$seen': null });
               back();
             } else if (action === 'report') void report();
+            else if (action === 'explain') void explain();
             else if (action) reply(action as ComposeKind);
           }}
         >
@@ -135,6 +150,7 @@ export function Reader({
           <option disabled={!allowed('w')} value="unread">
             Mark unread
           </option>
+          {!user.teamRights && <option value="explain">Why was this filed here?</option>}
           <option value="print">Print</option>
         </select>
         {allowed('i') && archive && (

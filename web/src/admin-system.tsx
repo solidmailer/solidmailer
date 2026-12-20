@@ -1,3 +1,4 @@
+import { MigrationWizard } from './migration-wizard';
 import { BackupFields, backupSettings, type BackupPolicy } from './backup-fields';
 import { useState } from 'react';
 import { api, bytes, date } from './api';
@@ -60,7 +61,7 @@ export function Backups({ notify }: { notify: Notify }) {
           </Notice>
         )}
         <a
-          href="https://github.com/solidmailer/solidmailer/blob/v0.2.6/docs/BACKUPS.md"
+          href="https://github.com/solidmailer/solidmailer/blob/v0.2.7/docs/BACKUPS.md"
           target="_blank"
           rel="noreferrer"
         >
@@ -157,6 +158,8 @@ export function Migrations({ notify }: { notify: Notify }) {
   return (
     <>
       <Title>Migrations</Title>
+      <MigrationWizard notify={notify} />
+      <h2>File and CLI imports</h2>
       <section className="card">
         <Table
           rows={panel.data || []}

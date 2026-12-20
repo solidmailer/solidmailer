@@ -88,6 +88,7 @@ jobs:
           initdb -D "$pgdata" -U postgres --encoding=UTF8 --locale=C --auth-host=scram-sha-256 --auth-local=peer --pwfile=<(printf '%s\n' solidmailer_test)
           trap 'pg_ctl -D "$pgdata" -m fast -w stop' EXIT
           pg_ctl -D "$pgdata" -o "-p 15432 -h 127.0.0.1 -k $pgdata" -l "$RUNNER_TEMP/solidmailer-pg.log" -w start
+          cargo test --locked --lib migration::wizard::tests -- --ignored
           cargo test --locked --test core -- --ignored --test-threads=2 --skip root_cli_imports_certificates_as_the_service_data_owner
           sm_ci_executable=$(cargo test --locked --test core --no-run --message-format=json | python3 -c 'import json,sys; print(next(v["executable"] for line in sys.stdin if (v:=json.loads(line)).get("reason")=="compiler-artifact" and v.get("target",{}).get("name")=="core" and v.get("executable")))')
           sudo --preserve-env=SOLIDMAILER_TEST_DATABASE_URL,SOLIDMAILER_TEST_PYTHON,PLAYWRIGHT_BROWSERS_PATH "$sm_ci_executable" root_cli_imports_certificates_as_the_service_data_owner --ignored --test-threads=1

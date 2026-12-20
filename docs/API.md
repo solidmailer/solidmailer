@@ -291,7 +291,7 @@ sync with connected clients.
 | `POST /messages/{id}/move` | Send `from_folder` and `to_folder` UUIDs. Use the Trash folder for recoverable deletion. |
 | `GET /mail/templates`, `POST /mail/templates`, `DELETE /mail/templates/{id}` | List, save with `name`, `subject`, `body` and `html`, or remove a template. |
 | `GET /mail/rules`, `PUT /mail/rules` | Personal filters, Sieve and vacation settings. |
-| `GET /mail/spam`, `PUT /mail/spam`, `POST /mail/spam/{id}` | Spam preferences and reporting with `{"spam":true}`. |
+| `GET /mail/spam`, `PUT /mail/spam`, `GET /mail/spam/{id}`, `POST /mail/spam/{id}` | Preferences, original filing decision (or null) and reporting with `{"spam":true}`. |
 | `GET /mail/scheduled`, `POST /mail/scheduled`, `DELETE /mail/scheduled/{id}` | List, schedule a saved draft using `email_id`, `identity_id` and `send_at` or `delay_seconds`, or cancel. |
 | `DELETE /mail/drafts/{id}` | Retire a draft. |
 | `GET /mail/meetings/{message}/{part}` | Read a meeting summary and RSVP eligibility using a message UUID and MIME part ID. |
@@ -340,6 +340,9 @@ inventory endpoints above.
 | Delivery | `GET /queue`, `POST /queue/{id}/retry`, `POST /queue/{id}/restore`, `GET /tracking`, `POST /delivery-test`, `GET/PUT /transport`, `PUT /transport/{domain}` |
 | Reputation | `GET /reputation/{domain}`, `POST /reputation/{domain}/dkim/{action}`, `POST /reputation/{domain}/report` |
 | Spam | `GET/PUT /spam`, `GET /spam/reports`, `GET /quarantine`, `POST /quarantine/{id}` with `release` |
+| Outbound protection | `GET/PUT /guard`, `POST /guard/{mailbox-id}`, `GET /learning`, `DELETE /learning/{mailbox-id}` |
+| Diagnostics | `GET /diagnostics/{domain}`, `POST /diagnostics`, `POST /diagnostics/analyze` |
+| Migration wizard | `GET /migrations/sources`, `POST /migrations/discover`, `POST /migrations/sync` |
 | Traffic | `GET/PUT /traffic`, `GET /traffic/stats`, `PUT /traffic/limits` with `target`, `hourly` and `daily` |
 | Identity and TLS | `PUT /identity`, `POST /tls`, `GET /certificates`, `POST /certificates/{name}` |
 | Hosting | `GET/PUT /hosts`, `PUT /hosts/webmail`, `GET/DELETE /hosts/webmail/{name}`, `GET/PUT /webmail` |
@@ -354,6 +357,31 @@ Use GET on the domains endpoint to inspect the domain first.
 Browser login, recovery, account switching, two-factor enrollment, browser
 gate management, server administrator changes and API key management stay
 in the interactive panels. Installing updates remains a CLI operation.
+
+### Protection and migration
+
+Use the `/api/v1/admin` prefix and an administrator key. Mutations need
+write access. See the [operator guide](PROTECTION-AND-MIGRATION.md) for
+limits, privacy and handling a paused mailbox.
+
+- `PUT /guard` accepts a complete policy. Defaults are
+  `{"scan":true,"score":12,"burst":60,"hourly":500,"failures":50,"minimum":20,"learning":true}`.
+  Use `GET /admin/queue?view=review` under `/api/v1` for held jobs.
+  Resolve a paused mailbox by posting `{"cancel":false}` to its UUID to
+  release reviewed items or `{"cancel":true}` to cancel pending submissions.
+  Both resume sending. Deleting learning history clears that mailbox’s votes.
+- `POST /diagnostics` saves a plan and returns the checks. An example is
+  `{"domain":"example.org","target":"","zone":"","monitor":false}`.
+  Empty `target` and `zone` skip the SMTP greeting and DNSBL lookup.
+  `POST /diagnostics/analyze` accepts `ip`, `helo`, `sender` and `eml` as
+  strings. Use standard base64 for the original EML, up to 2 MiB decoded.
+- Discovery takes `kind` (`imap`, `calendar` or `contacts`), `server`
+  (hostname or HTTPS collection URL), `username`, `password` and `mailbox`
+  (destination email). It returns an array of `folder` and `destination`
+  pairs. Pass the original fields and one selected pair to sync. Each
+  call returns `id`, `status`, `more`, `verified`, `expected` and `problem`.
+  Repeat with the same parameters while `more` is true. Stop and review
+  any final mismatch. Supply credentials over HTTPS and omit them from logs.
 
 
 ## Troubleshooting

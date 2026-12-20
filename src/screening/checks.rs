@@ -51,6 +51,109 @@ const RETRY: &str = "451 4.7.1 Message checks unavailable, try again later\r\n";
 const SPAM: &str = "550 5.7.1 Rejected by spam policy\r\n";
 
 impl App {
+    /// Recompute against the original wire image and current DNS. No filing,
+    /// signing, spam training or delivery occurs during this diagnostic.
+    pub async fn analyze_authentication(
+        &self,
+        actor: &User,
+        ip: IpAddr,
+        helo: &str,
+        sender: &str,
+        raw: &[u8],
+    ) -> Result<Value> {
+        self.require_admin(actor).await?;
+        let _slot = self
+            .dns_check_slots
+            .try_acquire()
+            .map_err(|_| CoreError::RateLimited)?;
+        ensure!(
+            raw.len() <= 2 * 1024 * 1024,
+            invalid("Message exceeds the 2 MiB analysis limit")
+        );
+        let helo = config::domain(helo).map_err(invalid)?;
+        let sender = if sender.trim().is_empty() {
+            String::new()
+        } else {
+            config::transport_email(sender).map_err(invalid)?
+        };
+        let msg =
+            AuthenticatedMessage::parse(raw).ok_or_else(|| invalid("Invalid original message"))?;
+        let auth = self
+            .screening
+            .auth
+            .get_or_try_init(|| async {
+                MessageAuthenticator::new_system_conf().map_err(|_| invalid("Resolver unavailable"))
+            })
+            .await?;
+        let hostname = self.settings().await?.hostname;
+        let params = if sender.is_empty() {
+            SpfParameters::helo(ip, &helo, &hostname)
+        } else {
+            SpfParameters::mail_from(ip, &helo, &hostname, &sender)
+        };
+        let domain = if sender.is_empty() {
+            &helo
+        } else {
+            directory::host(&sender)
+        };
+        let result = timeout(Duration::from_secs(30), async {
+            let (dkim, spf, arc) = tokio::join!(
+                auth.verify_dkim(&msg),
+                auth.verify_spf(params),
+                auth.verify_arc(&msg)
+            );
+            let dm = auth
+                .verify_dmarc(DmarcParameters::new(&msg, &dkim, domain, &spf))
+                .await;
+            let details = AuthenticationResults::new(&hostname)
+                .with_spf_result(&spf, &params)
+                .with_dkim_results(&dkim, msg.first_from_address())
+                .with_dmarc_result(&dm)
+                .with_arc_result(&arc, ip)
+                .to_header();
+            json!({"aligned":matches!(dm.result(),DmarcResult::Pass)&&msg.from_addresses().len()==1,
+                "results":details.chars().take(6000).collect::<String>()})
+        })
+        .await
+        .map_err(|_| invalid("Authentication lookup timed out"))?;
+        Ok(result)
+    }
+    pub(crate) async fn scan_outbound(
+        &self,
+        from: &str,
+        to: &str,
+        id: Uuid,
+        raw: &[u8],
+        threshold: f32,
+    ) -> Result<bool> {
+        let settings = self.screening_policy().await?;
+        if !settings.rspamd {
+            return Ok(false);
+        }
+        let hostname = self.settings().await?.hostname;
+        let conn = Connection {
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            helo: &hostname,
+            hostname: &hostname,
+            sender: from,
+            recipients: &[to.to_owned()],
+            trace: id,
+        };
+        let scan = self
+            .screening
+            .rspamd(&settings, &conn, raw, Some(from))
+            .await?;
+        ensure!(
+            scan.score.is_finite() && !matches!(scan.action.as_str(), "soft reject" | "greylist"),
+            "Scan deferred"
+        );
+        Ok(scan.score >= threshold
+            || matches!(scan.action.as_str(), "reject" | "quarantine" | "discard")
+            || scan
+                .symbols
+                .keys()
+                .any(|s| matches!(s.as_str(), "CLAM_VIRUS" | "VIRUS" | "SOPHOS_VIRUS")))
+    }
     pub(crate) async fn screen(&self, c: &Connection<'_>, raw: &[u8]) -> Result<Decision> {
         crate::mail::parsed(raw).map_err(invalid)?;
         let policy = self.screening_policy().await?;
@@ -83,7 +186,7 @@ impl App {
             }
         }
         if policy.rspamd {
-            match self.screening.rspamd(&policy, c, raw).await {
+            match self.screening.rspamd(&policy, c, raw, None).await {
                 Ok(scan) => apply_score(&policy, scan, &mut v)?,
                 Err(_) => {
                     tracing::warn!("Local Rspamd scan failed");
@@ -174,6 +277,16 @@ impl App {
         if v.headers.len() > 5500 {
             bail!(Rejection("554 5.6.0 Excessive authentication headers\r\n"))
         }
+        v.arc = self.forward_seal(c.recipients, msg, &results, &arc).await?;
+        Ok(())
+    }
+    pub(crate) async fn forward_seal(
+        &self,
+        recipients: &[String],
+        msg: &AuthenticatedMessage<'_>,
+        results: &AuthenticationResults<'_>,
+        arc: &mail_auth::ArcOutput<'_>,
+    ) -> Result<String> {
         if arc.can_be_sealed() {
             let key:Option<(String,String,String)>=sqlx::query_as(
               "SELECT d.name,d.dkim_selector,d.dkim_private_key FROM domains d,settings s
@@ -181,7 +294,7 @@ impl App {
                  WHERE t.verified AND t.local_id IS NULL AND r.owner_id IN
                  (SELECT account FROM unnest($1::text[]) a(address) CROSS JOIN LATERAL sm_recipient(lower(a.address))))
                ORDER BY (d.name=s.primary_domain) DESC,d.name LIMIT 1")
-               .bind(c.recipients).fetch_optional(&self.pool).await?;
+               .bind(recipients).fetch_optional(&self.pool).await?;
             if let Some((domain, selector, key)) = key {
                 let key = RsaKey::<Sha256>::from_key_der(
                     rustls::pki_types::PrivateKeyDer::try_from(STANDARD.decode(key)?)
@@ -199,11 +312,11 @@ impl App {
                         "DKIM-Signature",
                         "Content-Type",
                     ])
-                    .seal(msg, &results, &arc)?;
-                v.arc = seal.to_header();
+                    .seal(msg, results, arc)?;
+                return Ok(seal.to_header());
             }
         }
-        Ok(())
+        Ok(String::new())
     }
 }
 #[derive(Deserialize)]
@@ -246,7 +359,13 @@ fn apply_score(p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
     Ok(())
 }
 impl Clients {
-    async fn rspamd(&self, p: &Settings, c: &Connection<'_>, raw: &[u8]) -> Result<Scan> {
+    async fn rspamd(
+        &self,
+        p: &Settings,
+        c: &Connection<'_>,
+        raw: &[u8],
+        user: Option<&str>,
+    ) -> Result<Scan> {
         let client = self
             .scanner
             .get_or_try_init(|| async {
@@ -265,6 +384,9 @@ impl Clients {
             .header("Helo", c.helo)
             .header("From", if c.sender.is_empty() { "<>" } else { c.sender })
             .header("Queue-Id", c.trace.to_string());
+        if let Some(user) = user {
+            request = request.header("User", user);
+        }
         for r in c.recipients {
             request = request.header("Rcpt", r);
         }

@@ -11,12 +11,14 @@ pub mod dav;
 pub mod db;
 pub mod delivery;
 mod delivery_store;
+pub mod diagnostics;
 pub mod directory;
 pub mod dns;
 #[cfg(feature = "exchange")]
 pub mod exchange;
 pub mod filters;
 pub mod forwarding;
+pub mod guard;
 pub mod hosts;
 pub mod http;
 pub mod integrations;

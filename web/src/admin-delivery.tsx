@@ -1,3 +1,4 @@
+import { Protection } from './admin-safety';
 import { useState } from 'react';
 import { api, date } from './api';
 import { ActionForm, Field, Modal, Notice, text, useLoad } from './ui';
@@ -38,6 +39,7 @@ export function Spam({ notify }: { notify: Notify }) {
   return (
     <>
       <Title>Spam protection</Title>
+      <Protection notify={notify} />
       <section className="card">
         <ActionForm
           action={async (f) => {

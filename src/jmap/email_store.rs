@@ -220,6 +220,16 @@ pub(super) async fn update(
     if boxes == old_boxes && value.get("keywords") == old.get("keywords") {
         return Ok(());
     }
+    if boxes != old_boxes {
+        crate::screening::learning::movement(
+            tx,
+            owner,
+            id,
+            &old_boxes.iter().copied().collect::<Vec<_>>(),
+            &boxes.iter().copied().collect::<Vec<_>>(),
+        )
+        .await?;
+    }
     let mut before = old["keywords"].clone();
     before.as_object_mut().unwrap().remove("$seen");
     let mut after = value.get("keywords").cloned().unwrap_or_else(|| json!({}));

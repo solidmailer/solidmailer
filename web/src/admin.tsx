@@ -1,5 +1,6 @@
 import { textLabel } from './ui';
 import { Monitoring, Notifications, History, TrafficConfig } from './admin-monitor';
+import { Diagnostics } from './admin-safety';
 import { Spam, Deliverability, Quarantine, Routing } from './admin-delivery';
 import { Backups, Certificates, Hosts, Migrations, Updates } from './admin-system';
 import { Title } from './admin-tools';
@@ -46,6 +47,7 @@ interface Overview {
   version: string;
 }
 interface QueueItem {
+  review: string | null;
   until: string | null;
   restored: boolean;
   recoverable: boolean;
@@ -74,6 +76,7 @@ const navigation = [
   ['routing', 'send', textLabel('Routing'), textLabel('Delivery')],
   ['tracking', 'search', textLabel('Tracking'), textLabel('Delivery')],
   ['queue', 'send', textLabel('Queue'), textLabel('Delivery')],
+  ['diagnostics', 'search', textLabel('Diagnostics'), textLabel('Delivery')],
   ['deliverability', 'check', textLabel('Deliverability'), textLabel('Delivery')],
   ['spam', 'shield', textLabel('Spam'), textLabel('Security')],
   ['quarantine', 'lock', textLabel('Quarantine'), textLabel('Security')],
@@ -161,6 +164,8 @@ export function Admin({
           <Notifications notify={notify} />
         ) : section === 'tracking' || section === 'audit' ? (
           <History key={section} audit={section === 'audit'} notify={notify} />
+        ) : section === 'diagnostics' ? (
+          <Diagnostics notify={notify} />
         ) : section === 'deliverability' ? (
           <Deliverability notify={notify} />
         ) : section === 'spam' ? (
@@ -210,7 +215,7 @@ export function Admin({
             notify={notify}
           />
         ) : section === 'queue' ? (
-          <Queue notify={notify} />
+          <Queue key={route} notify={notify} review={domain === 'review'} />
         ) : section === 'logs' ? (
           <AdminLogs notify={notify} />
         ) : section === 'protocols' ? (
@@ -529,9 +534,15 @@ function Security({
     </>
   );
 }
-function Queue({ notify }: { notify: (message: string, error?: boolean) => void }) {
+function Queue({
+  notify,
+  review,
+}: {
+  notify: (message: string, error?: boolean) => void;
+  review: boolean;
+}) {
   const [epoch, setEpoch] = useState(0);
-  const [view, setView] = useState('all');
+  const [view, setView] = useState(review ? 'review' : 'all');
   const [offset, setOffset] = useState(0);
   const data = useLoad(
     () => api<QueueItem[]>(`/api/admin/queue?view=${view}&offset=${offset}`),
@@ -572,6 +583,7 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
               [
                 ['all', textLabel('Recent')],
                 ['active', textLabel('Pending')],
+                ['review', textLabel('Outbound review')],
                 ['failed', textLabel('Failed deliveries')],
                 ['expired', textLabel('Expired')],
               ] as const
@@ -621,17 +633,20 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                     <span
                       className={`pill ${item.status === 'delivered' ? 'positive' : item.status !== 'pending' ? 'negative' : ''}`}
                     >
-                      {item.held
-                        ? item.status !== 'pending'
-                          ? 'failure notice held'
-                          : 'held'
-                        : item.status}
+                      {item.review ??
+                        (item.held
+                          ? item.status !== 'pending'
+                            ? 'failure notice held'
+                            : 'held'
+                          : item.status)}
                     </span>
                   </td>
                   <td>{item.attempts}</td>
                   <td>
                     <span>
-                      {item.status === 'pending' ? date(item.next_attempt) : date(item.created_at)}
+                      {item.status === 'pending' && !item.review
+                        ? date(item.next_attempt)
+                        : date(item.created_at)}
                     </span>
                     {item.until && item.recoverable && (
                       <small>Recover until {date(item.until)}</small>
@@ -639,7 +654,10 @@ function Queue({ notify }: { notify: (message: string, error?: boolean) => void 
                     {item.error && <small className="queue-error">{item.error}</small>}
                   </td>
                   <td>
-                    {(item.status === 'pending' || item.held || item.retryable) && (
+                    {item.review && item.review !== 'cancelling' && (
+                      <a href="#admin/spam">Review</a>
+                    )}
+                    {!item.review && (item.status === 'pending' || item.held || item.retryable) && (
                       <button className="text-button" onClick={() => action(item, 'retry')}>
                         {item.held
                           ? item.status !== 'pending'

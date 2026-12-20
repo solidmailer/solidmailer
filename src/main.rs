@@ -75,6 +75,23 @@ enum Command {
     },
     /// Inspect DNS records, TLS and database status.
     Doctor,
+    /// Inspect diagnostics for a domain, or save settings and run checks from JSON on stdin.
+    Diagnostics {
+        domain: String,
+        #[arg(long)]
+        run: bool,
+    },
+    /// Review outbound holds and per-mailbox spam learning.
+    Guard {
+        #[arg(long,conflicts_with_all=["resume","cancel","reset_learning"])]
+        apply: bool,
+        #[arg(long,conflicts_with_all=["cancel","reset_learning"])]
+        resume: Option<String>,
+        #[arg(long, conflicts_with = "reset_learning")]
+        cancel: Option<String>,
+        #[arg(long)]
+        reset_learning: Option<String>,
+    },
     /// Manage independent server administrators and local access recovery.
     #[command(subcommand)]
     Admin(AdminCommand),
@@ -406,6 +423,13 @@ enum TrafficCommand {
 }
 #[derive(Subcommand)]
 enum MigrationCommand {
+    /// Read one source and destination as JSON from stdin. Repeat sync while more is true.
+    Wizard {
+        #[arg(long)]
+        discover: bool,
+    },
+    /// Review copy and verification results without credentials.
+    Sources,
     Status,
     Import {
         #[arg(value_enum)]
@@ -611,6 +635,8 @@ fn main() -> Result<()> {
         Command::SetupToken
             | Command::Status
             | Command::Doctor
+            | Command::Diagnostics { .. }
+            | Command::Guard { .. }
             | Command::Admin(_)
             | Command::User(_)
             | Command::Domain(_)
@@ -945,6 +971,15 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
         Command::Migrate(command) => {
             let actor = administrator(&app).await?;
             let result = match command {
+                MigrationCommand::Wizard { discover } => {
+                    app.wizard(
+                        &actor,
+                        serde_json::from_reader(io::stdin().take(16384))?,
+                        discover,
+                    )
+                    .await?
+                }
+                MigrationCommand::Sources => json!(app.migration_sources(&actor).await?),
                 MigrationCommand::Status => json!(app.migrations(&actor).await?),
                 MigrationCommand::Import {
                     format,
@@ -1359,6 +1394,42 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 .fetch_one(&app.pool)
                 .await?;
             println!("Configuration and PostgreSQL {version} are available");
+        }
+        Command::Diagnostics { domain, run } => {
+            let actor = administrator(&app).await?;
+            if run {
+                let mut p: solidmailer::diagnostics::Plan =
+                    serde_json::from_reader(io::stdin().take(16384))?;
+                p.domain = domain.clone();
+                app.run_diagnostics(&actor, p).await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.diagnostic_history(&actor, &domain).await?)?
+            );
+        }
+        Command::Guard {
+            apply,
+            resume,
+            cancel,
+            reset_learning,
+        } => {
+            let actor = administrator(&app).await?;
+            if apply {
+                app.set_guard_policy(&actor, serde_json::from_reader(io::stdin().take(16384))?)
+                    .await?;
+            }
+            if let Some(email) = resume.as_ref().or(cancel.as_ref()) {
+                app.resolve_guard(&actor, account(&app, email).await?.id, cancel.is_some())
+                    .await?;
+            }
+            if let Some(email) = reset_learning {
+                app.reset_learning(&actor, account(&app, &email).await?.id)
+                    .await?;
+            }
+            let mut state = app.guard_status(&actor).await?;
+            state["learning"] = json!(app.learning_stats(&actor).await?);
+            println!("{}", serde_json::to_string_pretty(&state)?);
         }
         Command::Status | Command::Doctor => {
             let settings = app.settings().await?;

@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.7 · 2026-12-20
+
+- Pause suspicious external submissions by mailbox. Review recipient
+  spikes, permanent failures and outgoing Rspamd verdicts under **Spam**.
+  Incoming mail stays available. Release or cancel pending mail after review.
+- Learn from webmail feedback and IMAP or JMAP Junk moves per mailbox.
+  Inspect filing reasons, review counts, disable learning or clear history.
+- Run domain diagnostics with history, optional six-hour alerts, SMTP
+  greetings, DNSBL queries and analysis of incoming authentication.
+- Copy multiple IMAP accounts, CalDAV calendars and CardDAV address books in
+  the migration wizard. Resume interrupted copies and verify local results.
+- Extend the CLI and opt-in REST API. Correct the ARC forwarding guide.
+  Review [defaults and migration limits](docs/PROTECTION-AND-MIGRATION.md)
+  before upgrading. No new public ports or mandatory dependencies.
+
 ## v0.2.6 · 2026-12-17
 
 - Pace remote delivery by destination, pause after temporary SMTP replies and

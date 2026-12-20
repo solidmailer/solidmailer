@@ -36,6 +36,7 @@ pub(crate) struct Plan {
     junk: BTreeSet<Uuid>,
     released: bool,
     arc: String,
+    verdicts: BTreeMap<Uuid, serde_json::Value>,
 }
 impl Plan {
     pub(crate) fn multiple(&self) -> bool {
@@ -50,7 +51,7 @@ impl Plan {
     pub(crate) async fn filter(
         &mut self,
         tx: &mut Transaction<'_, Postgres>,
-        from: &str,
+        parsed: &mail::Metadata,
         v: crate::screening::Decision,
     ) -> Result<()> {
         for owner in self
@@ -60,7 +61,12 @@ impl Plan {
             .copied()
             .collect::<BTreeSet<_>>()
         {
-            if crate::screening::is_junk(tx, owner, from, &v).await? {
+            let (junk, reason) = crate::screening::filing(tx, owner, parsed, &v).await?;
+            self.verdicts.insert(
+                owner,
+                serde_json::json!({"reason":reason,"score":v.score,"junk":junk}),
+            );
+            if junk {
                 self.junk.insert(owner);
                 self.direct.remove(&owner);
                 if let Some(addresses) = self.local.get(&owner) {
@@ -247,6 +253,7 @@ pub(crate) async fn persist(
 ) -> Result<Outcome> {
     let local: Vec<_> = plan.local.values().flatten().cloned().collect();
     if let Some(owner) = sender {
+        crate::guard::admit(tx, owner, plan.remote.len()).await?;
         crate::traffic::reserve(
             tx,
             owner,
@@ -496,6 +503,7 @@ async fn deliver_local(
             addresses,
             junk,
             plan.released,
+            plan.verdicts.get(owner),
             raw,
             from,
             blob,
@@ -515,9 +523,9 @@ async fn deliver_local(
                 part.rollback().await?;
                 capacity(tx, *owner, 1).await?;
                 let job = Uuid::new_v4();
-                sqlx::query("INSERT INTO queue(id,owner_id,recovery_blob,envelope_from,recipient,status,automation,trace_id,message_ref,local_addresses,junk,schedule_trusted,last_error)
-                VALUES($1,$2,$3,$4,$5,'local','local',$6,left($7,512),$8,$9,$10,'Waiting for mailbox space')")
-                .bind(job).bind(owner).bind(blob).bind(from).bind(&addresses[0]).bind(plan.trace).bind(&parsed.message_id).bind(addresses).bind(junk).bind(trusted).execute(&mut **tx).await?;
+                sqlx::query("INSERT INTO queue(id,owner_id,recovery_blob,envelope_from,recipient,status,automation,trace_id,message_ref,local_addresses,junk,schedule_trusted,last_error,local_verdict)
+                VALUES($1,$2,$3,$4,$5,'local','local',$6,left($7,512),$8,$9,$10,'Waiting for mailbox space',$11)")
+                .bind(job).bind(owner).bind(blob).bind(from).bind(&addresses[0]).bind(plan.trace).bind(&parsed.message_id).bind(addresses).bind(junk).bind(trusted).bind(plan.verdicts.get(owner)).execute(&mut **tx).await?;
                 out.jobs.push(job);
             }
             Err(e) => return Err(e),
@@ -638,6 +646,7 @@ async fn file_local(
     addresses: &[String],
     junk: bool,
     released: bool,
+    verdict: Option<&serde_json::Value>,
     raw: &[u8],
     from: &str,
     blob: Uuid,
@@ -681,6 +690,10 @@ async fn file_local(
             None,
         )
         .await?;
+        if let Some(verdict) = verdict {
+            sqlx::query("INSERT INTO junk_verdicts(message,reason,score,junk) VALUES($1,$2::jsonb->>'reason',($2::jsonb->>'score')::real,$3)")
+              .bind(message).bind(verdict).bind(junk).execute(&mut **tx).await?;
+        }
         sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
                 .bind(owner).bind(mailbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;
         notices.push((*owner, seq));
@@ -712,6 +725,8 @@ pub(crate) async fn retry_local(app: &App, id: Uuid, lease: Uuid, owner: Uuid) -
             &addresses,
             row.get("junk"),
             false,
+            row.get::<Option<serde_json::Value>, _>("local_verdict")
+                .as_ref(),
             &raw,
             &from,
             blob,

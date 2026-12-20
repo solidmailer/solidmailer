@@ -25,6 +25,8 @@ mod credential_sessions;
 mod migration;
 #[path = "support/operations.rs"]
 mod operations;
+#[path = "support/protection.rs"]
+mod protection;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 #[path = "support/screening.rs"]

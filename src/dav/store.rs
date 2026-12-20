@@ -206,7 +206,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn dav_put_tx(
+    pub(crate) async fn dav_put_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         owner: Uuid,

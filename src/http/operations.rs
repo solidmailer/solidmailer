@@ -19,6 +19,17 @@ pub(super) fn panel_actions() -> Router<HttpState> {
         .route("/admin/hosts/webmail/{name}", get(site).delete(remove_site))
         .route("/admin/certificates", get(certificates))
         .route("/admin/certificates/{name}", post(certificate_action))
+        .route("/admin/diagnostics", post(diagnostic_run))
+        .route("/admin/diagnostics/{domain}", get(diagnostic_history))
+        .route(
+            "/admin/diagnostics/analyze",
+            post(diagnostic_analyze).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+        .route("/admin/guard", get(guard).put(guard_set))
+        .route("/admin/guard/{id}", post(guard_resolve))
+        .route("/admin/migrations/sources", get(sources))
+        .route("/admin/migrations/discover", post(discover))
+        .route("/admin/migrations/sync", post(sync))
         .route("/admin/migrations", get(migrations))
         .route(
             "/mail/import/{kind}",
@@ -52,7 +63,9 @@ pub(super) fn panel_actions() -> Router<HttpState> {
         .route("/admin/quarantine", get(quarantine))
         .route("/admin/quarantine/{id}", post(review))
         .route("/mail/spam", get(preferences).put(save_preferences))
-        .route("/mail/spam/{id}", post(report))
+        .route("/admin/learning", get(learning))
+        .route("/admin/learning/{id}", delete(reset_learning))
+        .route("/mail/spam/{id}", post(report).get(explain))
         .layer(DefaultBodyLimit::max(300 * 1024))
 }
 async fn settings(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
@@ -103,6 +116,24 @@ async fn set_spam(
 ) -> Result<StatusCode, ApiError> {
     s.app.set_spam_settings(&actor.user, input).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+async fn learning(State(s): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {
+    Ok(Json(s.app.learning_stats(&actor.user).await?))
+}
+async fn reset_learning(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    s.app.reset_learning(&actor.user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn explain(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.explain_filing(&actor.user, id).await?))
 }
 async fn reports(State(s): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {
     Ok(Json(s.app.spam_reports(&actor.user).await?))
@@ -315,6 +346,84 @@ async fn set_schedule(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn diagnostic_history(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path(domain): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.diagnostic_history(&actor.user, &domain).await?))
+}
+async fn diagnostic_run(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<crate::diagnostics::Plan>,
+) -> Result<Json<Vec<crate::diagnostics::Check>>, ApiError> {
+    Ok(Json(s.app.run_diagnostics(&actor.user, p).await?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthProbe {
+    ip: std::net::IpAddr,
+    helo: String,
+    sender: String,
+    eml: String,
+}
+async fn diagnostic_analyze(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<AuthProbe>,
+) -> Result<Json<Value>, ApiError> {
+    let bytes = STANDARD
+        .decode(&p.eml)
+        .map_err(|_| ApiError(crate::core::invalid("Expected base64 EML")))?;
+    Ok(Json(
+        s.app
+            .analyze_authentication(&actor.user, p.ip, &p.helo, &p.sender, &bytes)
+            .await?,
+    ))
+}
+async fn guard(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.guard_status(&actor.user).await?))
+}
+async fn guard_set(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<crate::guard::Policy>,
+) -> Result<StatusCode, ApiError> {
+    s.app.set_guard_policy(&actor.user, p).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveGuard {
+    cancel: bool,
+}
+async fn guard_resolve(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path(id): Path<Uuid>,
+    Json(p): Json<ResolveGuard>,
+) -> Result<StatusCode, ApiError> {
+    s.app.resolve_guard(&actor.user, id, p.cancel).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn sources(State(s): State<HttpState>, actor: Actor) -> Result<Json<Vec<Value>>, ApiError> {
+    Ok(Json(s.app.migration_sources(&actor.user).await?))
+}
+async fn discover(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<crate::migration::wizard::Request>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.wizard(&actor.user, p, true).await?))
+}
+async fn sync(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<crate::migration::wizard::Request>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.wizard(&actor.user, p, false).await?))
+}
 async fn migrations(
     State(s): State<HttpState>,
     actor: Actor,

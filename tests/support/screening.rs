@@ -37,7 +37,7 @@ async fn init_enables_rspamd_at_setup_unless_explicitly_skipped() {
     }
 }
 
-async fn inbound(f: &Fixture, subject: &str) -> String {
+pub(super) async fn inbound(f: &Fixture, subject: &str) -> String {
     inbound_to(f, subject, &["admin@example.test"]).await
 }
 

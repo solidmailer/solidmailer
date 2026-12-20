@@ -52,7 +52,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
         let mut body = None;
         let mut total = 0;
         loop {
-            let line = self.line().await?;
+            let mut line = self.line().await?;
             let upper = line.to_ascii_uppercase();
             total += line.len();
             ensure!(
@@ -69,6 +69,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             ensure!(!upper.starts_with("* BYE"), "Source server disconnected");
             if let Some((_, literal)) = line.strip_suffix('}').and_then(|v| v.rsplit_once('{')) {
                 let n = literal.parse::<usize>()?;
+                if command.starts_with("LIST ") && upper.starts_with("* LIST ") {
+                    ensure!(n <= 4096, "Folder name is too long");
+                    let mut value = vec![0; n];
+                    timeout(Duration::from_secs(30), self.reader.read_exact(&mut value)).await??;
+                    ensure!(self.line().await?.is_empty(), "Unsupported LIST suffix");
+                    line.truncate(line.len() - literal.len() - 2);
+                    line.push_str(&quoted(std::str::from_utf8(&value)?));
+                    total += n;
+                    lines.push(line);
+                    continue;
+                }
                 ensure!(
                     body.is_none() && n <= self.limit && command.starts_with("UID FETCH "),
                     "Unexpected or oversized IMAP literal"
@@ -80,7 +91,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             lines.push(line);
         }
     }
-    async fn select(&mut self, source: &ImapSource) -> Result<u32> {
+    async fn login(&mut self, source: &ImapSource) -> Result<()> {
         ensure!(
             self.line().await?.to_ascii_uppercase().starts_with("* OK"),
             "IMAP greeting required"
@@ -91,6 +102,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             quoted(&source.password)
         ));
         self.command(&login).await?;
+        Ok(())
+    }
+    async fn select(&mut self, source: &ImapSource) -> Result<u32> {
+        self.login(source).await?;
         let (lines, _) = self
             .command(&format!("EXAMINE {}", quoted(&utf7_encode(&source.folder))))
             .await?;
@@ -158,6 +173,15 @@ impl ImapSource {
         &self,
         limit: usize,
     ) -> Result<(Client<tokio_rustls::client::TlsStream<TcpStream>>, u32)> {
+        let mut client = self.open(limit, false).await?;
+        let validity = client.select(self).await?;
+        Ok((client, validity))
+    }
+    async fn open(
+        &self,
+        limit: usize,
+        public: bool,
+    ) -> Result<Client<tokio_rustls::client::TlsStream<TcpStream>>> {
         ensure!(
             self.port > 0
                 && [&self.username, &self.password, &self.folder]
@@ -170,26 +194,41 @@ impl ImapSource {
         let tls = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let stream = timeout(
-            Duration::from_secs(30),
-            TcpStream::connect((host.as_str(), self.port)),
-        )
-        .await??;
+        let stream = if public {
+            let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
+            let endpoints = crate::transport::public_addresses(&resolver, &host)
+                .await?
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, self.port))
+                .collect::<Vec<_>>();
+            timeout(
+                Duration::from_secs(30),
+                TcpStream::connect(endpoints.as_slice()),
+            )
+            .await??
+        } else {
+            timeout(
+                Duration::from_secs(30),
+                TcpStream::connect((host.as_str(), self.port)),
+            )
+            .await??
+        };
         let stream = timeout(
             Duration::from_secs(30),
             tokio_rustls::TlsConnector::from(Arc::new(tls))
                 .connect(ServerName::try_from(host)?, stream),
         )
         .await??;
-        let mut client = Client {
+        Ok(Client {
             reader: BufReader::new(stream),
             counter: 0,
             limit,
-        };
-        let validity = client.select(self).await?;
-        Ok((client, validity))
+        })
     }
 }
+#[path = "wizard_imap.rs"]
+pub(super) mod wizard_imap;
+pub(super) use wizard_imap::{discover, sync};
 impl App {
     pub async fn migrate_imap(
         &self,

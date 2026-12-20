@@ -62,7 +62,18 @@ pub async fn worker(app: Arc<App>, shutdown: CancellationToken) {
     for index in 0..count {
         let (app, resolver, shutdown) = (app.clone(), resolver.clone(), shutdown.clone());
         tasks.spawn(async move {
+            let mut next_alert = tokio::time::Instant::now();
             while !shutdown.is_cancelled() {
+                if index == 0 && tokio::time::Instant::now() >= next_alert {
+                    let delay = match app.guard_notices().await {
+                        Ok(()) => 2,
+                        Err(e) => {
+                            tracing::warn!(error=%e,"Outbound alert remains pending");
+                            30
+                        }
+                    };
+                    next_alert = tokio::time::Instant::now() + Duration::from_secs(delay);
+                }
                 if index == 0
                     && let Err(error) = attempt_notice(&app).await
                 {
@@ -112,7 +123,10 @@ async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::p
       WHERE q.status IN ('pending','local') AND NOT q.recovery_hold AND (q.next_attempt<=now() OR
          q.created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now())
         AND (q.status='local' OR q.created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now()
-          OR ((p.next_slot IS NULL OR p.next_slot<=now()) AND (p.paused_until IS NULL OR p.paused_until<=now())))
+          OR q.outbound_review='cancel' OR ((p.next_slot IS NULL OR p.next_slot<=now()) AND (p.paused_until IS NULL OR p.paused_until<=now())))
+        AND (q.status='local' OR q.automation IS NOT NULL OR q.outbound_review='cancel'
+          OR q.created_at+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))<=now()
+          OR NOT EXISTS(SELECT 1 FROM sender_guard g WHERE g.owner_id=q.owner_id AND g.paused_at IS NOT NULL))
         AND (q.lease_until IS NULL OR q.lease_until<=now())
         AND lower(split_part(q.recipient,'@',2)) NOT IN (SELECT domain FROM busy)
       ORDER BY d.started_at NULLS FIRST,q.next_attempt-CASE WHEN q.transactional THEN interval '5 minutes' ELSE interval '0' END,q.id
@@ -129,6 +143,7 @@ async fn claim(app: &App, shutdown: &CancellationToken) -> Result<Option<sqlx::p
     .await?;
     if let Some(item) = &row
         && item.get::<&str, _>("status") == "pending"
+        && item.get::<Option<&str>, _>("outbound_review") != Some("cancel")
     {
         sqlx::query("UPDATE destination_pacing SET next_slot=clock_timestamp()+interval '60 seconds'/per_minute
           WHERE domain=lower(split_part($1,'@',2)) AND per_minute>0 AND $2::timestamptz+make_interval(hours=>(SELECT expire_hours FROM traffic_policy))>now()")
@@ -227,6 +242,24 @@ async fn attempt_unless_stopping(
         .bind(blob)
         .fetch_one(&app.pool)
         .await?;
+    match crate::guard::inspect(app, &row, &raw).await? {
+        crate::guard::Check::Send => (),
+        crate::guard::Check::Deferred => return Ok(true),
+        crate::guard::Check::Cancel => {
+            record_outcome(
+                app,
+                id,
+                lease,
+                owner,
+                &recipient,
+                "failed",
+                Some("Cancelled after outbound review"),
+                0,
+            )
+            .await?;
+            return Ok(true);
+        }
+    }
     let delivery = send(
         app,
         resolver,
@@ -341,10 +374,17 @@ async fn record_outcome(
     let row = if status == "pending" {
         sqlx::query("UPDATE queue SET lease_until=NULL,lease_token=NULL,last_error=$2,next_attempt=now()+make_interval(secs=>$3::double precision) WHERE id=$1 AND lease_token=$4 AND status IN ('pending','local') RETURNING submission_id").bind(id).bind(description).bind(retry as f64).bind(lease).fetch_optional(&mut *tx).await?
     } else {
-        sqlx::query("UPDATE queue SET status=$2,expired=$5,blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$3,notification_pending=($2='failed' AND owner_id IS NOT NULL),notification_next_at=CASE WHEN $2='failed' THEN now() END WHERE id=$1 AND lease_token=$4 AND status IN ('pending','local') RETURNING submission_id").bind(id).bind(status).bind(description).bind(lease).bind(expired).fetch_optional(&mut *tx).await?
+        sqlx::query("UPDATE queue SET status=$2,expired=$5,blob_id=NULL,completed_at=now(),lease_until=NULL,lease_token=NULL,last_error=$3,notification_pending=($2='failed' AND owner_id IS NOT NULL),notification_next_at=CASE WHEN $2='failed' THEN now() END WHERE id=$1 AND lease_token=$4 AND status IN ('pending','local') RETURNING submission_id,automation").bind(id).bind(status).bind(description).bind(lease).bind(expired).fetch_optional(&mut *tx).await?
     };
     let mut notice = None;
     if let (Some(row), Some(owner)) = (row, owner) {
+        if !expired
+            && status != "pending"
+            && row.get::<Option<String>, _>("automation").is_none()
+            && description != Some("Cancelled after outbound review")
+        {
+            crate::guard::outcome(&mut tx, owner, status == "failed").await?;
+        }
         if let Some(submission) = row.get::<Option<Uuid>, _>("submission_id") {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM submissions WHERE id=$1 AND owner_id=$2)",

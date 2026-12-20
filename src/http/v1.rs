@@ -32,6 +32,7 @@ pub(super) fn matches_path(path: &str) -> bool {
 
 pub(super) fn body_limit(path: &str, app: &crate::core::App) -> usize {
     match path {
+        "/api/v1/admin/diagnostics/analyze" => 3 * 1024 * 1024,
         "/api/v1/messages/send" => app.max_json_request().min(8 * 1024 * 1024),
         "/api/v1/mail/jmap" | "/api/v1/mail/jmap/" => app.max_json_request(),
         "/api/v1/mail/resources" => app.config.max_message_bytes,

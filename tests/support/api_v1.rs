@@ -798,6 +798,23 @@ async fn moving_into_an_existing_membership_updates_sync_and_keeps_the_message()
     .await;
     let after = read(&r, path, &key).await;
     let source = read(&r, "/api/v1/messages", &key).await;
+    let op = f.operator().await;
+    assert!(f.app.learning_stats(&op).await.unwrap().is_empty());
+    let junk = f.app.mailbox_named(u.id, "Junk").await.unwrap().id;
+    for (folder, label) in [(junk, "spam"), (inbox, "safe")] {
+        let update = mail_method(
+            &r,
+            &key,
+            u.id,
+            "Email/set",
+            json!({"update":{id.to_string():{"mailboxIds":{folder.to_string():true}}}}),
+        )
+        .await;
+        assert!(update["updated"].get(id.to_string()).is_some(), "{update}");
+        let stats = f.app.learning_stats(&op).await.unwrap();
+        assert_eq!(stats[0][label], 1);
+        assert_eq!(stats[0]["id"], json!(u.id));
+    }
     f.close().await;
     assert_eq!(changes["updated"], json!([id]));
     assert_eq!(source["items"], json!([]));

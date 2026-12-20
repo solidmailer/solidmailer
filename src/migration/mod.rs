@@ -3,6 +3,7 @@
 mod dav;
 mod imap;
 mod mbox;
+pub mod wizard;
 use crate::{
     config,
     core::{self, App, CoreError, invalid},

@@ -193,6 +193,9 @@ pub(crate) async fn worker(app: std::sync::Arc<App>) {
         if let Err(e) = app.run_automation().await {
             tracing::warn!(error=%e,"Domain automation pending");
         }
+        if let Err(e) = app.scheduled_diagnostics().await {
+            tracing::warn!(error=%e,"Scheduled diagnostics failed");
+        }
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }

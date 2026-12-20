@@ -1,6 +1,7 @@
 //! Incoming SMTP checks operate on the original wire image. Only the local
 //! verdict controls routing. Never use a sender's X-Spam or Authentication-Results.
 mod checks;
+pub(crate) mod learning;
 mod quarantine;
 use crate::{
     config,
@@ -72,7 +73,7 @@ fn listed(list: &[String], sender: &str) -> bool {
     })
 }
 impl App {
-    async fn screening_policy(&self) -> Result<Settings> {
+    pub(crate) async fn screening_policy(&self) -> Result<Settings> {
         Ok(sqlx::query_as("SELECT * FROM screening WHERE singleton")
             .fetch_one(&self.pool)
             .await?)
@@ -132,16 +133,7 @@ impl App {
         let from = config::email(&msg.from_address).map_err(invalid)?;
         let mut tx = self.pool.begin().await?;
         crate::core::lock_owner(&mut tx, actor.id).await?;
-        sqlx::query(
-            "INSERT INTO spam_reports(owner_id,message,sender,spam) VALUES($1,$2,$3,$4)
-          ON CONFLICT(owner_id,message) DO UPDATE SET spam=$4,created_at=now()",
-        )
-        .bind(actor.id)
-        .bind(id)
-        .bind(&from)
-        .bind(spam)
-        .execute(&mut *tx)
-        .await?;
+        learning::train(&mut tx, actor.id, id, spam).await?;
         Event {
             trace: Uuid::new_v4(),
             message_id: &msg.message_id,
@@ -178,37 +170,34 @@ impl App {
         Ok(())
     }
 }
-pub(crate) async fn is_junk(
+pub(crate) async fn filing(
     tx: &mut Tx<'_>,
     id: Uuid,
-    from: &str,
+    msg: &crate::mail::Metadata,
     decision: &Decision,
-) -> Result<bool> {
+) -> Result<(bool, &'static str)> {
     let p: Preferences = sqlx::query_as("SELECT * FROM spam_preferences WHERE owner_id=$1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
         .unwrap_or_default();
-    if listed(&p.block_list, from) {
-        return Ok(true);
+    if listed(&p.block_list, &msg.from) {
+        return Ok((true, "Personal block list"));
     }
-    if decision.aligned && listed(&p.allow_list, from) {
-        return Ok(false);
+    if decision.aligned && listed(&p.allow_list, &msg.from) {
+        return Ok((false, "Authenticated personal allow list"));
     }
-    let prior: Option<bool> = sqlx::query_scalar(
-        "SELECT spam FROM spam_reports WHERE owner_id=$1 AND sender=lower($2)
-      AND created_at>=now()-interval '90 days' ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(id)
-    .bind(from)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if prior == Some(true) {
-        return Ok(true);
+    if let Some(reason) = learning::personal(tx, id, msg, decision).await? {
+        return Ok(reason);
     }
-    if decision.aligned && prior == Some(false) {
-        return Ok(false);
+    if decision.allowed {
+        return Ok((false, "Authenticated server allow list"));
     }
-    Ok(!decision.allowed
-        && (decision.junk || decision.score >= p.junk_score.unwrap_or(decision.threshold)))
+    if decision.junk {
+        return Ok((true, "Rspamd junk verdict"));
+    }
+    if decision.score >= p.junk_score.unwrap_or(decision.threshold) {
+        return Ok((true, "Spam score reached the mailbox threshold"));
+    }
+    Ok((false, "Below the spam threshold"))
 }

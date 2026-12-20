@@ -281,16 +281,23 @@ impl App {
     pub async fn queue_page(&self, actor: &User, view: &str, offset: u32) -> Result<Vec<Value>> {
         self.require_admin(actor).await?;
         ensure!(
-            matches!(view, "all" | "active" | "failed" | "expired"),
+            matches!(view, "all" | "active" | "review" | "failed" | "expired"),
             CoreError::Invalid("Unknown queue view".into())
         );
         Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',id,'from',envelope_from,'recipient',recipient,
             'status',CASE WHEN expired THEN 'expired' WHEN status='local' THEN 'pending' ELSE status END,
+            'review',CASE WHEN status='pending' AND automation IS NULL THEN CASE
+              WHEN outbound_review='cancel' THEN 'cancelling'
+              WHEN outbound_review='flagged' THEN 'flagged'
+              WHEN EXISTS(SELECT FROM sender_guard g WHERE g.owner_id=queue.owner_id AND g.paused_at IS NOT NULL) THEN 'paused'
+            END END,
             'held',recovery_hold,'attempts',attempts,'error',last_error,'next_attempt',next_attempt,'created_at',created_at,
             'until',recover_until,'restored',restored,'retried',retried,
             'recoverable',COALESCE(recover_until>now() AND recovery_blob IS NOT NULL AND owner_id IS NOT NULL,false),
             'retryable',COALESCE(recover_until>now() AND retried IS NULL AND owner_id IS NOT NULL AND (automation IS NULL OR automation IN ('forward','local')),false))
             FROM queue WHERE $1='all' OR ($1='active' AND status IN ('pending','local'))
+               OR ($1='review' AND status='pending' AND automation IS NULL AND (outbound_review='cancel' OR
+                    EXISTS(SELECT FROM sender_guard g WHERE g.owner_id=queue.owner_id AND g.paused_at IS NOT NULL)))
                OR ($1='failed' AND status='failed' AND NOT expired) OR ($1='expired' AND expired)
             ORDER BY created_at DESC,id LIMIT 1000 OFFSET $2")
             .bind(view).bind(i64::from(offset)).fetch_all(&self.pool).await?)
@@ -352,6 +359,7 @@ impl App {
                     crate::delivery_store::allowed_sender(&mut tx, owner, &address).await?,
                     CoreError::Forbidden
                 );
+                crate::guard::admit(&mut tx, owner, 1).await?;
                 crate::traffic::reserve(&mut tx, owner, &address, "", 1).await?;
                 if !crate::storage::holds(&mut tx, owner, blob).await? {
                     crate::storage::check(&mut tx, owner, row.get("bytes")).await?;

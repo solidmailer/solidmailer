@@ -14,7 +14,7 @@ can provision an empty database without starting solidMailer. Avoid rebooting
 before recovery because the installer enables the service at boot.
 
 ```sh
-sudo sh install_solidmailer.sh --version 0.2.6 --no-start
+sudo sh install_solidmailer.sh --version 0.2.7 --no-start
 dir=/var/lib/solidmailer/transfer
 sudo install -d -o solidmailer -g solidmailer -m 700 "$dir"
 sudo install -o solidmailer -g solidmailer -m 600 /mnt/backup/server.smbak "$dir/server.smbak"
@@ -135,7 +135,7 @@ and `solidmailer doctor` using the destination configuration before accepting ma
 The updater stops its service before making its own backup and keeps that backup
 when it falls back to a compatible previous binary.
 
-Versions 0.2.0 through 0.2.6 use generation 6 for independent server administrators.
+Versions 0.2.0 through 0.2.7 use generation 6 for independent server administrators.
 Configured generation 5 databases cannot be
 upgraded or restored into this build. Restore older backups with a compatible
 version. Generation 6 recovery clears panel sessions, pending enrollments and

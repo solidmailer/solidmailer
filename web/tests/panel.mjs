@@ -250,7 +250,14 @@ try {
   await page.goto(base);
   await page.getByLabel('Email address', { exact: true }).fill('admin@example.test');
   await page.getByLabel('Password', { exact: true }).fill(fixture.adminPassword);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  {
+    const signedIn = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/login' && r.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    assert.equal((await signedIn).status(), 200);
+  }
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   const chooser = page.getByRole('combobox', { name: 'Mailbox', exact: true });
   await chooser.selectOption({ label: 'bob@example.test' });
@@ -319,7 +326,14 @@ try {
   await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
   await page.getByLabel('Email address', { exact: true }).fill('bob@example.test');
   await page.getByLabel('Password', { exact: true }).fill(fixture.userPassword);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  {
+    const signedIn = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/login' && r.request().method() === 'POST',
+      { timeout: 30000 },
+    );
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    assert.equal((await signedIn).status(), 200);
+  }
   await page.getByRole('button', { name: /Hello from the browser/ }).click();
   await expect(
     page.getByRole('heading', { name: 'Hello from the browser', exact: true }),

@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.6
+# Operating solidMailer 0.2.7
 
 See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
 client setup, delivery pacing and automated DNS and certificate maintenance.
@@ -46,6 +46,10 @@ Release delivers to eligible local recipients. Deletion is permanent.
 Retention defaults to 14 days. The queue holds at most 25,000 messages or
 2 GiB and defers further items when full. Allow lists require authentication
 alignment. Mailbox feedback is retained for 90 days.
+
+See [Sending protection and diagnostics](PROTECTION-AND-MIGRATION.md)
+for outgoing Rspamd checks, mailbox pauses, Junk learning, monitoring and
+incoming authentication analysis.
 
 ## Delivery and DNS
 
@@ -145,7 +149,7 @@ unchanged when you upgrade.
   verify DNS and activate it. Leave the prior record published for seven days.
   Accept DMARC aggregates at `dmarc@YOUR_DOMAIN` or import XML, gzip or ZIP
   reports for the selected domain. Publish a matching reporting address.
-- External forwarding uses ARC and a stored SRS return address. Keep the
+- External forwarding supports [conditional ARC sealing and local bounce mapping](MAILBOXES.md). Keep the
   public MX route for return traffic. **Mailing lists** uses standalone
   forwarding with 2–10 targets and external confirmation. It is suitable
   for small distribution addresses with operator-managed membership.
@@ -202,7 +206,11 @@ sudo solidmailer restart
 
 ## Move data
 
-Versions 0.2.0 through 0.2.6 share database generation 6. For a migration from
+Use [the browser migration wizard](PROTECTION-AND-MIGRATION.md#copy-from-another-provider)
+to copy multiple IMAP mailboxes and DAV collections before a DNS change.
+The following commands cover the separate file and single-folder jobs.
+
+Versions 0.2.0 through 0.2.7 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

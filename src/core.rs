@@ -841,7 +841,7 @@ impl App {
                 tx.commit().await?;
                 return Ok(Vec::new());
             }
-            plan.filter(&mut tx, &parsed.from, v).await?;
+            plan.filter(&mut tx, &parsed, v).await?;
         }
         crate::delivery_store::lock(&mut tx, &[&plan], sender.map(|user| user.id)).await?;
         let outcome = crate::delivery_store::persist(
@@ -1059,8 +1059,8 @@ impl App {
         ids: &[Uuid],
         move_messages: bool,
     ) -> Result<Vec<(i64, i64)>> {
-        self.mailbox(owner, source).await?;
-        self.mailbox(owner, target).await?;
+        let src_box = self.mailbox(owner, source).await?;
+        let dst_box = self.mailbox(owner, target).await?;
         ensure!(
             ids.len() <= 10000,
             CoreError::Invalid("message operation limit exceeded".into())
@@ -1103,6 +1103,13 @@ impl App {
                 change(&mut tx, owner, "Thread", &thread.to_string(), "updated").await?;
                 copy
             };
+            if move_messages
+                && (src_box.role.as_deref() == Some("junk")
+                    || dst_box.role.as_deref() == Some("junk"))
+            {
+                crate::screening::learning::movement(&mut tx, owner, *id, &[source], &[target])
+                    .await?;
+            }
             let existing: Option<i64> = sqlx::query_scalar(
                 "SELECT uid FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2",
             )

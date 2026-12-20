@@ -431,6 +431,8 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
     let path = request.uri().path();
     let maximum = if v1::matches_path(path) {
         v1::body_limit(path, &state.app)
+    } else if path == "/api/admin/diagnostics/analyze" {
+        3 * 1024 * 1024
     } else if path.starts_with("/api/admin/api-access")
         || path.starts_with("/api/admin/integrations/")
         || matches!(

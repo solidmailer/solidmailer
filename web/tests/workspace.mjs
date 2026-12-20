@@ -10,6 +10,7 @@ export async function serverTools(page, artifacts) {
     ['Monitoring', 'Server health'],
     ['Backups', 'Backup history'],
     ['Migrations', 'Migrations'],
+    ['Diagnostics', 'Diagnostics'],
     ['Tracking', 'Message tracking'],
     ['Spam', 'Authentication'],
     ['Deliverability', 'External delivery test'],
@@ -24,6 +25,53 @@ export async function serverTools(page, artifacts) {
     await link(nav, section).click();
     await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
     await expect(page.locator('.section-content').getByRole('alert')).toHaveCount(0);
+    if (section === 'Spam') {
+      await expect(page.getByRole('heading', { name: 'Outbound protection' })).toBeVisible();
+      await page.getByText('Sending limits and learning', { exact: true }).click();
+      await expect(field(page, 'Recipients per minute')).toHaveValue('60');
+    }
+    if (section === 'Diagnostics') {
+      await expect(button(page, 'Run diagnostics')).toBeVisible();
+      await expect(field(page, 'Domain')).toHaveValue('example.test');
+    }
+    if (section === 'Migrations') {
+      let calls = 0;
+      const discovery = '**/api/admin/migrations/discover';
+      const sync = '**/api/admin/migrations/sync';
+      await page.route(discovery, (r) =>
+        r.fulfill({ json: [{ folder: 'Travel.Photos', destination: 'Travel/Photos' }] }),
+      );
+      await page.route(sync, (r) => {
+        const body = r.request().postDataJSON();
+        assert.equal(body.destination, 'Travel/Photos');
+        assert.equal(body.folder, 'Travel.Photos');
+        calls++;
+        return r.fulfill({
+          json: {
+            verified: calls,
+            expected: 2,
+            more: calls === 1,
+            status: calls === 1 ? 'copying' : 'verified',
+            problem: '',
+          },
+        });
+      });
+      await button(page, 'Add source').click();
+      await button(page, 'Remove source').last().click();
+      await field(page, 'Destination mailbox').fill('admin@example.test');
+      await field(page, 'IMAP hostname (TLS, 993)').fill('imap.example.test');
+      await field(page, 'Source login').fill('example');
+      await field(page, 'Source password').fill('local-test-only');
+      await button(page, 'Discover folders').click();
+      await expect(field(page, 'Destination')).toHaveValue('Travel/Photos');
+      await button(page, 'Copy and verify').click();
+      await expect(page.getByText('verified 2/2')).toBeVisible();
+      assert.equal(calls, 2);
+      await button(page, 'Clear credentials and form').click();
+      await expect(field(page, 'Source password')).toHaveValue('');
+      await page.unroute(discovery);
+      await page.unroute(sync);
+    }
     if (section === 'Monitoring')
       await page.screenshot({ path: path.join(artifacts, 'monitor.png') });
   }
@@ -158,7 +206,12 @@ export async function personalTools(page, fixture, artifacts) {
   await button(page, 'Add mailbox').click();
   await field(dlg, 'Email address').fill('bob@example.test');
   await field(dlg, 'Password').fill(fixture.userPassword);
+  const signedIn = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/login' && r.request().method() === 'POST',
+    { timeout: 30000 },
+  );
   await button(dlg, 'Sign in').click();
+  assert.equal((await signedIn).status(), 200);
   await expect(page.locator('.account-label')).toHaveText('Bob Browser');
   await expect(peer.locator('.account-label')).toHaveText('Bob Browser');
   await peer.close();

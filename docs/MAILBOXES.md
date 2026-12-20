@@ -120,8 +120,12 @@ creator's quota and failure notifications. Remove it before deleting its owner.
 Forwarded messages retain the original body and DKIM headers. The server adds
 a loop marker and uses an opaque return address in the source domain for
 nonempty sender paths. These addresses expire after ten days. Bounces go to
-the responsible local mailbox. This release does not implement full SRS
-interoperability or ARC sealing. Test with your intended receiving provider.
+the responsible local mailbox. This is a local bounce mapping with limited SRS
+interoperability. For incoming SMTP from outside loopback, solidMailer can
+add an ARC set to an external forward when a verified destination exists,
+the chain can be sealed and an active domain has a signing key. The server
+prefers its primary domain for signing. The receiving provider decides
+whether to trust the seal. Check the forwarded copy at your destination.
 If an external destination rejects or times out on the queued forward, the
 administrator can [restore the original](OPERATIONS.md#failed-deliveries)
 even when **Keep a copy** was off. An asynchronous bounce received after
