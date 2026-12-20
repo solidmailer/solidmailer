@@ -788,3 +788,27 @@ textarea::placeholder {
   margin-bottom: 0.55rem;
   text-overflow: ellipsis;
 }
+
+.client-protocols legend {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.client-protocols > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 8px 14px;
+}
+.client-protocols label:has(input:disabled) {
+  color: var(--muted);
+}
+.credential-list span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.client-policy {
+  max-width: 840px;
+}
+.client-policy .field select {
+  width: 100%;
+}

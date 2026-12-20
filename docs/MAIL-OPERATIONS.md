@@ -1,4 +1,4 @@
-# Mail operations in solidMailer 0.2.7
+# Mail operations in solidMailer 0.2.8
 
 All five features use the installed server, CLI and PostgreSQL. No additional services
 are required. The optional public API stays off unless an administrator enables it.
@@ -6,8 +6,8 @@ are required. The optional public API stays off unless an administrator enables 
 ## Connect a device
 
 In webmail, open the profile icon and **Connect your device**. Use the complete
-mailbox address as the username. Generate an app password under Account settings
-when two-factor authentication is enabled. The Apple Mail profile contains the
+mailbox address as the username. Create a [device app password](CLIENT-ACCESS.md) in Account settings.
+This is required with two-factor authentication or an app-password-only policy. The Apple Mail profile contains the
 username, server and ports. It is unsigned and contains no password. Review it
 before installing it. Apple profiles require IMAP and submission over implicit TLS.
 

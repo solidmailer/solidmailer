@@ -39,6 +39,7 @@ pub(super) async fn actor(
             user,
             session: Some(token.to_string()),
             app_password: false,
+            principal: None,
         });
     }
     if !me && (auth.is_some() || (token.is_none() && cookie_token(headers).is_some())) {

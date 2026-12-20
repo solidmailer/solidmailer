@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { api } from './api';
 import { ActionForm, Field, Loading, Modal, Notice, text, textLabel, useLoad } from './ui';
 
@@ -186,6 +186,7 @@ export function Devices() {
         hostname: string;
         email: string;
         ports: Record<string, number>;
+        app_only: boolean;
         retention: {
           trash_days: number;
           junk_days: number;
@@ -202,8 +203,9 @@ export function Devices() {
     <section className="card">
       <h2>Connect your device</h2>
       <p>
-        Enter your email in Thunderbird or another compatible client. Use an app password when
-        two-factor authentication is on.
+        {result.data.app_only
+          ? 'Use your email address and a separate app password.'
+          : 'Use your email address and the settings below.'}
       </p>
       {ports.imaps && ports.submissions && (
         <a href="/api/mail/device/apple.mobileconfig" className="button" download>
@@ -241,14 +243,34 @@ export function Devices() {
               <dd>{ports.submission}</dd>
             </>
           )}
-          {ports.caldavs && (
+          {ports.imap && !ports.imaps && (
             <>
-              <dt>JMAP</dt>
-              <dd>
-                https://{hostname}
-                {ports.caldavs === 443 ? '' : ':' + ports.caldavs}/.well-known/jmap
-              </dd>
+              <dt>IMAP · STARTTLS</dt>
+              <dd>{ports.imap}</dd>
             </>
+          )}
+          {ports.pop3 && !ports.pop3s && (
+            <>
+              <dt>POP3 · STARTTLS</dt>
+              <dd>{ports.pop3}</dd>
+            </>
+          )}
+          {[
+            ['jmap', 'JMAP', '/.well-known/jmap'],
+            ['caldavs', 'CalDAV', '/.well-known/caldav'],
+            ['carddavs', 'CardDAV', '/.well-known/carddav'],
+            ['webdav', 'WebDAV', '/dav/'],
+          ].map(([key, title, path]) =>
+            ports[key] ? (
+              <Fragment key={key}>
+                <dt>{title}</dt>
+                <dd>
+                  https://{hostname}
+                  {ports[key] === 443 ? '' : ':' + ports[key]}
+                  {path}
+                </dd>
+              </Fragment>
+            ) : null,
           )}
         </dl>
       </details>

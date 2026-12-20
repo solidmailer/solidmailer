@@ -110,6 +110,7 @@ pub struct Actor {
     pub user: User,
     pub session: Option<String>,
     pub app_password: bool,
+    pub(crate) principal: Option<crate::auth::Principal>,
 }
 
 impl FromRequestParts<HttpState> for Actor {
@@ -138,12 +139,21 @@ impl FromRequestParts<HttpState> for Actor {
                 user: client.actor.clone(),
                 session: None,
                 app_password: false,
+                principal: None,
             });
         }
         if path.starts_with("/api/admin/") {
             return console::actor(state, &parts.headers, path == "/api/admin/me").await;
         }
-        let actor = authenticate(state, &parts.headers, peer).await?;
+        let protocol =
+            if path == "/.well-known/jmap" || path == "/jmap" || path.starts_with("/jmap/") {
+                "jmap"
+            } else if path == "/dav" || path.starts_with("/dav/") {
+                "dav"
+            } else {
+                ""
+            };
+        let actor = authenticate_protocol(state, &parts.headers, peer, protocol).await?;
         if actor.app_password && path.starts_with("/api/") {
             return Err(CoreError::Forbidden.into());
         }
@@ -167,6 +177,14 @@ pub async fn authenticate(
     headers: &HeaderMap,
     peer: std::net::IpAddr,
 ) -> Result<Actor, ApiError> {
+    authenticate_protocol(state, headers, peer, "").await
+}
+async fn authenticate_protocol(
+    state: &HttpState,
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+    protocol: &'static str,
+) -> Result<Actor, ApiError> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -181,6 +199,7 @@ pub async fn authenticate(
                 user,
                 session: Some(token.to_string()),
                 app_password: false,
+                principal: None,
             });
         }
         if let Some(encoded) = value.strip_prefix("Basic ") {
@@ -192,13 +211,14 @@ pub async fn authenticate(
                 .map_err(|_| CoreError::Unauthorized)?;
             let decoded = std::str::from_utf8(&decoded).map_err(|_| CoreError::Unauthorized)?;
             let (email, password) = decoded.split_once(':').ok_or(CoreError::Unauthorized)?;
-            let user = state
+            let principal = state
                 .app
-                .authenticate_from(email, password, peer)
+                .authenticate_session_from(email, password, peer, protocol)
                 .await?
                 .ok_or(CoreError::Unauthorized)?;
             return Ok(Actor {
-                user,
+                user: principal.user.clone(),
+                principal: Some(principal),
                 session: None,
                 app_password: password.starts_with("smapp_"),
             });
@@ -215,6 +235,7 @@ pub async fn authenticate(
         user,
         session: Some(token),
         app_password: false,
+        principal: None,
     })
 }
 
@@ -238,6 +259,14 @@ fn panel_actions(max: usize) -> Router<HttpState> {
     Router::new()
         .merge(operations::panel_actions())
         .merge(devices::panel())
+        .route(
+            "/admin/protocols/access",
+            get(administration::client_access).put(administration::set_access),
+        )
+        .route(
+            "/admin/protocols/credentials/{id}/{credential}",
+            delete(administration::revoke_clients),
+        )
         .merge(organizer::routes(max))
         .route("/admin/domains/{domain}", delete(console::remove_domain))
         .route("/admin/alerts/test", post(console::test))
@@ -671,13 +700,18 @@ async fn reset_password(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Label {
     label: String,
+    #[serde(default = "crate::client_access::all")]
+    protocols: Vec<String>,
+    days: Option<i32>,
 }
 async fn credentials(
     State(state): State<HttpState>,
     actor: Actor,
 ) -> Result<Json<Value>, ApiError> {
+    actor.session.as_ref().ok_or(CoreError::Unauthorized)?;
     Ok(Json(json!(state.app.app_passwords(actor.user.id).await?)))
 }
 async fn create_credential(
@@ -685,9 +719,10 @@ async fn create_credential(
     actor: Actor,
     Json(input): Json<Label>,
 ) -> Result<Json<Value>, ApiError> {
+    actor.session.as_ref().ok_or(CoreError::Unauthorized)?;
     let (id, password) = state
         .app
-        .create_app_password(actor.user.id, &input.label)
+        .issue_app_password(actor.user.id, &input.label, input.protocols, input.days)
         .await?;
     Ok(Json(json!({"id":id,"password":password})))
 }
@@ -696,6 +731,7 @@ async fn delete_credential(
     actor: Actor,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    actor.session.as_ref().ok_or(CoreError::Unauthorized)?;
     state.app.remove_app_password(actor.user.id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

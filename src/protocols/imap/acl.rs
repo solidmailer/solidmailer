@@ -112,11 +112,12 @@ pub(super) async fn run(
     app: &Arc<App>,
     wire: &mut Wire,
     session: &mut Session,
+    tag: &str,
     name: &str,
     args: &[Arg],
 ) -> Result<Option<String>> {
     let Some(principal) = session.authentication.as_ref() else {
-        return execute(app, wire, session, name, args).await;
+        return execute(app, wire, session, tag, name, args).await;
     };
     let actor = &principal.user;
     let (cmd, shift) = if name == "UID" {
@@ -218,6 +219,6 @@ pub(super) async fn run(
     }
     let args = translated.as_deref().unwrap_or(args);
     teams::ACCESS
-        .scope(grant, execute(app, wire, session, name, args))
+        .scope(grant, execute(app, wire, session, tag, name, args))
         .await
 }

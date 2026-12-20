@@ -75,6 +75,18 @@ enum Command {
     },
     /// Inspect DNS records, TLS and database status.
     Doctor,
+    /// Review client access. Apply a policy from JSON on stdin or revoke a mailbox's app passwords.
+    ClientAccess {
+        #[arg(long)]
+        mailbox: Option<String>,
+        #[arg(long, conflicts_with = "revoke_all")]
+        apply: bool,
+        #[arg(long, requires = "mailbox")]
+        revoke_all: bool,
+        /// Revoke one app password by its ID.
+        #[arg(long,requires="mailbox",conflicts_with_all=["revoke_all","apply"])]
+        revoke: Option<uuid::Uuid>,
+    },
     /// Inspect diagnostics for a domain, or save settings and run checks from JSON on stdin.
     Diagnostics {
         domain: String,
@@ -635,6 +647,7 @@ fn main() -> Result<()> {
         Command::SetupToken
             | Command::Status
             | Command::Doctor
+            | Command::ClientAccess { .. }
             | Command::Diagnostics { .. }
             | Command::Guard { .. }
             | Command::Admin(_)
@@ -1394,6 +1407,39 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 .fetch_one(&app.pool)
                 .await?;
             println!("Configuration and PostgreSQL {version} are available");
+        }
+        Command::ClientAccess {
+            mailbox,
+            apply,
+            revoke_all,
+            revoke,
+        } => {
+            let actor = administrator(&app).await?;
+            let owner = if let Some(address) = mailbox {
+                Some(account(&app, &address).await?.id)
+            } else {
+                None
+            };
+            if apply {
+                app.set_client_access(
+                    &actor,
+                    owner,
+                    serde_json::from_reader(io::stdin().take(16384))?,
+                )
+                .await?;
+            }
+            if revoke_all || revoke.is_some() {
+                app.revoke_client_credentials(
+                    &actor,
+                    owner.context("Specify the mailbox")?,
+                    revoke,
+                )
+                .await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.client_access(&actor, owner).await?)?
+            );
         }
         Command::Diagnostics { domain, run } => {
             let actor = administrator(&app).await?;

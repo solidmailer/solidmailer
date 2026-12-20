@@ -39,6 +39,22 @@ raw = (
 assert client.append("INBOX", None, '"10-Dec-2026 12:00:00 +0000"', raw)[0] == "OK"
 assert client.select()[1] == [b"1"]
 assert client.search(None, "ALL")[1] == [b"1"]
+# Request correlated UIDs and grouped folder counts without one STATUS per folder.
+assert client.uid("SEARCH", "RETURN", "(COUNT MIN MAX ALL)", "ALL")[0] == "OK"
+extended = client.response("ESEARCH")[1][0]
+assert extended.startswith(b'(TAG "') and extended.endswith(b' UID COUNT 1 MIN 1 MAX 1 ALL 1'), extended
+assert client._simple_command("SEARCH", "RETURN", "(MIN ALL COUNT)", "DELETED")[0] == "OK"
+assert client.response("ESEARCH")[1][0].endswith(b' COUNT 0')
+assert client._simple_command("LIST", '""', '("INBOX" "Sent" "INBOX")',
+                              "RETURN (CHILDREN SUBSCRIBED SPECIAL-USE STATUS (MESSAGES UIDNEXT SIZE UNSEEN HIGHESTMODSEQ))")[0] == "OK"
+folders = client.response("LIST")[1]
+assert len(folders) == 2 and any(b"\\Sent" in f for f in folders), folders
+counts = client.response("STATUS")[1]
+assert len(counts) == 2 and any(b'"INBOX" (MESSAGES 1 UIDNEXT 2 SIZE ' + str(len(raw)).encode() + b' UNSEEN 1 HIGHESTMODSEQ ' in line for line in counts), counts
+assert client._simple_command("LIST", "(SPECIAL-USE)", '""', '"*"')[0] == "OK"
+special = client.response("LIST")[1]
+assert any(b"\\Trash" in f for f in special) and not any(b'"INBOX"' in f for f in special)
+assert client.status("INBOX", "(SIZE DELETED)")[1][0].endswith(b"(SIZE " + str(len(raw)).encode() + b" DELETED 0)")
 assert client.search(None, "UNSEEN")[1] == [b"1"]
 try:
     result = client.fetch("1", "(BODY[TEXT] INVALID[TEXT])")
@@ -138,6 +154,11 @@ client.logout()
 # Preserve APPEND's civil date and numeric offset, including across UTC midnight.
 client = imap()
 assert client.create("Dates/Leaf")[0] == "OK"  # Intermediate hierarchy is created too.
+assert client.subscribe("Dates/Leaf")[0] == "OK"
+assert client.unsubscribe("Dates")[0] == "OK"
+assert client._simple_command("LIST", "(SUBSCRIBED RECURSIVEMATCH)", '""', '"Dates"')[0] == "OK"
+assert any(b'CHILDINFO ("SUBSCRIBED")' in f for f in client.response("LIST")[1])
+assert client.subscribe("Dates")[0] == "OK"
 assert client.append("Dates/Leaf", None, '"10-Dec-2026 23:30:00 -0700"', raw)[0] == "OK"
 assert client.select("Dates/Leaf")[1] == [b"1"]
 assert client.search(None, "ON", "10-Dec-2026")[1] == [b"1"]

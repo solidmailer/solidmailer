@@ -6,64 +6,89 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-/// A live mail session retains a fingerprint of the verifier used at login,
-/// never the password or application secret. No serialization or Debug output.
+/// Retain a fingerprint of the verifier. Check permissions, expiry and
+/// revocation again before subsequent commands on long-lived connections.
 pub(crate) struct Principal {
     pub user: User,
-    credential: Option<Uuid>,
+    pub(crate) protocol: &'static str,
+    pub(crate) credential: Credential,
+    pub(crate) permissions: Vec<String>,
     fingerprint: String,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Credential {
+    Password,
+    Application(Uuid),
+}
 impl Principal {
-    pub fn password(user: User, hash: &str) -> Self {
+    pub fn new(user: User, protocol: &'static str, credential: Credential, hash: &str) -> Self {
         Self {
             user,
-            credential: None,
-            fingerprint: digest(hash),
-        }
-    }
-    pub fn application(user: User, credential: Uuid, hash: &str) -> Self {
-        Self {
-            user,
-            credential: Some(credential),
+            protocol,
+            credential,
+            permissions: Vec::new(),
             fingerprint: digest(hash),
         }
     }
     pub async fn valid(&self, pool: &sqlx::PgPool) -> Result<bool> {
-        let current: Option<String> = if let Some(credential) = self.credential {
-            sqlx::query_scalar("SELECT p.secret_hash FROM app_passwords p JOIN users u ON u.id=p.owner_id WHERE u.id=$1 AND u.active AND p.id=$2")
-                .bind(self.user.id).bind(credential).fetch_optional(pool).await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2 AND NOT EXISTS(SELECT 1 FROM mail_factors WHERE owner_id=$1 AND pending_until IS NULL)",
-            )
-            .bind(self.user.id)
-            .bind(&self.user.email)
-            .fetch_optional(pool)
-            .await?
-        };
-        Ok(current.is_some_and(|hash| verify_token(&hash, &self.fingerprint)))
+        Ok(self.permissions(pool).await?.is_some())
     }
-    /// The caller holds its active owner lock and releases the transaction
-    /// before writing a network response. Lock this verifier during capture.
+    pub async fn permissions(&self, pool: &sqlx::PgPool) -> Result<Option<Vec<String>>> {
+        self.check(&mut *pool.acquire().await?, false).await
+    }
+    /// The caller holds its active owner lock. Lock this verifier during capture.
     pub async fn valid_locked(&self, connection: &mut sqlx::PgConnection) -> Result<bool> {
-        let current: Option<String> = if let Some(credential) = self.credential {
-            sqlx::query_scalar(
-                "SELECT secret_hash FROM app_passwords WHERE owner_id=$1 AND id=$2 FOR SHARE",
-            )
-            .bind(self.user.id)
-            .bind(credential)
-            .fetch_optional(connection)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT password_hash FROM users WHERE id=$1 AND active AND email=$2 AND NOT EXISTS(SELECT 1 FROM mail_factors WHERE owner_id=$1 AND pending_until IS NULL) FOR SHARE",
-            )
-            .bind(self.user.id)
-            .bind(&self.user.email)
-            .fetch_optional(connection)
-            .await?
+        Ok(self.check(connection, true).await?.is_some())
+    }
+    async fn check(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        lock: bool,
+    ) -> Result<Option<Vec<String>>> {
+        type Access = (String, Vec<String>, Vec<String>, Vec<String>);
+        let row: Option<Access> = match self.credential {
+            Credential::Password => {
+                sqlx::query_as(
+                    "SELECT password_hash,server_protocols,client_protocols,client_protocols
+                FROM client_access WHERE id=$1 AND email=$2 AND NOT app_only",
+                )
+                .bind(self.user.id)
+                .bind(&self.user.email)
+                .fetch_optional(conn)
+                .await?
+            }
+            Credential::Application(id) => {
+                macro_rules! verifier {() => {"SELECT a.secret_hash,u.server_protocols,u.client_protocols,a.protocols
+                    FROM client_access u JOIN app_passwords a ON a.owner_id=u.id
+                    WHERE u.id=$1 AND u.email=$2 AND a.id=$3 AND (a.expires_at IS NULL OR a.expires_at>now())"}}
+                let sql = if lock {
+                    concat!(verifier!(), " FOR SHARE OF a")
+                } else {
+                    verifier!()
+                };
+                sqlx::query_as(sql)
+                    .bind(self.user.id)
+                    .bind(&self.user.email)
+                    .bind(id)
+                    .fetch_optional(conn)
+                    .await?
+            }
         };
-        Ok(current.is_some_and(|hash| verify_token(&hash, &self.fingerprint)))
+        let Some((hash, server, mailbox, mut scopes)) = row else {
+            return Ok(None);
+        };
+        if !verify_token(&hash, &self.fingerprint) {
+            return Ok(None);
+        }
+        scopes.retain(|p| server.contains(p) && mailbox.contains(p));
+        let ok = match self.protocol {
+            "" => scopes.len() == crate::client_access::PROTOCOLS.len(),
+            "dav" => scopes
+                .iter()
+                .any(|v| matches!(v.as_str(), "caldav" | "carddav" | "webdav")),
+            name => scopes.iter().any(|v| v == name),
+        };
+        Ok(ok.then_some(scopes))
     }
 }
 static PASSWORD_WORK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =

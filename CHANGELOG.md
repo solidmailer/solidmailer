@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.8 · 2026-12-20
+
+- Give each device a [scoped app password](docs/CLIENT-ACCESS.md) with
+  optional expiry, last-use information and individual revocation.
+- Set server and mailbox protocol permissions or require app passwords
+  under **Admin → Protocols**, in the CLI or through the opt-in admin API.
+- Separate calendar, address book and file access. Apply client permissions
+  to device settings and update discovery records for server policies.
+- Support SASL LOGIN and PLAIN with cancellation across IMAP, POP3 and
+  SMTP submission. Recheck permissions on open connections.
+- Add IMAP LIST-EXTENDED, LIST-STATUS, CHILDREN, SPECIAL-USE, STATUS=SIZE
+  and ESEARCH. Existing app passwords keep their access on upgrade.
+
 ## v0.2.7 · 2026-12-20
 
 - Pause suspicious external submissions by mailbox. Review recipient

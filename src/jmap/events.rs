@@ -4,11 +4,11 @@ use super::{
 };
 use crate::{
     core::App,
-    http::{self, Actor, HttpState, Transport},
+    http::{Actor, HttpState},
 };
 use axum::{
-    extract::{Extension, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Query, State},
+    http::StatusCode,
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -39,9 +39,7 @@ pub(super) struct Parameters {
 pub(super) async fn events(
     State(http): State<HttpState>,
     actor: Actor,
-    Extension(transport): Extension<Transport>,
     Query(parameters): Query<Parameters>,
-    headers: HeaderMap,
 ) -> Response {
     let types = parameters.types.unwrap_or("*".into());
     let types = if types == "*" {
@@ -71,10 +69,8 @@ pub(super) async fn events(
     struct Stream {
         http: HttpState,
         owner: Uuid,
-        actor: crate::model::User,
+        actor: Actor,
         rx: broadcast::Receiver<crate::core::ChangeNotice>,
-        headers: HeaderMap,
-        transport: Transport,
         types: Vec<&'static str>,
         close: bool,
         closed: bool,
@@ -83,13 +79,22 @@ pub(super) async fn events(
         authorize_at: tokio::time::Instant,
         previous: Option<Value>,
     }
+    impl Stream {
+        async fn valid(&self) -> bool {
+            if let Some(p) = &self.actor.principal {
+                p.valid(&self.http.app.pool).await.unwrap_or(false)
+            } else if let Some(secret) = &self.actor.session {
+                matches!(self.http.app.session(secret).await,Ok(Some(user)) if user.id==self.actor.user.id)
+            } else {
+                false
+            }
+        }
+    }
     let initial = Stream {
         http,
         owner,
-        actor: actor.user,
+        actor,
         rx,
-        headers,
-        transport,
         types,
         close: close == "state",
         closed: false,
@@ -105,11 +110,14 @@ pub(super) async fn events(
         loop {
             if stream.initial {
                 stream.initial = false;
-                if stream.owner != stream.actor.id
+                if !stream.valid().await {
+                    return None;
+                }
+                if stream.owner != stream.actor.user.id
                     && stream
                         .http
                         .app
-                        .grant(&stream.actor, stream.owner)
+                        .grant(&stream.actor.user, stream.owner)
                         .await
                         .is_err()
                 {
@@ -136,7 +144,7 @@ pub(super) async fn events(
                     }
                 }
                 _=tokio::time::sleep_until(stream.authorize_at)=>{
-                    match http::authenticate(&stream.http,&stream.headers,stream.transport.peer.ip()).await {Ok(actor) if actor.user.id==stream.actor.id=>{if stream.http.app.grant(&actor.user,stream.owner).await.is_err(){return None}},_=>return None}
+                    if !stream.valid().await || stream.http.app.grant(&stream.actor.user,stream.owner).await.is_err(){return None}
                     stream.authorize_at=tokio::time::Instant::now()+Duration::from_secs(stream.ping);
                     return Some((Ok::<_,Infallible>(Event::default().event("ping").data(json!({"interval":stream.ping}).to_string())),stream));
                 }

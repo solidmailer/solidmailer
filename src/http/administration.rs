@@ -158,7 +158,8 @@ pub(super) async fn protocols(
     actor: Actor,
 ) -> Result<Json<Value>, ApiError> {
     s.app.require_admin(&actor.user).await?;
-    let hostname = s.app.settings().await?.hostname;
+    let settings = s.app.settings().await?;
+    let hostname = &settings.hostname;
     let c = &s.app.config;
     let mut protocols = Vec::new();
     for (name, address, security, purpose) in [
@@ -240,7 +241,52 @@ pub(super) async fn protocols(
     ] {
         protocols.push(json!({"name":name,"enabled":!https.is_empty(),"ports":https,"path":path,"security":"HTTPS","purpose":purpose}));
     }
+    let webmail = s
+        .app
+        .config
+        .webmail_url(if settings.webmail_hostname.is_empty() {
+            &settings.hostname
+        } else {
+            &settings.webmail_hostname
+        });
     Ok(Json(
-        json!({"hostname":hostname,"protocols":protocols,"username":"Your full email address","password":"Generate an application password from your profile for mail and DAV clients.","exchange_enabled":cfg!(feature="exchange")}),
+        json!({"hostname":hostname,"protocols":protocols,"webmail":webmail,"username":"Your full email address","password":"Create an app password in webmail account settings.","exchange_enabled":cfg!(feature="exchange")}),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClientQuery {
+    mailbox: Option<uuid::Uuid>,
+}
+pub(super) async fn client_access(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Query(q): Query<ClientQuery>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.client_access(&actor.user, q.mailbox).await?))
+}
+pub(super) async fn set_access(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Query(q): Query<ClientQuery>,
+    Json(p): Json<crate::client_access::Policy>,
+) -> Result<StatusCode, ApiError> {
+    s.app.set_client_access(&actor.user, q.mailbox, p).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(super) async fn revoke_clients(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Path((id, target)): Path<(uuid::Uuid, String)>,
+) -> Result<StatusCode, ApiError> {
+    let credential = if target == "all" {
+        None
+    } else {
+        Some(uuid::Uuid::parse_str(&target).map_err(|_| crate::core::CoreError::NotFound)?)
+    };
+    s.app
+        .revoke_client_credentials(&actor.user, id, credential)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

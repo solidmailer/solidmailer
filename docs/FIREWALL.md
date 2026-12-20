@@ -1,6 +1,6 @@
 # Firewall and network ports
 
-This guide covers the default service ports in solidMailer v0.2.7. Apply the
+This guide covers the default service ports in solidMailer v0.2.8. Apply the
 rules in both the VPS firewall and your provider firewall.
 
 For receiving Internet mail and using the built-in Let's Encrypt integration,

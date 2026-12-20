@@ -1,5 +1,6 @@
 //! Client discovery never queries the mailbox directory or accepts caller-supplied server names.
 use super::*;
+use crate::client_access::Policy;
 use crate::{config::Config, dns::Record};
 use axum::extract::Query;
 use sha2::{Digest, Sha256};
@@ -90,10 +91,23 @@ fn services(c: &Config) -> [(&'static str, Option<SocketAddr>); 6] {
         ("carddavs", c.https_bind),
     ]
 }
-fn pacc(c: &Config, host: &str) -> String {
+fn service_scope(name: &str) -> &str {
+    match name {
+        "imaps" => "imap",
+        "pop3s" => "pop3",
+        "submission" | "submissions" | "submit" => "smtp",
+        "caldavs" => "caldav",
+        "carddavs" => "carddav",
+        other => other,
+    }
+}
+fn pacc(c: &Config, host: &str, policy: &Policy) -> String {
     let mut protocols = json!({});
     if c.https_bind.is_some_and(|s| s.port() == 443) {
         for name in ["jmap", "caldav", "carddav"] {
+            if !policy.allows(name) {
+                continue;
+            }
             protocols[name] = json!({"url":format!("https://{host}/.well-known/{name}")});
         }
     }
@@ -102,15 +116,18 @@ fn pacc(c: &Config, host: &str) -> String {
         ("pop3", c.pop3s_bind, 995),
         ("submit", c.smtps_bind, 465),
     ] {
-        if addr.is_some_and(|s| s.port() == default) {
+        if policy.allows(service_scope(name)) && addr.is_some_and(|s| s.port() == default) {
             protocols[name] = json!({"host":host});
         }
     }
     json!({"protocols":protocols,"authentication":{"password":true}}).to_string()
 }
-pub(crate) fn records(c: &Config, domain: &str, host: &str) -> Vec<Record> {
+pub(crate) fn records(c: &Config, domain: &str, host: &str, policy: &Policy) -> Vec<Record> {
     let mut records = Vec::new();
     for (name, addr) in services(c) {
+        if !policy.allows(service_scope(name)) {
+            continue;
+        }
         if let Some(addr) = addr {
             records.push(Record {
                 kind: "SRV".into(),
@@ -121,7 +138,7 @@ pub(crate) fn records(c: &Config, domain: &str, host: &str) -> Vec<Record> {
         }
     }
     if c.https_bind.is_some_and(|a| a.port() == 443) {
-        let digest = STANDARD.encode(Sha256::digest(pacc(c, host).as_bytes()));
+        let digest = STANDARD.encode(Sha256::digest(pacc(c, host, policy).as_bytes()));
         records.push(Record {
             kind: "TXT".into(),
             name: format!("_ua-auto-config.{domain}"),
@@ -170,7 +187,7 @@ async fn configuration(
     let (_, host) = discover(&s, &headers, "ua-auto-config.", None).await?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
-        pacc(&s.app.config, &host),
+        pacc(&s.app.config, &host, &s.app.server_policy().await?),
     )
         .into_response())
 }
@@ -186,6 +203,7 @@ async fn autoconfig(
 ) -> Result<Response, ApiError> {
     let (domain, host) = discover(&s, &headers, "autoconfig.", query.email.as_deref()).await?;
     let c = &s.app.config;
+    let policy = s.app.server_policy().await?;
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><clientConfig version="1.1"><emailProvider id="{domain}"><domain>{domain}</domain><displayName>{domain}</displayName><displayShortName>{domain}</displayShortName>"#
     );
@@ -197,7 +215,9 @@ async fn autoconfig(
         ("outgoing", "smtp", c.smtps_bind, "SSL"),
         ("outgoing", "smtp", c.submission_bind, "STARTTLS"),
     ] {
-        if let Some(addr) = addr {
+        if let Some(addr) = addr
+            && policy.allows(kind)
+        {
             xml += &format!(
                 r#"<{side}Server type="{kind}"><hostname>{host}</hostname><port>{}</port><socketType>{tls}</socketType><authentication>password-cleartext</authentication><username>%EMAILADDRESS%</username></{side}Server>"#,
                 addr.port()
@@ -213,18 +233,31 @@ async fn autoconfig(
 }
 async fn device(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     let c = &s.app.config;
+    let policy = s.app.effective_policy(actor.user.id).await?;
     let mut ports = json!({});
-    for (key, addr) in services(c) {
+    for (key, addr) in services(c).into_iter().chain([
+        ("jmap", c.https_bind),
+        ("webdav", c.https_bind),
+        ("imap", c.imap_bind),
+        ("pop3", c.pop3_bind),
+    ]) {
+        if !policy.allows(service_scope(key)) {
+            continue;
+        }
         if let Some(addr) = addr {
             ports[key] = json!(addr.port());
         }
     }
     Ok(Json(
-        json!({"email":actor.user.email,"hostname":s.app.settings().await?.hostname,"ports":ports,"retention":s.app.retention().await?}),
+        json!({"email":actor.user.email,"hostname":s.app.settings().await?.hostname,"ports":ports,"app_only":policy.app_only,"retention":s.app.retention().await?}),
     ))
 }
 async fn profile(State(s): State<HttpState>, actor: Actor) -> Result<Response, ApiError> {
     let c = &s.app.config;
+    let policy = s.app.effective_policy(actor.user.id).await?;
+    if !policy.allows("imap") || !policy.allows("smtp") {
+        return Err(CoreError::Forbidden.into());
+    }
     let imap = c.imaps_bind.ok_or(CoreError::NotFound)?.port();
     let smtp = c.smtps_bind.ok_or(CoreError::NotFound)?.port();
     let host = s.app.settings().await?.hostname;
@@ -279,15 +312,19 @@ async fn profile(State(s): State<HttpState>, actor: Actor) -> Result<Response, A
 fn discovery_uses_only_advertised_ports() {
     let mut c = Config::default();
     let host = "mail.example.org";
-    let p = pacc(&c, host);
-    let txt = records(&c, "example.org", host).pop().unwrap();
+    let policy = Policy {
+        protocols: crate::client_access::all(),
+        app_only: false,
+    };
+    let p = pacc(&c, host, &policy);
+    let txt = records(&c, "example.org", host, &policy).pop().unwrap();
     assert!(txt.content.ends_with(&STANDARD.encode(Sha256::digest(p))));
     c.pop3s_bind = None;
     c.smtps_bind = Some("127.0.0.1:2465".parse().unwrap());
-    assert!(!pacc(&c, host).contains("submit"));
-    assert!(!pacc(&c, host).contains("pop3"));
+    assert!(!pacc(&c, host, &policy).contains("submit"));
+    assert!(!pacc(&c, host, &policy).contains("pop3"));
     assert!(
-        records(&c, "example.org", host)
+        records(&c, "example.org", host, &policy)
             .iter()
             .any(|r| r.content == "0 1 2465 mail.example.org")
     );

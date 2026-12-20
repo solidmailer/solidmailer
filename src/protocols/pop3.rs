@@ -1,9 +1,5 @@
-use crate::{
-    auth::Principal,
-    core::App,
-    net::{Wire, sasl_plain},
-    tls::TlsManager,
-};
+use super::Sasl;
+use crate::{auth::Principal, core::App, net::Wire, tls::TlsManager};
 use anyhow::{Context, Result};
 use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
@@ -82,8 +78,10 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                 if account.is_none() && !wire.secure {
                     wire.write("STLS\r\n").await?;
                 }
-                if wire.auth_allowed(app.config.allow_insecure_auth_on_loopback) {
-                    wire.write("USER\r\nSASL PLAIN\r\n").await?;
+                if account.is_none()
+                    && wire.auth_allowed(app.config.allow_insecure_auth_on_loopback)
+                {
+                    wire.write("USER\r\nSASL PLAIN LOGIN\r\n").await?;
                 }
                 wire.write("IMPLEMENTATION solidMailer\r\n.\r\n").await?;
             }
@@ -110,25 +108,17 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                         wire.write("-ERR Send USER first\r\n").await?;
                         continue;
                     }
-                    Ok((username.clone(), argument.to_string()))
+                    Sasl::Credentials(username.clone(), argument.to_string())
                 } else {
-                    let (mechanism, initial) = argument.split_once(' ').unwrap_or((argument, ""));
-                    if !mechanism.eq_ignore_ascii_case("PLAIN") {
-                        wire.write("-ERR Unsupported authentication mechanism\r\n")
-                            .await?;
-                        continue;
-                    }
-                    let response = if initial.is_empty() {
-                        wire.write("+ \r\n").await?;
-                        wire.text_line(4096).await?
-                    } else {
-                        initial.to_string()
-                    };
-                    sasl_plain(&response)
+                    username.clear();
+                    let (mechanism, initial) = argument
+                        .split_once(' ')
+                        .map_or((argument, None), |(name, s)| (name, Some(s)));
+                    super::authenticate(&mut wire, mechanism, initial, "+").await?
                 };
                 let user = match credentials {
-                    Ok((name, password)) => match app
-                        .authenticate_session_from(&name, &password, wire.peer.ip())
+                    Sasl::Credentials(name, password) => match app
+                        .authenticate_session_from(&name, &password, wire.peer.ip(), "pop3")
                         .await
                     {
                         Ok(user) => user,
@@ -138,7 +128,20 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
                             continue;
                         }
                     },
-                    Err(_) => None,
+                    Sasl::Unsupported => {
+                        wire.write("-ERR Unsupported authentication mechanism\r\n")
+                            .await?;
+                        continue;
+                    }
+                    Sasl::Cancelled => {
+                        wire.write("-ERR Authentication cancelled\r\n").await?;
+                        continue;
+                    }
+                    Sasl::Invalid => {
+                        wire.write("-ERR Invalid authentication response\r\n")
+                            .await?;
+                        continue;
+                    }
                 };
                 let Some(principal) = user else {
                     failures += 1;

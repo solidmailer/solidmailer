@@ -564,7 +564,7 @@ async fn send_receive_and_webmail_are_bound_to_one_mailbox() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
     let f = Fixture::new().await;
-    f.admin().await;
+    let user = f.admin().await;
     let admin = f.console_token().await;
     let r = service(&f).await;
     configure(&r, &admin, json!([]), 60, Value::Null).await;
@@ -579,6 +579,7 @@ async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
         "users",
         "queue",
         "protocols",
+        "protocols/access",
         "webmail",
         "dns-identity",
         "integrations/cloudflare",
@@ -614,6 +615,30 @@ async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
         )
         .await;
     }
+    let policy = format!("/api/v1/admin/protocols/access?mailbox={}", user.id);
+    let params = json!({"app_only":true,"protocols":["imap","smtp"]});
+    call(&r, "PUT", &policy, &reader, params.clone(), 403).await;
+    call(&r, "PUT", &policy, &writer, params.clone(), 204).await;
+    assert_eq!(read(&r, &policy, &reader).await["policy"], params);
+    let (id, secret) = f
+        .app
+        .issue_app_password(user.id, "Calendar", vec!["caldav".into()], Some(30))
+        .await
+        .unwrap();
+    let (other, _) = f
+        .app
+        .create_app_password(user.id, "Unaffected")
+        .await
+        .unwrap();
+    let info = read(&r, &policy, &reader).await;
+    assert_eq!(info["credentials"].as_array().unwrap().len(), 2);
+    assert!(!info.to_string().contains(&secret));
+    let url = format!("/api/v1/admin/protocols/credentials/{}/{id}", user.id);
+    call(&r, "DELETE", &url, &reader, Value::Null, 403).await;
+    call(&r, "DELETE", &url, &writer, Value::Null, 204).await;
+    let remaining = f.app.app_passwords(user.id).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], json!(other));
     let routing = "/api/v1/admin/domains/example.test/routing";
     let input = json!({"plus_addressing":false,"catch_all":null});
     call(&r, "PUT", routing, &reader, input.clone(), 403).await;

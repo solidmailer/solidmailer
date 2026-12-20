@@ -336,3 +336,122 @@ mod tests {
         assert!(Search::parse(&tokenize("CHARSET unsupported ALL").unwrap()).is_err());
     }
 }
+
+// RFC 4731. RETURN () requests ALL. A newline cannot appear in the
+// correlator because the command reader validates tags before dispatch.
+pub(super) fn results(args: &[Arg]) -> Result<(Option<Vec<String>>, &[Arg])> {
+    if !args.first().is_some_and(|a| a.is("RETURN")) {
+        return Ok((None, args));
+    }
+    ensure!(
+        args.get(1).is_some_and(|a| a.is("(")),
+        "expected search result options"
+    );
+    let end = args
+        .iter()
+        .position(|a| a.is(")"))
+        .context("unterminated result options")?;
+    let mut list = Vec::new();
+    for arg in &args[2..end] {
+        let item = arg.text()?.to_ascii_uppercase();
+        ensure!(
+            matches!(item.as_str(), "MIN" | "MAX" | "COUNT" | "ALL"),
+            "unsupported result"
+        );
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+    if list.is_empty() {
+        list.push("ALL".into());
+    }
+    Ok((Some(list), &args[end + 1..]))
+}
+
+pub(super) fn response(
+    tag: &str,
+    uid: bool,
+    returns: Option<Vec<String>>,
+    found: &[(i64, i64)],
+    revision: Option<i64>,
+) -> String {
+    let Some(options) = returns else {
+        let mut line = "* SEARCH".to_owned();
+        for (number, _) in found {
+            line.push(' ');
+            line.push_str(&number.to_string());
+        }
+        if let Some(high) = revision.filter(|v| *v > 0) {
+            line += &format!(" (MODSEQ {high})");
+        }
+        line += "\r\n";
+        return line;
+    };
+    let mut line = format!(
+        "* ESEARCH (TAG {}){}",
+        super::syntax::quoted(tag),
+        if uid { " UID" } else { "" }
+    );
+    let mut highest = 0;
+    for item in options {
+        let value = match item.as_str() {
+            "COUNT" => {
+                highest = revision.unwrap_or(0);
+                found.len().to_string()
+            }
+            _ if found.is_empty() => continue,
+            "ALL" => {
+                highest = revision.unwrap_or(0);
+                super::sync::numbers(found.iter().map(|(n, _)| *n))
+            }
+            _ => {
+                let (n, v) = if item == "MIN" {
+                    found[0]
+                } else {
+                    found[found.len() - 1]
+                };
+                highest = highest.max(v);
+                n.to_string()
+            }
+        };
+        line += &format!(" {item} {value}");
+    }
+    if highest > 0 && revision.is_some() {
+        line += &format!(" MODSEQ {highest}");
+    }
+    line += "\r\n";
+    line
+}
+
+#[cfg(test)]
+mod extended_tests {
+    use super::*;
+    #[test]
+    fn result_selection() {
+        let ids = [(4, 3), (5, 30), (6, 2), (11, 5)];
+        for (options, expected) in [
+            ("MIN", "MIN 4 MODSEQ 3"),
+            ("MAX MIN", "MAX 11 MIN 4 MODSEQ 5"),
+            ("MIN COUNT", "MIN 4 COUNT 4 MODSEQ 30"),
+            ("", "ALL 4:6,11 MODSEQ 30"),
+        ] {
+            let args = super::super::syntax::tokenize(&format!("RETURN ({options}) ALL")).unwrap();
+            let (r, rest) = results(&args).unwrap();
+            assert!(rest[0].is("ALL"));
+            assert_eq!(
+                response("a1", true, r, &ids, Some(30)),
+                format!("* ESEARCH (TAG \"a1\") UID {expected}\r\n")
+            );
+        }
+        assert_eq!(
+            response(
+                "s",
+                false,
+                Some(vec!["ALL".into(), "COUNT".into()]),
+                &[],
+                None
+            ),
+            "* ESEARCH (TAG \"s\") COUNT 0\r\n"
+        );
+    }
+}

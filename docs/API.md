@@ -341,6 +341,7 @@ inventory endpoints above.
 | Reputation | `GET /reputation/{domain}`, `POST /reputation/{domain}/dkim/{action}`, `POST /reputation/{domain}/report` |
 | Spam | `GET/PUT /spam`, `GET /spam/reports`, `GET /quarantine`, `POST /quarantine/{id}` with `release` |
 | Outbound protection | `GET/PUT /guard`, `POST /guard/{mailbox-id}`, `GET /learning`, `DELETE /learning/{mailbox-id}` |
+| [Client access](#client-access) | `GET/PUT /protocols/access`, `DELETE /protocols/credentials/{mailbox}/{credential}` |
 | Diagnostics | `GET /diagnostics/{domain}`, `POST /diagnostics`, `POST /diagnostics/analyze` |
 | Migration wizard | `GET /migrations/sources`, `POST /migrations/discover`, `POST /migrations/sync` |
 | Traffic | `GET/PUT /traffic`, `GET /traffic/stats`, `PUT /traffic/limits` with `target`, `hourly` and `daily` |
@@ -357,6 +358,20 @@ Use GET on the domains endpoint to inspect the domain first.
 Browser login, recovery, account switching, two-factor enrollment, browser
 gate management, server administrator changes and API key management stay
 in the interactive panels. Installing updates remains a CLI operation.
+
+### Client access
+
+With an administrator key, `GET /api/v1/admin/protocols/access` returns the
+server `policy`. Append `?mailbox=UUID` to inspect a mailbox policy and
+its credential metadata. The response never includes passwords. For changes,
+use a write key and `PUT` to the same URL with the complete policy, for
+example `{"protocols":["imap","smtp"],"app_only":true}`. An empty protocol
+list blocks native clients. Omitting the mailbox changes the whole server.
+
+`DELETE /api/v1/admin/protocols/credentials/{mailbox}/{credential}` revokes a
+single app password. Both IDs are UUIDs. Use `all` as the last component
+to revoke every app password for that mailbox. Creation stays in webmail.
+See [client access](CLIENT-ACCESS.md) for defaults and scope definitions.
 
 ### Protection and migration
 

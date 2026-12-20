@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -222,12 +222,31 @@ impl App {
     }
 
     pub async fn create_app_password(&self, owner: Uuid, label: &str) -> Result<(Uuid, String)> {
+        self.issue_app_password(owner, label, crate::client_access::all(), None)
+            .await
+    }
+    pub async fn issue_app_password(
+        &self,
+        owner: Uuid,
+        label: &str,
+        protocols: Vec<String>,
+        days: Option<i32>,
+    ) -> Result<(Uuid, String)> {
+        crate::client_access::validate(&protocols, false)?;
         ensure!(
-            !label.trim().is_empty() && label.len() <= 128,
+            days.is_none_or(|v| (1..=3650).contains(&v)),
+            CoreError::Invalid("Expiry must be 1 to 3650 days".into())
+        );
+        ensure!(
+            !label.trim().is_empty() && label.len() <= 128 && !label.contains(char::is_control),
             CoreError::Invalid("a label of up to 128 bytes is required".into())
         );
         let mut tx = self.pool.begin().await?;
         crate::core::lock_owner(&mut tx, owner).await?;
+        sqlx::query("DELETE FROM app_passwords WHERE owner_id=$1 AND expires_at<=now()")
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app_passwords WHERE owner_id=$1")
             .bind(owner)
             .fetch_one(&mut *tx)
@@ -237,16 +256,31 @@ impl App {
             CoreError::Invalid("application credential limit reached".into())
         );
         let id = Uuid::new_v4();
-        let secret = format!("smapp_{id}_{}", auth::token());
-        let mut verifier = crate::credentials::nt_hash(&secret);
-        let encrypted = self.credential_key.seal(owner, id, &verifier)?;
-        verifier.fill(0);
-        sqlx::query("INSERT INTO app_passwords(id,owner_id,label,secret_hash,ntlm_verifier) VALUES($1,$2,$3,$4,$5)")
+        let unrestricted =
+            protocols.len() == crate::client_access::PROTOCOLS.len() && days.is_none();
+        let secret = if unrestricted {
+            format!("smapp_{id}_{}", auth::token())
+        } else {
+            // 38 ASCII characters fit clients with a short password field.
+            use rand::RngCore;
+            let mut randomness = [0u8; 20];
+            rand::rngs::OsRng.fill_bytes(&mut randomness);
+            format!("smapp_{}", data_encoding::BASE32_NOPAD.encode(&randomness))
+        };
+        let encrypted = if unrestricted {
+            let mut verifier = crate::credentials::nt_hash(&secret);
+            let value = self.credential_key.seal(owner, id, &verifier)?;
+            verifier.fill(0);
+            Some(value)
+        } else {
+            None
+        };
+        sqlx::query("INSERT INTO app_passwords(id,owner_id,label,secret_hash,ntlm_verifier,protocols,expires_at) VALUES($1,$2,$3,$4,$5,$6,now()+$7::int*interval '1 day')")
             .bind(id)
             .bind(owner)
             .bind(label)
             .bind(auth::digest(&secret))
-            .bind(encrypted)
+            .bind(encrypted).bind(protocols).bind(days)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
@@ -261,16 +295,15 @@ impl App {
     }
 
     pub async fn app_passwords(&self, owner: Uuid) -> Result<Vec<Value>> {
-        let rows=sqlx::query("SELECT id,label,created_at FROM app_passwords WHERE owner_id=$1 ORDER BY created_at DESC").bind(owner).fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(|row|json!({"id":row.get::<Uuid,_>("id"),"label":row.get::<String,_>("label"),"created_at":row.get::<chrono::DateTime<chrono::Utc>,_>("created_at")})).collect())
+        Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',id,'label',label,'created_at',created_at,'protocols',protocols,
+            'expires_at',expires_at,'last_used',last_used,'last_protocol',last_protocol)
+            FROM app_passwords WHERE owner_id=$1 ORDER BY created_at DESC").bind(owner).fetch_all(&self.pool).await?)
     }
 
     pub async fn remove_app_password(&self, owner: Uuid, id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM app_passwords WHERE owner_id=$1 AND id=$2")
-            .bind(owner)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query("WITH revoked AS (DELETE FROM app_passwords WHERE owner_id=$1 AND id=$2 RETURNING id)
+            INSERT INTO audit_log(actor_id,action,target) SELECT $1,'credential.revoked',id::text FROM revoked")
+            .bind(owner).bind(id).execute(&self.pool).await?;
         Ok(())
     }
 

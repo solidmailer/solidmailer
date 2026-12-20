@@ -1,6 +1,8 @@
+use super::Sasl;
 mod acl;
 mod fetch;
 mod index;
+mod list;
 mod search;
 mod sync;
 pub(crate) use index::grams;
@@ -10,12 +12,12 @@ use crate::{
     auth::Principal,
     core::{self, App, CoreError},
     model::Mailbox,
-    net::{Wire, sasl_plain},
+    net::Wire,
     tls::TlsManager,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use syntax::{Arg, quoted, text, utf7_decode, utf7_encode};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt},
@@ -117,7 +119,7 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
             }
             _ => {}
         }
-        let result = acl::run(&app, &mut wire, &mut session, &name, args).await;
+        let result = acl::run(&app, &mut wire, &mut session, tag, &name, args).await;
         match result {
             Ok(None) => break,
             Ok(Some(code)) => {
@@ -157,13 +159,13 @@ pub async fn connection(app: Arc<App>, tls: Arc<TlsManager>, mut wire: Wire) -> 
 
 fn capabilities(app: &App, wire: &Wire, authenticated: bool) -> String {
     let mut value =
-        "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ID LITERAL+ SASL-IR UNSELECT ENABLE CONDSTORE QRESYNC ACL RIGHTS=texk".to_string();
+        "IMAP4rev1 LIST-EXTENDED LIST-STATUS SPECIAL-USE CHILDREN STATUS=SIZE ESEARCH UIDPLUS MOVE IDLE NAMESPACE ID LITERAL+ SASL-IR UNSELECT ENABLE CONDSTORE QRESYNC ACL RIGHTS=texk".to_string();
     if !authenticated {
         if !wire.secure {
             value.push_str(" STARTTLS");
         }
         if wire.auth_allowed(app.config.allow_insecure_auth_on_loopback) {
-            value.push_str(" AUTH=PLAIN")
+            value.push_str(" AUTH=PLAIN AUTH=LOGIN")
         } else {
             value.push_str(" LOGINDISABLED")
         }
@@ -175,6 +177,7 @@ async fn execute(
     app: &Arc<App>,
     wire: &mut Wire,
     session: &mut Session,
+    tag: &str,
     name: &str,
     args: &[Arg],
 ) -> Result<Option<String>> {
@@ -220,20 +223,16 @@ async fn execute(
                     args.len() == 1 || args.len() == 2,
                     "invalid authentication arguments"
                 );
-                ensure!(
-                    text(args.first())?.eq_ignore_ascii_case("PLAIN"),
-                    "unsupported SASL mechanism"
-                );
-                let response = if args.len() == 2 {
-                    text(args.get(1))?.to_string()
-                } else {
-                    wire.write("+ \r\n").await?;
-                    wire.text_line(4096).await?
-                };
-                sasl_plain(&response)?
+                let initial = args.get(1).map(Arg::text).transpose()?;
+                match super::authenticate(wire, text(args.first())?, initial, "+").await? {
+                    Sasl::Credentials(name, secret) => (name, secret),
+                    Sasl::Cancelled => bail!("authentication cancelled"),
+                    Sasl::Unsupported => bail!("unsupported SASL mechanism"),
+                    Sasl::Invalid => bail!("invalid SASL response"),
+                }
             };
             let user = app
-                .authenticate_session_from(&username, &password, wire.peer.ip())
+                .authenticate_session_from(&username, &password, wire.peer.ip(), "imap")
                 .await?;
             if user.is_none() {
                 session.failures += 1;
@@ -278,63 +277,10 @@ async fn execute(
                 .await?;
         }
         "LIST" | "LSUB" => {
-            ensure!(args.len() == 2, "LIST requires reference and pattern");
-            let reference = utf7_decode(text(args.first())?)?;
-            let pattern = utf7_decode(text(args.get(1))?)?;
-            if pattern.is_empty() {
-                wire.write(format!("* {name} (\\Noselect) \"/\" \"\"\r\n"))
-                    .await?;
-            } else {
-                let pattern = if pattern.starts_with('/') {
-                    pattern.trim_start_matches('/').to_string()
-                } else {
-                    format!("{reference}{pattern}")
-                };
-                let boxes = acl::list(app, &principal.user).await?;
-                let mut entries: HashMap<String, Option<&Mailbox>> = HashMap::new();
-                for mailbox in &boxes {
-                    if name == "LSUB" && !mailbox.subscribed {
-                        continue;
-                    }
-                    entries.insert(mailbox.name.clone(), Some(mailbox));
-                    let mut parent = mailbox.name.as_str();
-                    while let Some((head, _)) = parent.rsplit_once('/') {
-                        entries.entry(head.to_string()).or_insert(None);
-                        parent = head;
-                    }
-                }
-                let mut keys: Vec<_> = entries.keys().collect();
-                keys.sort();
-                for key in keys {
-                    if !syntax::list_match(&pattern, key) {
-                        continue;
-                    }
-                    let mut flags = Vec::new();
-                    if let Some(mailbox) = entries[key] {
-                        if let Some(role) = &mailbox.role {
-                            if let Some(flag) = special_use(role) {
-                                flags.push(flag);
-                            }
-                        }
-                    } else {
-                        flags.push("\\Noselect");
-                    }
-                    flags.push(
-                        if entries
-                            .keys()
-                            .any(|other| other.starts_with(&format!("{key}/")))
-                        {
-                            "\\HasChildren"
-                        } else {
-                            "\\HasNoChildren"
-                        },
-                    );
-                    wire.write(format!(
-                        "* {name} ({}) \"/\" {}\r\n",
-                        flags.join(" "),
-                        quoted(&utf7_encode(key))
-                    ))
-                    .await?;
+            if list::run(app, wire, &principal.user, name, args).await? {
+                session.condstore = true;
+                if let Some(selected) = session.selected.as_mut() {
+                    selected.condstore = true;
                 }
             }
         }
@@ -440,44 +386,25 @@ async fn execute(
             let mailbox = app
                 .mailbox_named(owner, &decode_name(args.first())?)
                 .await?;
-            let mut values = Vec::new();
-            for arg in &args[2..args.len() - 1] {
-                let attribute = arg.text()?.to_ascii_uppercase();
-                let value =
-                    match attribute.as_str() {
-                        "MESSAGES" => mailbox.total,
-                        "UNSEEN" => mailbox.unread,
-                        "UIDNEXT" => mailbox.uid_next,
-                        "HIGHESTMODSEQ" => {
-                            session.condstore = true;
-                            if let Some(s) = session.selected.as_mut() {
-                                s.condstore = true;
-                            }
-                            sqlx::query_scalar("SELECT highest FROM imap_state WHERE id=$1")
-                                .bind(mailbox.id)
-                                .fetch_one(&app.pool)
-                                .await?
-                        }
-                        "UIDVALIDITY" => mailbox.uid_validity,
-                        "RECENT" => sqlx::query_scalar(
-                            "SELECT count(*) FROM mailbox_messages WHERE mailbox_id=$1 AND recent",
-                        )
-                        .bind(mailbox.id)
-                        .fetch_one(&app.pool)
-                        .await?,
-                        _ => bail!("unsupported status attribute"),
-                    };
-                values.push(format!("{attribute} {value}"));
+            let attrs = list::attributes(&args[2..args.len() - 1])?;
+            if attrs.iter().any(|a| a == "HIGHESTMODSEQ") {
+                session.condstore = true;
+                if let Some(selected) = session.selected.as_mut() {
+                    selected.condstore = true;
+                }
             }
-            wire.write(format!(
-                "* STATUS {} ({})\r\n",
-                quoted(&utf7_encode(&if grant.delegated() {
-                    format!("Shared/{}/{}", grant.email, mailbox.name)
-                } else {
-                    mailbox.name
-                })),
-                values.join(" ")
-            ))
+            let extras = list::extra(app, &attrs, &[mailbox.id]).await?;
+            let path = if grant.delegated() {
+                format!("Shared/{}/{}", grant.email, mailbox.name)
+            } else {
+                mailbox.name.clone()
+            };
+            wire.write(list::status(
+                &quoted(&utf7_encode(&path)),
+                &mailbox,
+                &attrs,
+                &extras,
+            )?)
             .await?;
         }
         "APPEND" => {
@@ -558,6 +485,7 @@ async fn execute(
                 "FETCH" => fetch_messages(app, wire, owner, selected, args, uid).await?,
                 "STORE" => return Ok(Some(store(app, wire, owner, selected, args, uid).await?)),
                 "SEARCH" => {
+                    let (returns, args) = search::results(args)?;
                     let expression = search::Search::parse(args)?;
                     let mut found = Vec::new();
                     let mut batch = index::Batch::default();
@@ -593,23 +521,18 @@ async fn execute(
                             raw.as_deref(),
                         )? {
                             max_modseq = max_modseq.max(record.revision);
-                            found.push(if uid {
-                                record.uid.to_string()
-                            } else {
-                                (index + 1).to_string()
-                            });
+                            found.push((
+                                if uid { record.uid } else { (index + 1) as i64 },
+                                record.revision,
+                            ));
                         }
                     }
-                    if want_modseq && max_modseq > 0 {
-                        found.push(format!("(MODSEQ {max_modseq})"));
-                    }
-                    wire.write(format!(
-                        "* SEARCH{}\r\n",
-                        if found.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" {}", found.join(" "))
-                        }
+                    wire.write(search::response(
+                        tag,
+                        uid,
+                        returns,
+                        &found,
+                        want_modseq.then_some(max_modseq),
                     ))
                     .await?;
                 }

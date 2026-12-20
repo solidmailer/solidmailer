@@ -3,6 +3,7 @@ use axum::http::header;
 
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
+        .route("/api/mail/client-access", get(client_access))
         .route("/api/mail/devices", get(devices))
         .route("/api/mail/devices/{device}", delete(revoke))
         .route("/api/mail/factor/{action}", post(factor))
@@ -12,6 +13,10 @@ pub(super) fn routes() -> Router<HttpState> {
 }
 fn session(actor: &Actor) -> Result<&str, CoreError> {
     actor.session.as_deref().ok_or(CoreError::Unauthorized)
+}
+async fn client_access(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    session(&actor)?;
+    Ok(Json(json!(s.app.effective_policy(actor.user.id).await?)))
 }
 async fn devices(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     Ok(Json(s.app.devices(&actor.user, session(&actor)?).await?))

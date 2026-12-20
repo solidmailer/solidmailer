@@ -8,6 +8,7 @@ export async function serverTools(page, artifacts) {
   const nav = page.getByRole('navigation', { name: 'Administration' });
   for (const [section, title] of [
     ['Monitoring', 'Server health'],
+    ['Protocols', 'Client access'],
     ['Backups', 'Backup history'],
     ['Migrations', 'Migrations'],
     ['Diagnostics', 'Diagnostics'],
@@ -25,6 +26,14 @@ export async function serverTools(page, artifacts) {
     await link(nav, section).click();
     await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
     await expect(page.locator('.section-content').getByRole('alert')).toHaveCount(0);
+    if (section === 'Protocols') {
+      await expect(field(page, 'IMAP')).toBeChecked();
+      await expect(field(page, 'Require app passwords')).not.toBeChecked();
+      await field(page, 'Apply to').selectOption({ label: 'admin@example.test' });
+      await expect(field(page, 'CalDAV')).toBeChecked();
+      await button(page, 'Save client access').click();
+      await expect(page.getByText('Client access saved.')).toBeVisible();
+    }
     if (section === 'Spam') {
       await expect(page.getByRole('heading', { name: 'Outbound protection' })).toBeVisible();
       await page.getByText('Sending limits and learning', { exact: true }).click();
@@ -122,6 +131,19 @@ export async function personalTools(page, fixture, artifacts) {
   await link(page, 'Account settings').click();
   await field(page, 'Theme').selectOption('dark');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await button(page, 'Create app password').click();
+  await field(dlg, 'Client name').fill('Browser fixture');
+  await expect(field(dlg, 'IMAP')).toBeChecked();
+  await expect(field(dlg, 'SMTP')).toBeChecked();
+  await expect(field(dlg, 'POP3')).not.toBeChecked();
+  await field(dlg, 'Expires').selectOption('30');
+  await button(dlg, 'Create app password').click();
+  await expect(field(dlg, 'App password')).toHaveValue(/^smapp_[A-Z2-7]{32}$/);
+  await button(dlg, 'Done').click();
+  await expect(page.getByText('IMAP · SMTP', { exact: true })).toBeVisible();
+  page.once('dialog', (dialog) => dialog.accept());
+  await button(page.locator('.credential-list'), 'Revoke').click();
+  await expect(page.getByText('Browser fixture')).toHaveCount(0);
   await button(page, 'Filters & vacation').click();
   await field(page, 'Contains').fill('mailing-list.test');
   await field(page, 'Action').selectOption('Archive');

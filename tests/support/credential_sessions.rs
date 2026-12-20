@@ -391,3 +391,386 @@ async fn revoked_credentials_close_existing_mail_sessions_without_committing_pop
     fixture.close().await;
     assert!(violations.is_empty(), "{}", violations.join("; "));
 }
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server and actual TLS sessions"]
+async fn scoped_app_passwords_and_protocol_controls_on_live_clients() {
+    use solidmailer::client_access::{Policy, all};
+    let f = Fixture::new().await;
+    let user = f.admin().await;
+    let admin = f.operator().await;
+    let app = f.app.clone();
+    let tls = TlsManager::open(&app.config).await.unwrap();
+    let pem = std::fs::read(app.config.tls_certificate()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let servers = Servers::start(app.clone(), tls).await;
+    let (id, secret) = app
+        .issue_app_password(
+            user.id,
+            "Laptop",
+            vec!["imap".into(), "smtp".into()],
+            Some(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret.len(), 38);
+    let auth = STANDARD.encode(format!("\0{}\0{secret}", user.email));
+    let login = STANDARD.encode(&user.email);
+    let password = STANDARD.encode(&secret);
+    let mut imap = Client::connect(servers.ports[0], &connector).await;
+    let greeting = imap.line().await.unwrap();
+    for name in [
+        "AUTH=LOGIN",
+        "SPECIAL-USE",
+        "LIST-STATUS",
+        "ESEARCH",
+        "STATUS=SIZE",
+    ] {
+        assert!(greeting.contains(name));
+    }
+    imap.send("x AUTHENTICATE LOGIN\r\n").await;
+    assert!(imap.line().await.unwrap().starts_with("+ "));
+    imap.send("*\r\n").await;
+    assert!(imap.line().await.unwrap().starts_with("x BAD"));
+    imap.send(&format!("a AUTHENTICATE LOGIN {login}\r\n"))
+        .await;
+    assert!(imap.line().await.unwrap().starts_with("+ "));
+    imap.send(&format!("{password}\r\n")).await;
+    assert!(imap.line().await.unwrap().starts_with("a OK"));
+    let mut smtp = Client::connect(servers.ports[1], &connector).await;
+    smtp.line().await.unwrap();
+    let ehlo = smtp.smtp("EHLO client.test").await;
+    assert!(ehlo.iter().any(|l| l.contains("AUTH PLAIN LOGIN")));
+    assert!(smtp.smtp("AUTH LOGIN").await[0].starts_with("334 "));
+    assert!(smtp.smtp("*").await[0].starts_with("501 "));
+    assert!(smtp.smtp(&format!("AUTH PLAIN {auth}")).await[0].starts_with("235 "));
+    let mut pop = Client::connect(servers.ports[2], &connector).await;
+    pop.line().await.unwrap();
+    assert!(
+        pop.pop(&format!("AUTH PLAIN {auth}"))
+            .await
+            .unwrap()
+            .starts_with("-ERR")
+    );
+    assert!(pop.pop("AUTH LOGIN").await.unwrap().starts_with("+ "));
+    assert!(pop.pop("*").await.unwrap().starts_with("-ERR"));
+    let (_, pop_secret) = app
+        .issue_app_password(user.id, "Archive", vec!["pop3".into()], None)
+        .await
+        .unwrap();
+    assert!(
+        pop.pop(&format!("AUTH LOGIN {login}"))
+            .await
+            .unwrap()
+            .starts_with("+ ")
+    );
+    assert!(
+        pop.pop(&STANDARD.encode(&pop_secret))
+            .await
+            .unwrap()
+            .starts_with("+OK")
+    );
+    let state = app.client_access(&admin, Some(user.id)).await.unwrap();
+    assert!(!state.to_string().contains(&secret));
+    assert!(
+        state["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["last_used"].is_string())
+    );
+    assert!(
+        app.set_client_access(
+            &user,
+            None,
+            Policy {
+                protocols: vec![],
+                app_only: true
+            }
+        )
+        .await
+        .is_err()
+    );
+    let mut protocols = all();
+    protocols.retain(|p| p != "smtp");
+    app.set_client_access(
+        &admin,
+        Some(user.id),
+        Policy {
+            protocols,
+            app_only: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(smtp.smtp("NOOP").await[0].starts_with("421 "));
+    assert!(
+        imap.imap("s", "NOOP")
+            .await
+            .last()
+            .unwrap()
+            .starts_with("s OK")
+    );
+    sqlx::query("UPDATE app_passwords SET expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert!(imap_closed(&imap.imap("t", "NOOP").await));
+    let mut retry = Client::connect(servers.ports[0], &connector).await;
+    retry.line().await.unwrap();
+    assert!(
+        retry
+            .imap("x", &format!("AUTHENTICATE PLAIN {auth}"))
+            .await
+            .last()
+            .unwrap()
+            .starts_with("x NO")
+    );
+    let mut protocols = all();
+    protocols.retain(|p| p != "pop3");
+    app.set_client_access(
+        &admin,
+        None,
+        Policy {
+            protocols,
+            app_only: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(pop.pop("STAT").await.unwrap().starts_with("-ERR"));
+    let basic = STANDARD.encode(format!("\0{}\0correct admin test password", user.email));
+    assert!(
+        retry
+            .imap("b", &format!("AUTHENTICATE PLAIN {basic}"))
+            .await
+            .last()
+            .unwrap()
+            .starts_with("b NO")
+    );
+    let (_, other) = app
+        .create_app_password(user.id, "Existing all-protocol client")
+        .await
+        .unwrap();
+    let token = STANDARD.encode(format!("\0{}\0{other}", user.email));
+    assert!(
+        retry
+            .imap("r", &format!("AUTHENTICATE PLAIN {token}"))
+            .await
+            .last()
+            .unwrap()
+            .starts_with("r OK")
+    );
+    app.revoke_client_credentials(&admin, user.id, None)
+        .await
+        .unwrap();
+    assert!(imap_closed(&retry.imap("z", "NOOP").await));
+    servers.close().await;
+    drop(app);
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn scoped_app_passwords_separate_jmap_dav_and_browser_access() {
+    use super::http_request;
+    use axum::{body::Body, http::Request};
+    use serde_json::json;
+    use tower::ServiceExt;
+    let f = Fixture::new().await;
+    let user = f.admin().await;
+    let token = f.app.create_session(user.id).await.unwrap();
+    let admin = f.console_token().await;
+    let tls = TlsManager::open(&f.app.config).await.unwrap();
+    let router = solidmailer::http::router(solidmailer::http::HttpState {
+        app: f.app.clone(),
+        tls,
+    });
+    let path = "/api/admin/protocols/access";
+    assert_eq!(
+        http_request(&router, "GET", path, Some(&token), None, json!(null), true)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        http_request(&router, "GET", path, Some(&admin), None, json!(null), true)
+            .await
+            .0,
+        200
+    );
+    for input in [
+        json!({"protocols":[]}),
+        json!({"protocols":["admin"]}),
+        json!({"protocols":["smtp","smtp"]}),
+        json!({"days":0}),
+        json!({"days":3651}),
+    ] {
+        let mut input = input;
+        input["label"] = json!("Invalid");
+        assert_eq!(
+            http_request(
+                &router,
+                "POST",
+                "/api/credentials",
+                Some(&token),
+                None,
+                input,
+                true
+            )
+            .await
+            .0,
+            400
+        );
+    }
+    let issue = |name: &'static str| {
+        let router = router.clone();
+        let token = token.clone();
+        let email = user.email.clone();
+        async move {
+            let (status, _, data) = http_request(
+                &router,
+                "POST",
+                "/api/credentials",
+                Some(&token),
+                None,
+                json!({"label":name,"protocols":[name],"days":90}),
+                true,
+            )
+            .await;
+            assert_eq!(status, 200);
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{email}:{}", data["password"].as_str().unwrap()))
+            )
+        }
+    };
+    let jmap = issue("jmap").await;
+    let root = format!("/dav/{}", user.id);
+    let request = |auth: &str, method: &str, url: &str, destination: Option<&str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(url)
+            .header("host", "mail.example.test")
+            .header("authorization", auth)
+            .header("depth", "1");
+        if let Some(target) = destination {
+            request = request.header("destination", target);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(solidmailer::http::Transport {
+                peer: "127.0.0.1:12345".parse().unwrap(),
+                secure: true,
+                channel_binding: None,
+            });
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    assert_eq!(
+        request(&jmap, "GET", "/.well-known/jmap", None).await.0,
+        200
+    );
+    assert_eq!(request(&jmap, "PROPFIND", "/dav/", None).await.0, 401);
+    assert!(!matches!(
+        request(&jmap, "GET", "/api/credentials", None).await.0,
+        200
+    ));
+    for (name, enabled) in [
+        ("caldav", "calendars"),
+        ("carddav", "addressbooks"),
+        ("webdav", "files"),
+    ] {
+        let key = issue(name).await;
+        assert_eq!(request(&key, "GET", "/jmap/session", None).await.0, 401);
+        let (status, body) = request(&key, "PROPFIND", "/dav/", None).await;
+        assert_eq!(status, 207);
+        for folder in ["calendars", "addressbooks", "files"] {
+            let location = format!("{root}/{folder}/");
+            assert_eq!(
+                body.contains(&location),
+                folder == enabled,
+                "{name} / {folder}"
+            );
+            let status = request(&key, "PROPFIND", &location, None).await.0;
+            assert_eq!(status, if folder == enabled { 207 } else { 403 });
+            if folder != enabled {
+                assert_eq!(
+                    request(
+                        &key,
+                        "COPY",
+                        &format!("{root}/{enabled}/"),
+                        Some(&format!("{location}copy"))
+                    )
+                    .await
+                    .0,
+                    403
+                );
+            }
+        }
+    }
+    let target = format!("{path}?mailbox={}", user.id);
+    assert_eq!(
+        http_request(
+            &router,
+            "PUT",
+            &target,
+            Some(&admin),
+            None,
+            json!({"protocols":["imap"],"app_only":true}),
+            true
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(request(&jmap, "GET", "/jmap/session", None).await.0, 401);
+    assert_eq!(
+        http_request(
+            &router,
+            "GET",
+            "/jmap/session",
+            Some(&token),
+            None,
+            json!(null),
+            true
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        http_request(
+            &router,
+            "DELETE",
+            &format!("/api/admin/protocols/credentials/{}/all", user.id),
+            Some(&admin),
+            None,
+            json!(null),
+            true
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(f.app.app_passwords(user.id).await.unwrap().is_empty());
+    drop(router);
+    f.close().await;
+}

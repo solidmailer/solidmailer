@@ -190,6 +190,8 @@ address continues to work.
 **Administration → Protocols** reads this installation's listener configuration
 and displays enabled protocols, actual ports, TLS modes, discovery URLs and
 client setup guidance. Use your full email address as the client username and
-generate an application password from your profile. The page reports configured
-listeners; it does not claim that a provider firewall permits external access.
+create an app password in webmail. Use **Client access** to restrict protocols,
+require app passwords or revoke a lost device for a mailbox. See
+[client controls](CLIENT-ACCESS.md) for examples. Check the provider firewall
+separately for external reachability.
 Exchange compatibility remains disabled in the default build.

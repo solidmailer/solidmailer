@@ -167,7 +167,9 @@ saved mailbox sessions. Sign in to administration separately.
 Under **Devices & two-factor authentication**, confirm your password, scan
 the QR code with an authenticator and verify a six-digit code. Mailbox
 two-factor authentication is optional and separate from administration and
-the browser password. Create app passwords for native clients when it is on.
+the browser password. Open **App passwords** to create a credential for each device. Choose its
+protocols and expiry. App passwords are required when two-factor authentication
+is on or an administrator requires them. See [client access](CLIENT-ACCESS.md).
 Review recent sign-ins and revoke devices here. An operator can remove a lost
 mailbox factor with `sudo solidmailer user reset-totp alex@example.com`.
 

@@ -2,14 +2,15 @@ import { Teams, Devices } from './teams';
 import { Personal } from './personal';
 import { clean } from './rich-editor';
 import { useState } from 'react';
-import { api, bytes, checkSet, date, jmap } from './api';
+import { api, bytes, checkSet, jmap } from './api';
 import type { Get, Identity, SetResult, User } from './api';
 import { ActionForm, Field, Icon, Loading, Modal, Notice, text, useLoad } from './ui';
-interface Credential {
-  id: string;
-  label: string;
-  created_at: string;
-}
+import {
+  ProtocolChoices,
+  CredentialInfo,
+  type Credential,
+  type ClientPolicy,
+} from './client-access';
 export function AccountSettings({
   user,
   notify,
@@ -29,6 +30,7 @@ export function AccountSettings({
   const data = useLoad(
     async () => ({
       credentials: await api<Credential[]>('/api/credentials'),
+      policy: await api<ClientPolicy>('/api/mail/client-access'),
       identities: (await jmap<Get<Identity>>(user.id, 'Identity/get')).list,
     }),
     [user.id, epoch],
@@ -52,7 +54,7 @@ export function AccountSettings({
         <section className="card">
           <h2>Change password</h2>
           <p className="muted">
-            Changing your password signs out all devices and revokes app credentials.
+            Changing your password signs out all devices and revokes app passwords.
           </p>
           <ActionForm
             action={async (form) => {
@@ -96,32 +98,33 @@ export function AccountSettings({
         <section className="card">
           <div className="card-heading">
             <Icon name="lock" />
-            <h2>App credentials</h2>
+            <h2>App passwords</h2>
           </div>
-          <p className="muted">Give each mail client its own revocable credential.</p>
+          <p className="muted">
+            {data.data?.policy.app_only
+              ? 'Use an app password for each client.'
+              : 'Use a separate password for each device.'}
+          </p>
           {data.loading ? (
             <Loading />
           ) : (
             <div className="credential-list">
               {data.data?.credentials.map((item) => (
                 <div key={item.id}>
-                  <span>
-                    <strong>{item.label}</strong>
-                    <small>Created {date(item.created_at)}</small>
-                  </span>
+                  <CredentialInfo item={item} />
                   <button
                     className="text-button danger-text"
                     onClick={async () => {
                       if (
                         !window.confirm(
-                          `Revoke “${item.label}”? That client will need a new credential.`,
+                          `Revoke “${item.label}”? That client will need a new app password.`,
                         )
                       )
                         return;
                       try {
                         await api(`/api/credentials/${item.id}`, 'DELETE');
                         setEpoch(epoch + 1);
-                        notify('Credential revoked.');
+                        notify('App password revoked.');
                       } catch (reason) {
                         notify(
                           reason instanceof Error
@@ -136,12 +139,19 @@ export function AccountSettings({
                   </button>
                 </div>
               ))}
-              {!data.data?.credentials.length && <p className="muted">No app credentials yet.</p>}
+              {!data.data?.credentials.length && <p className="muted">No app passwords yet.</p>}
             </div>
           )}
-          <button className="button" onClick={() => setAdding(true)}>
+          {data.data?.policy.protocols.length === 0 && (
+            <p className="muted">Client access is disabled.</p>
+          )}
+          <button
+            className="button"
+            disabled={!data.data?.policy.protocols.length}
+            onClick={() => setAdding(true)}
+          >
             <Icon name="plus" size={17} />
-            Create credential
+            Create app password
           </button>
         </section>
       </div>
@@ -243,11 +253,15 @@ export function AccountSettings({
         )}
       </section>
       {adding && (
-        <Modal title="Create app credential" close={() => setAdding(false)}>
+        <Modal title="Create app password" close={() => setAdding(false)}>
           <ActionForm
-            submit="Create credential"
+            submit="Create app password"
             action={async (form) => {
+              const protocols = form.getAll('protocol');
+              if (!protocols.length) throw new Error('Choose at least one protocol.');
               const result = await api<{ password: string }>('/api/credentials', 'POST', {
+                protocols,
+                days: Number(form.get('days')) || null,
                 label: text(form, 'label'),
               });
               setSecret(result.password);
@@ -266,16 +280,26 @@ export function AccountSettings({
                 autoFocus
               />
             </Field>
+            <ProtocolChoices selected={['imap', 'smtp']} available={data.data?.policy.protocols} />
+            <Field label="Expires">
+              <select name="days" defaultValue="0">
+                <option value="0">Never</option>
+                <option value="7">After 7 days</option>
+                <option value="30">After 30 days</option>
+                <option value="90">After 90 days</option>
+                <option value="365">After 1 year</option>
+              </select>
+            </Field>
           </ActionForm>
         </Modal>
       )}
       {secret && (
-        <Modal title="Your new app credential" close={() => setSecret('')}>
-          <Notice>Copy this credential now. It will only be shown once.</Notice>
+        <Modal title="Your new app password" close={() => setSecret('')}>
+          <Notice>Copy this password now. It will only be shown once.</Notice>
           <Field label="Username">
             <input readOnly value={user.email} />
           </Field>
-          <Field label="App credential">
+          <Field label="App password">
             <textarea readOnly value={secret} rows={3} spellCheck={false} autoComplete="off" />
           </Field>
           <div className="form-actions">
@@ -284,13 +308,13 @@ export function AccountSettings({
               onClick={async () => {
                 try {
                   await navigator.clipboard.writeText(secret);
-                  notify('Credential copied.');
+                  notify('App password copied.');
                 } catch {
-                  notify('Select the credential text to copy it.', true);
+                  notify('Select the password text to copy it.', true);
                 }
               }}
             >
-              Copy credential
+              Copy password
             </button>
             <button className="button" onClick={() => setSecret('')}>
               Done

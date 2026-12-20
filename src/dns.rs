@@ -240,6 +240,7 @@ impl App {
             &self.config,
             &domain,
             &hostname,
+            &self.server_policy().await?,
         ));
         let mut names = vec![
             hostname.clone(),

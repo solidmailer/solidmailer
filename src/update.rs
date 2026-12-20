@@ -503,6 +503,14 @@ pub async fn rollback(config: &Config) -> Result<()> {
                 .fetch_one(&mut connection).await?;
             ensure!(!held,"Resolve outbound holds in Admin → Spam and wait for cancellations before rolling back");
         }
+        if Version::parse(previous)? < Version::new(0,2,8) {
+            let mut connection=crate::db::maintenance(config).await?;
+            let restricted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM client_policy WHERE app_only OR cardinality(protocols)<7)
+                OR EXISTS(SELECT FROM users WHERE client_app_only OR cardinality(client_protocols)<7)
+                OR EXISTS(SELECT FROM app_passwords WHERE expires_at IS NOT NULL OR cardinality(protocols)<7)")
+                .fetch_one(&mut connection).await?;
+            ensure!(!restricted,"Remove scoped or expiring app credentials and restore default client policies before rolling back to a release without these controls");
+        }
         activate(root, previous)?;
         service.run("start").await?;
         healthy(config, previous).await

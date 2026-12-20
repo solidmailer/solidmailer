@@ -52,7 +52,7 @@ async fn handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let result = execute(&state.app, &actor.user, &method, &uri, &headers, &body).await;
+    let result = execute(&state.app, &actor, &method, &uri, &headers, &body).await;
     let mut response = match result {
         Ok(response) => response,
         Err(error) => failure(error),
@@ -243,15 +243,30 @@ fn depth(headers: &HeaderMap, default: &str) -> Result<String> {
         .to_ascii_lowercase())
 }
 
+fn allowed(actor: &Actor, path: &str) -> bool {
+    let scope = match path.split('/').next().unwrap_or("") {
+        "calendars" => "caldav",
+        "addressbooks" => "carddav",
+        _ => "webdav",
+    };
+    actor
+        .principal
+        .as_ref()
+        .is_none_or(|p| p.permissions.iter().any(|s| s == scope))
+}
 async fn execute(
     app: &App,
-    user: &User,
+    actor: &Actor,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response> {
+    let user = &actor.user;
     let location = location(user, uri.path())?;
+    if let Location::Resource(ref path) = location {
+        ensure!(allowed(actor, path), CoreError::Forbidden);
+    }
     if method == Method::OPTIONS {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -279,6 +294,9 @@ async fn execute(
                     None,
                 ));
                 for node in nodes {
+                    if !allowed(actor, &node.path) {
+                        continue;
+                    }
                     responses.push_str(&props::response(
                         user,
                         Target::Resource(&node),
@@ -622,6 +640,7 @@ async fn execute(
                 .context("Destination is required")?
                 .to_str()?;
             let target = resource_path(user, headers, destination)?;
+            ensure!(allowed(actor, &target), CoreError::Forbidden);
             let depth = depth(headers, "infinity")?;
             ensure!(
                 matches!(depth.as_str(), "0" | "infinity")

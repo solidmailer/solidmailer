@@ -241,7 +241,7 @@ impl App {
         peer: std::net::IpAddr,
     ) -> Result<Option<User>> {
         Ok(self
-            .authenticate_session_from(address, password, peer)
+            .authenticate_session_from(address, password, peer, "")
             .await?
             .map(|principal| principal.user))
     }
@@ -250,13 +250,31 @@ impl App {
         address: &str,
         password: &str,
         peer: std::net::IpAddr,
+        protocol: &'static str,
     ) -> Result<Option<auth::Principal>> {
         ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
-        let result = match self.authenticate_inner(address, password).await? {
-            Some(principal) if principal.valid(&self.pool).await? => Some(principal),
-            _ => None,
+        let principal = self.authenticate_inner(address, password, protocol).await?;
+        self.finish_client_auth(principal, peer, protocol).await
+    }
+    pub(crate) async fn finish_client_auth(
+        &self,
+        principal: Option<auth::Principal>,
+        peer: std::net::IpAddr,
+        protocol: &'static str,
+    ) -> Result<Option<auth::Principal>> {
+        let result = if let Some(mut p) = principal
+            && let Some(scopes) = p.permissions(&self.pool).await?
+        {
+            p.permissions = scopes;
+            Some(p)
+        } else {
+            None
         };
-        if result.is_none() {
+        if let Some(ref p) = result {
+            if !protocol.is_empty() {
+                self.note_client_usage(p).await?;
+            }
+        } else {
             self.auth_rate.failed(peer);
         }
         self.logging.record(
@@ -267,7 +285,7 @@ impl App {
             } else {
                 "Credential rejected"
             },
-            serde_json::json!({"peer":peer.to_string()}),
+            serde_json::json!({"peer":peer.to_string(),"protocol":protocol}),
         );
         Ok(result)
     }
@@ -275,55 +293,32 @@ impl App {
         &self,
         address: &str,
         password: &str,
+        protocol: &'static str,
     ) -> Result<Option<auth::Principal>> {
         if address.len() > 254 || password.len() > 1024 {
             return Ok(None);
         }
         let normalized = address.trim().to_ascii_lowercase();
+        if password.starts_with("smapp_") {
+            // Look up only the fingerprint. This accepts compact passwords and the
+            // original UUID-bearing format without keeping raw secrets in the database.
+            let credential:Option<(Uuid,Uuid,String)>=sqlx::query_as(
+                "SELECT u.id,a.id,a.secret_hash FROM app_passwords a JOIN users u ON u.id=a.owner_id
+                 WHERE u.email=$1 AND u.active AND a.secret_hash=$2")
+                .bind(&normalized).bind(auth::digest(password)).fetch_optional(&self.pool).await?;
+            if let Some((owner, id, hash)) = credential
+                && auth::verify_token(password, &hash)
+            {
+                return Ok(db::user(&self.pool, owner).await?.map(|user| {
+                    auth::Principal::new(user, protocol, auth::Credential::Application(id), &hash)
+                }));
+            }
+            return Ok(None);
+        }
         let row = sqlx::query("SELECT id, password_hash, active FROM users WHERE email = $1")
             .bind(&normalized)
             .fetch_optional(&self.pool)
             .await?;
-        if password.starts_with("smapp_") {
-            let credential = password
-                .strip_prefix("smapp_")
-                .and_then(|value| value.split_once('_'))
-                .and_then(|(id, secret)| {
-                    if secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        Uuid::parse_str(id).ok()
-                    } else {
-                        None
-                    }
-                });
-            let owner = row
-                .as_ref()
-                .filter(|row| row.get::<bool, _>("active"))
-                .map(|row| row.get::<Uuid, _>("id"));
-            let hash = if let (Some(credential), Some(owner)) = (credential, owner) {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT secret_hash FROM app_passwords WHERE id=$1 AND owner_id=$2",
-                )
-                .bind(credential)
-                .bind(owner)
-                .fetch_optional(&self.pool)
-                .await?
-            } else {
-                None
-            };
-            let verified = auth::verify_token(
-                password,
-                hash.as_deref()
-                    .unwrap_or(&auth::digest(&self.dummy_password)),
-            );
-            if verified {
-                if let (Some(owner), Some(credential), Some(hash)) = (owner, credential, hash) {
-                    return Ok(db::user(&self.pool, owner)
-                        .await?
-                        .map(|user| auth::Principal::application(user, credential, &hash)));
-                }
-            }
-            return Ok(None);
-        }
         let _slot = self
             .auth_slots
             .try_acquire()
@@ -341,9 +336,9 @@ impl App {
             return Ok(None);
         }
         if verified {
-            return Ok(db::user(&self.pool, id)
-                .await?
-                .map(|user| auth::Principal::password(user, &stored)));
+            return Ok(db::user(&self.pool, id).await?.map(|user| {
+                auth::Principal::new(user, protocol, auth::Credential::Password, &stored)
+            }));
         }
         Ok(None)
     }

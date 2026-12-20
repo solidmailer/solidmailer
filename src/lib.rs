@@ -3,6 +3,7 @@ pub mod api_access;
 pub mod auth;
 pub mod automation;
 pub mod backup;
+pub mod client_access;
 pub mod config;
 pub mod console;
 pub mod core;

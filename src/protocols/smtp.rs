@@ -1,12 +1,12 @@
+use super::Sasl;
 use crate::{
     auth::Principal,
     config,
     core::{App, CoreError},
-    net::{Wire, sasl_plain},
+    net::Wire,
     tls::TlsManager,
 };
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Arc;
 
 pub async fn connection(
@@ -66,7 +66,10 @@ pub async fn connection(
                 if !wire.secure {
                     reply.push_str("250-STARTTLS\r\n");
                 }
-                if submission && wire.auth_allowed(app.config.allow_insecure_auth_on_loopback) {
+                if submission
+                    && sender.is_none()
+                    && wire.auth_allowed(app.config.allow_insecure_auth_on_loopback)
+                {
                     reply.push_str("250-AUTH PLAIN LOGIN\r\n");
                 }
                 reply.push_str("250 HELP\r\n");
@@ -100,34 +103,15 @@ pub async fn connection(
                     wire.write("538 5.7.11 Encryption is required\r\n").await?;
                     continue;
                 }
-                let (mechanism, initial) = argument.split_once(' ').unwrap_or((argument, ""));
-                let credentials = if mechanism.eq_ignore_ascii_case("PLAIN") {
-                    let value = if initial.is_empty() {
-                        wire.write("334 \r\n").await?;
-                        wire.text_line(4096).await?
-                    } else {
-                        initial.to_string()
-                    };
-                    sasl_plain(&value)
-                } else if mechanism.eq_ignore_ascii_case("LOGIN") {
-                    let name = if initial.is_empty() {
-                        wire.write("334 VXNlcm5hbWU6\r\n").await?;
-                        wire.text_line(2048).await?
-                    } else {
-                        initial.to_string()
-                    };
-                    wire.write("334 UGFzc3dvcmQ6\r\n").await?;
-                    let password = wire.text_line(4096).await?;
-                    decode_login(&name, &password)
-                } else {
-                    wire.write("504 5.5.4 Unsupported authentication mechanism\r\n")
-                        .await?;
-                    continue;
-                };
-                let authenticated = match credentials {
-                    Ok((name, password)) => {
+                let (mechanism, initial) = argument
+                    .split_once(' ')
+                    .map_or((argument, None), |(name, s)| (name, Some(s)));
+                let authenticated = match super::authenticate(&mut wire, mechanism, initial, "334")
+                    .await?
+                {
+                    Sasl::Credentials(name, password) => {
                         match app
-                            .authenticate_session_from(&name, &password, wire.peer.ip())
+                            .authenticate_session_from(&name, &password, wire.peer.ip(), "smtp")
                             .await
                         {
                             Ok(user) => user,
@@ -138,7 +122,20 @@ pub async fn connection(
                             }
                         }
                     }
-                    Err(_) => None,
+                    Sasl::Unsupported => {
+                        wire.write("504 5.5.4 Unsupported authentication mechanism\r\n")
+                            .await?;
+                        continue;
+                    }
+                    Sasl::Cancelled => {
+                        wire.write("501 5.7.0 Authentication cancelled\r\n").await?;
+                        continue;
+                    }
+                    Sasl::Invalid => {
+                        wire.write("501 5.5.2 Invalid authentication response\r\n")
+                            .await?;
+                        continue;
+                    }
                 };
                 if let Some(user) = authenticated {
                     sender = Some(user);
@@ -505,13 +502,6 @@ fn address_argument<'a>(
         config::transport_email(address)?
     };
     Ok((address, parameters.trim()))
-}
-
-fn decode_login(username: &str, password: &str) -> Result<(String, String)> {
-    Ok((
-        String::from_utf8(STANDARD.decode(username)?)?,
-        String::from_utf8(STANDARD.decode(password)?)?,
-    ))
 }
 
 #[cfg(test)]
