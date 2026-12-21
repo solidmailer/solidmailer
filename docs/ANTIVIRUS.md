@@ -13,7 +13,8 @@ Small systems can use `--without-clamav`. To skip both scanners, combine it
 with `--without-rspamd`. The flags also work with `solidmailer init`.
 
 New installations use distribution packages and wait for the first verified
-databases and a successful scan by the service account. Allow outbound DNS and
+databases and a successful scan by the service account. Each check allows up to
+ten minutes and returns as soon as it succeeds. Allow outbound DNS and
 HTTPS. Keep TCP 3310 closed. The installer leaves existing ClamAV installations
 under operator control and requires a working `/run/clamav/clamd.ctl`.
 

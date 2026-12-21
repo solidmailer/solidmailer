@@ -582,14 +582,16 @@ RC
             id -nG solidmailer | tr ' ' '\n' | grep -qx "$sm_av_group" || addgroup solidmailer "$sm_av_group"
         else usermod -a -G "$sm_av_group" solidmailer; fi
     fi
-    printf '%s\n' 'Checking ClamAV as the solidmailer service account...'
+    printf '%s\n' 'Checking ClamAV as the solidmailer service account (first load can take up to 10 minutes)...'
     python3 -I - <<'PY' || fail "$sm_av_error"
 import os,pwd,socket,time
 user=pwd.getpwnam("solidmailer")
 os.initgroups(user.pw_name,user.pw_gid)
 os.setgid(user.pw_gid)
 os.setuid(user.pw_uid)
-deadline=time.monotonic()+240
+# The socket may already exist while clamd is still loading signatures.
+# Keep the same first-start allowance as the signature download and Rspamd.
+deadline=time.monotonic()+600
 while True:
     try:
         with socket.socket(socket.AF_UNIX) as s:
@@ -678,7 +680,7 @@ set -eu
 request=/var/lib/solidmailer/.freshclam-request
 [ -f "$request" ] || exit 0
 rm -f -- "$request"
-start-stop-daemon --stop --signal USR1 --pidfile /run/solidmailer-freshclam.pid --exec /usr/bin/freshclam
+start-stop-daemon --signal USR1 --pidfile /run/solidmailer-freshclam.pid --exec /usr/bin/freshclam
 JOB
         chmod 755 "$sm_av_cron/solidmailer-signatures"
     fi

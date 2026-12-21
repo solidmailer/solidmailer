@@ -423,6 +423,32 @@ pub fn mailbox_path(input: &str) -> Result<String> {
     Ok(value)
 }
 
+// Only preserve the scanner group explicitly granted to the installed service
+// account. A configurable socket or data directory must never grant a group.
+pub fn scanner_group(
+    uid: u32,
+    gid: u32,
+    passwd: &str,
+    groups: &str,
+) -> Option<rustix::process::Gid> {
+    let service = passwd
+        .lines()
+        .find_map(|line| line.strip_prefix("solidmailer:"))?;
+    let mut fields = service.split(':').skip(1);
+    if fields.next()?.parse::<u32>().ok()? != uid || fields.next()?.parse::<u32>().ok()? != gid {
+        return None;
+    }
+    let scanner = groups
+        .lines()
+        .find_map(|line| line.strip_prefix("clamav:"))?;
+    let mut fields = scanner.split(':').skip(1);
+    let id = fields.next()?.parse::<u32>().ok()?;
+    if id == 0 || id == u32::MAX || !fields.next()?.split(',').any(|name| name == "solidmailer") {
+        return None;
+    }
+    Some(rustix::process::Gid::from_raw(id))
+}
+
 pub fn dav_path(input: &str) -> Result<String> {
     ensure!(
         input.len() <= 2048 && !input.contains(['\\', '\0', '\r', '\n']),
@@ -437,6 +463,26 @@ pub fn dav_path(input: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_service_user_gets_its_explicit_scanner_membership() {
+        let passwd = "solidmailer:x:975:976::/var/lib/solidmailer:/usr/sbin/nologin\n";
+        let groups = "mail:x:12:solidmailer\nclamav:x:125:another,solidmailer\n";
+        assert_eq!(
+            scanner_group(975, 976, passwd, groups).unwrap().as_raw(),
+            125
+        );
+        assert!(scanner_group(971, 976, passwd, groups).is_none());
+        assert!(scanner_group(975, 977, passwd, groups).is_none());
+        for entry in [
+            "clamav:x:0:solidmailer",
+            "clamav:x:50:solidmailer2",
+            "other:x:51:solidmailer",
+            "clamav:x:52:",
+        ] {
+            assert!(scanner_group(975, 976, passwd, entry).is_none());
+        }
+    }
+
     #[test]
     fn addresses_and_paths_reject_injection() {
         for address in [

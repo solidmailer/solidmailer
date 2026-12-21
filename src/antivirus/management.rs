@@ -67,7 +67,11 @@ impl App {
         if matches!(action, Action::Test) {
             clamd::self_test(&self.config.clamav_socket)
                 .await
-                .map_err(|_| invalid("ClamAV did not detect the harmless EICAR test sample"))?;
+                .map_err(|_| {
+                    invalid(
+                        "ClamAV test failed. Check the local socket, permissions and signatures.",
+                    )
+                })?;
         }
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;

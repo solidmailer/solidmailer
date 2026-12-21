@@ -739,7 +739,13 @@ fn main() -> Result<()> {
             );
             let uid = rustix::process::Uid::from_raw(metadata.uid());
             let gid = rustix::process::Gid::from_raw(metadata.gid());
-            rustix::thread::set_thread_groups(&[])?;
+            let scanner = solidmailer::config::scanner_group(
+                metadata.uid(),
+                metadata.gid(),
+                &String::from_utf8_lossy(&std::fs::read("/etc/passwd").unwrap_or_default()),
+                &String::from_utf8_lossy(&std::fs::read("/etc/group").unwrap_or_default()),
+            );
+            rustix::thread::set_thread_groups(scanner.as_slice())?;
             rustix::thread::set_thread_res_gid(gid, gid, gid)?;
             rustix::thread::set_thread_res_uid(uid, uid, uid)?;
             inputs.config = Some(config);
