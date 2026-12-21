@@ -339,6 +339,9 @@ async fn provider_loop(app: Arc<App>) {
         if app.notify_providers().await.is_err() {
             tracing::warn!("Notification service unavailable");
         }
+        if app.component_notifications().await.is_err() {
+            tracing::warn!("Could not check component maintenance");
+        }
         if app.release_notifications().await.is_err() {
             tracing::warn!("Could not check signed releases");
         }

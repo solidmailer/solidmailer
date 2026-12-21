@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0 · 2026-12-21
+
+- Manage [component updates](docs/UPDATES.md) under **Admin → System → Updates**.
+  See installed and available software, scanner data refreshes and support warnings.
+- Queue a signed solidMailer upgrade or an eligible package update with health
+  checks. Run `solidmailer update --components --check` from the server.
+- Opt in to daily security updates for managed scanners on APT and DNF systems.
+  Automatic software upgrades start off. PostgreSQL 19 updates require a manual
+  request. Major database changes stay outside the updater.
+- Fresh installs register the worker. On existing installations, choose local
+  services once with `sudo solidmailer update --components --setup --manage`
+  followed by their comma-separated names.
+
 ## v0.2.9 · 2026-12-21
 
 - Install [ClamAV and FreshClam](docs/ANTIVIRUS.md) alongside Rspamd by

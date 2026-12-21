@@ -592,6 +592,7 @@ async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
         "traffic/stats",
         "spam",
         "antivirus",
+        "updates/components",
         "transport",
         "notifications",
         "forwarders",
@@ -599,6 +600,34 @@ async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
         let path = format!("/api/v1/admin/{resource}");
         read(&r, &path, &reader).await;
     }
+    let maintenance = "/api/v1/admin/updates/components";
+    call(
+        &r,
+        "POST",
+        maintenance,
+        &reader,
+        json!({"action":"check"}),
+        403,
+    )
+    .await;
+    call(
+        &r,
+        "POST",
+        maintenance,
+        &writer,
+        json!({"action":"unknown"}),
+        400,
+    )
+    .await;
+    call(
+        &r,
+        "POST",
+        maintenance,
+        &writer,
+        json!({"action":"check"}),
+        400,
+    )
+    .await;
     for resource in [
         "api-access",
         "management-access",

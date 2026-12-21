@@ -349,7 +349,7 @@ inventory endpoints above.
 | Identity and TLS | `PUT /identity`, `POST /tls`, `GET /certificates`, `POST /certificates/{name}` |
 | Hosting | `GET/PUT /hosts`, `PUT /hosts/webmail`, `GET/DELETE /hosts/webmail/{name}`, `GET/PUT /webmail` |
 | Notifications | `GET/PUT /notifications`, `POST /notifications/seen`, `POST /alerts/test` |
-| Operations | `GET /monitor`, `GET /updates`, `GET /migrations`, `GET/PUT/POST /backups`, `POST /analyze` |
+| Operations | `GET /monitor`, `GET /updates`, `GET/POST /updates/components`, `GET /migrations`, `GET/PUT/POST /backups`, `POST /analyze` |
 | Logs | `GET /logs`, `GET/PUT /logs/settings`, `GET /audit` |
 
 For example, `PUT /api/v1/admin/domains/example.com/routing` accepts
@@ -462,3 +462,18 @@ the secret for an unchanged relay. Set `per_minute` to zero to clear a fixed
 destination limit. Add `"transactional":true` to `POST /messages/send` to
 prioritize an individual delivery. Public API keys still cannot select a
 different mailbox through a JMAP account ID.
+
+## Component maintenance
+
+`GET /api/v1/admin/updates/components` requires `admin_read` or `admin_write`.
+It returns the installed application, running database, scanner status and
+the local [maintenance inventory](UPDATES.md). Package and freshness timestamps
+are Unix seconds. A missing `interval` means the root worker needs registration.
+
+`POST /api/v1/admin/updates/components` requires `admin_write`. Send a single
+`action` field. Allowed values are `check`, `solidmailer`, `clamav`, `rspamd`,
+`postgresql`, `enable` and `disable`. A PostgreSQL request may restart the local
+database. The last two values switch automatic scanner security updates on and
+off. A successful response is HTTP 202. Poll the GET endpoint for `pending`,
+`running`, `finished`, `error` and the per-component `updated` timestamps.
+Never send a shell command, package name or repository URL.

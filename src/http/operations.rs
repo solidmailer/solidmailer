@@ -47,6 +47,10 @@ pub(super) fn panel_actions() -> Router<HttpState> {
         .route("/admin/analyze", post(analyze))
         .route("/admin/delivery-test", post(test_delivery))
         .route("/admin/updates", get(updates))
+        .route(
+            "/admin/updates/components",
+            get(components).post(component_action),
+        )
         .route("/admin/notifications", get(center).put(save_channels))
         .route("/admin/notifications/seen", post(seen))
         .route("/admin/transport", get(transport).put(set_transport))
@@ -291,6 +295,17 @@ async fn monitor(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>
 async fn analyze(State(s): State<HttpState>, actor: Actor) -> Result<StatusCode, ApiError> {
     s.app.maintain_database(&actor.user).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+async fn components(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.components(&actor.user).await?))
+}
+async fn component_action(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(action): Json<crate::components::Request>,
+) -> Result<StatusCode, ApiError> {
+    s.app.request_component(&actor.user, action).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 async fn updates(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     s.app.require_admin(&actor.user).await?;

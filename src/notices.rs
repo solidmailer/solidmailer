@@ -191,7 +191,10 @@ impl App {
             }
             "Delivery failures" | "Queue delayed" | "Queue stalled" => "delivery",
             "Backup error" | "Offsite backup warning" => "backup",
-            "Update available" => "updates",
+            "Update available"
+            | "Component updates"
+            | "Component support"
+            | "Component maintenance" => "updates",
             _ => "services",
         };
         let (email, external, enabled): (bool, bool, bool) =

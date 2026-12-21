@@ -64,6 +64,7 @@ configuration and signatures to trusted system accounts.
 
 ## Daily checks
 
+[System → Updates](UPDATES.md) shows engine packages and local refresh times.
 Open **Admin → Security → Antivirus**. Check the loaded signature version and
 approximate age. The test scans the harmless EICAR test string directly in
 memory and expects a detection. It never mails the sample. FreshClam checks

@@ -7,7 +7,7 @@ use crate::{
     screening::Rejection,
 };
 use anyhow::Result;
-pub(crate) use clamd::Scanner;
+pub(crate) use clamd::{Scanner, version as scanner_version};
 pub use management::Action;
 use serde::{Deserialize, Serialize};
 use sqlx::PgExecutor;

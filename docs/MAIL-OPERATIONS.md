@@ -1,4 +1,4 @@
-# Mail operations in solidMailer 0.2.9
+# Mail operations in solidMailer 0.3.0
 
 All five features use the installed server, CLI and PostgreSQL. No additional services
 are required. The optional public API stays off unless an administrator enables it.

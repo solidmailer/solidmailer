@@ -551,3 +551,72 @@ details[open] > summary {
 [data-theme='dark'] :is(.compose-attachments > span, .attachment, .attachment:hover) {
   background: var(--accent-soft);
 }
+
+.update-panel {
+  container: maintenance / inline-size;
+}
+.update-panel .section-heading {
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.update-panel .section-heading h2 {
+  margin: 0;
+}
+.update-panel .section-heading > div {
+  flex: 1 1 220px;
+}
+.update-panel .ops-table {
+  margin-bottom: 18px;
+}
+.update-panel > a {
+  display: inline-block;
+  margin-top: 12px;
+  font-size: 13px;
+}
+@container maintenance (max-width: 720px) {
+  .update-panel .ops-table table,
+  .update-panel .ops-table tbody,
+  .update-panel .ops-table tr {
+    display: block;
+    min-width: 0;
+  }
+  .update-panel .ops-table thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .update-panel .ops-table tr {
+    padding: 10px 14px;
+  }
+  .update-panel .ops-table tr + tr {
+    border-top: 1px solid var(--line);
+  }
+  .update-panel .ops-table td {
+    border: 0;
+    padding: 5px 0;
+    display: flex;
+    min-width: 0;
+    max-width: none;
+    align-items: baseline;
+    gap: 8px;
+    text-align: right;
+    justify-content: space-between;
+  }
+  .update-panel .ops-table td:first-child {
+    font-weight: 650;
+    font-size: 14px;
+  }
+  .update-panel td[data-heading]:not(:first-child)::before {
+    content: attr(data-heading);
+    color: var(--muted);
+    flex-shrink: 0;
+    max-width: 45%;
+    text-align: left;
+  }
+  .update-panel .ops-table td:has(.inline-actions:empty) {
+    display: none;
+  }
+}

@@ -11,6 +11,7 @@ sm_bundle=
 sm_database_file=
 sm_start=yes
 sm_rspamd=yes
+sm_rspamd_managed=no
 sm_clamav=yes
 sm_root=/opt/solidmailer
 sm_tmp=
@@ -20,7 +21,7 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install_solidmailer.sh [--version 0.2.9] [--database-url-file /private/file]
+Usage: sh install_solidmailer.sh [--version 0.3.0] [--database-url-file /private/file]
                                 [--release-dir /path/to/signed/release]
                                 [--no-start] [--without-rspamd] [--without-clamav]
 
@@ -391,6 +392,7 @@ if [ "$sm_rspamd" = yes ]; then
             printf '%s\n' 'bind_socket = "127.0.0.1:11333";' 'enabled = true;' 'count = 1;' > "$sm_worker"
             chmod 644 "$sm_worker"
         fi
+        sm_rspamd_managed=yes
         rspamadm configtest
         if [ "$sm_manager" = systemd ]; then
             systemctl enable rspamd.service
@@ -830,6 +832,12 @@ if [ "$sm_start" = yes ]; then
         sleep 1
     done
 fi
+# Only locally provisioned services may be upgraded from the panel.
+set -- update --components --setup
+if [ "$sm_av_managed" = yes ]; then set -- "$@" --manage clamav; fi
+if [ "$sm_rspamd_managed" = yes ]; then set -- "$@" --manage rspamd; fi
+if [ -z "$sm_database_file" ]; then set -- "$@" --manage postgresql; fi
+/usr/local/bin/solidmailer "$@"
 printf '\nsolidMailer %s installed.\n' "$sm_version"
 if [ "$sm_start" = yes ]; then
     sm_address=$(python3 -I - <<'PY'

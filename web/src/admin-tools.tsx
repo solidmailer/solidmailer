@@ -70,7 +70,9 @@ export function Table<T extends object>({
           {rows.map((row, i) => (
             <tr key={i}>
               {Object.keys(labels).map((k) => (
-                <td key={k}>{display(row, k)}</td>
+                <td key={k} data-heading={labels[k]}>
+                  {display(row, k)}
+                </td>
               ))}
               {actions && (
                 <td>

@@ -80,6 +80,7 @@ jobs:
         run: |
           cargo fmt --package solidmailer --check
           shellcheck install_solidmailer.sh
+          python3 -IB tests/component_updates.py
           cargo clippy --locked --all-targets
           cargo test --locked --lib
           # Use the same PostgreSQL packages as the Ubuntu installer. Keep

@@ -14,15 +14,15 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-For v0.2.0 through v0.2.8, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+For v0.2.0 through v0.2.9, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
 database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.9/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.2.9
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.0/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.0
 ```
 
 Fresh installations include **ClamAV and Rspamd** by default. FreshClam
@@ -168,7 +168,10 @@ switching versions. Rollback also requires a matching database generation.
 Existing app passwords keep their access. Review [client policies and rollback
 requirements](CLIENT-ACCESS.md#upgrade-and-rollback) before enabling restrictions.
 
-Updates from v0.2.0 through v0.2.8 preserve scanner settings and leave OS packages unchanged.
+Updates from v0.2.0 through v0.2.9 preserve scanner settings and leave OS packages unchanged.
+[Register the component worker](UPDATES.md#existing-servers) once after upgrading.
+Fresh installations register it automatically. Check versions and protection data in
+**Admin → System → Updates**. Automatic software upgrades start off.
 Before updating, review the new [outbound limits and Junk learning](PROTECTION-AND-MIGRATION.md).
 After updating, open **Spam** to adjust the defaults and **Diagnostics** to
 check the domain. No additional public ports are required.

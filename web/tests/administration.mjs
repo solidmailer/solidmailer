@@ -23,6 +23,74 @@ export async function verifyAdministration(browser, base, fixture, artifacts) {
     await page.getByRole('link', { name: 'Administrator profile', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'My profile', exact: true })).toBeVisible();
     await page.getByRole('link', { name: 'Admin', exact: true }).click();
+    const actions = [];
+    await page.route('**/api/admin/updates', (route) =>
+      route.fulfill({
+        json: {
+          installed: '0.3.0',
+          latest: '0.3.1',
+          schema: 6,
+          compatible: true,
+          newer: true,
+          target: 'x86_64',
+          versions: [],
+        },
+      }),
+    );
+    await page.route('**/api/admin/updates/components', (route) => {
+      if (route.request().method() === 'POST') {
+        actions.push(route.request().postDataJSON().action);
+        return route.fulfill({ status: 202, body: '' });
+      }
+      return route.fulfill({
+        json: {
+          interval: 1,
+          checked: 1797868800,
+          automatic: actions.includes('enable'),
+          security_supported: true,
+          clamav: 'ClamAV 1.5.4/12345',
+          database: '19.0',
+          rspamd: true,
+          signature_file: 1797868800,
+          map_refreshed: 1797868800,
+          packages: [
+            {
+              name: 'clamav',
+              installed: '1.5.4',
+              candidate: '1.5.5',
+              available: true,
+              security: true,
+              managed: true,
+              updatable: true,
+            },
+            { name: 'rspamd', installed: '4.3', candidate: '4.3', managed: false },
+            { name: 'postgresql', installed: '19.0', candidate: '19.0', managed: true },
+          ],
+        },
+      });
+    });
+    await page.getByRole('link', { name: 'Updates', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Install release' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Update Rspamd' })).toHaveCount(0);
+    await expect(page.getByText('Externally managed')).toBeVisible();
+    await page.screenshot({ path: path.join(artifacts, 'updates.png'), fullPage: true });
+    await page.getByRole('button', { name: 'Enable', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Disable', exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 375, height: 852 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    assert(
+      await page
+        .locator('.update-panel .ops-table')
+        .evaluateAll(
+          (tables) =>
+            tables.length === 2 && tables.every((t) => t.scrollWidth <= t.clientWidth + 1),
+        ),
+    );
+    await page.screenshot({ path: path.join(artifacts, 'updates-mobile.png'), fullPage: true });
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.getByRole('button', { name: 'Update ClamAV' }).click();
+    await expect.poll(() => actions.join(',')).toBe('enable,clamav');
+    await page.setViewportSize({ width: 1440, height: 1000 });
     await page.getByRole('link', { name: 'Protocols', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'IMAP (TLS)', exact: true })).toBeVisible();
     await expect(page.getByText('993', { exact: true })).toBeVisible();

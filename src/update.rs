@@ -494,6 +494,9 @@ pub async fn rollback(config: &Config) -> Result<()> {
     let service = Service::detect()?;
     service.run("stop").await?;
     if let Err(error) = async {
+        if Version::parse(previous)? < Version::new(0,3,0) {
+            crate::components::check_rollback(config)?;
+        }
         // Older workers cannot interpret outbound review state. Check after
         // draining the service so a new hold cannot race this decision.
         if Version::parse(previous)? < Version::new(0,2,7) {

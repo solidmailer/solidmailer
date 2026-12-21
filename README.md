@@ -40,8 +40,8 @@ Start with a [supported distribution](docs/INSTALL.md), a public IP address and 
 Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.9/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.2.9
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.0/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.0
 ```
 
 1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
@@ -53,13 +53,14 @@ Plan for 4 GiB RAM and 5 GiB free under `/var` before installation.
 Add `--without-clamav` or `--without-rspamd` to skip either scanner. You can combine both flags.
 Use `https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/` for webmail.
 
-**Already running v0.2.0 through v0.2.8?** Verify a backup and run `sudo solidmailer update`.
+**Already running v0.2.0 through v0.2.9?** Verify a backup and run `sudo solidmailer update`.
 The updater preserves scanner settings, verifies the signed release manifest and checks the new service.
+Open **Admin → System → Updates** for package versions and scanner freshness. [Register the component worker](docs/UPDATES.md#existing-servers) once after an upgrade.
 Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 ## What you can run
 
-| Area | Included in v0.2.9 |
+| Area | Included in v0.3.0 |
 | --- | --- |
 | [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
 | [Webmail](docs/WEBMAIL.md) | Browser inbox, contacts, calendars and files, with an optional separate hostname |

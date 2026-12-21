@@ -5,6 +5,7 @@ pub mod auth;
 pub mod automation;
 pub mod backup;
 pub mod client_access;
+pub mod components;
 pub mod config;
 pub mod console;
 pub mod core;

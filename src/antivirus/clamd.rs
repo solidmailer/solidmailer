@@ -63,7 +63,7 @@ async fn command(path: &Path, content: Option<&[u8]>) -> Result<String> {
     Ok(String::from_utf8(buf)?)
 }
 
-pub(super) async fn version(path: &Path) -> Result<String> {
+pub(crate) async fn version(path: &Path) -> Result<String> {
     let reply = timeout(Duration::from_secs(2), command(path, None)).await??;
     ensure!(
         reply.starts_with("ClamAV ")

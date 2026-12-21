@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.9
+# Operating solidMailer 0.3.0
 
 See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
 client setup, delivery pacing and automated DNS and certificate maintenance.
@@ -186,8 +186,9 @@ channel and a separate heartbeat URL. Supported HTTPS targets include Slack,
 Discord, ntfy and a JSON webhook. Use an endpoint you control. The heartbeat
 sends periodic GET requests. Configure your external monitor to alert if
 pings stop. Enable the updates category to check signed releases daily.
-Use **Updates** for manual checks, compatibility and change notes. Upgrade
-with `sudo solidmailer update` on the server.
+Use **System → Updates** for compatibility, change notes, package versions,
+scanner freshness and maintenance. Review the [component update guide](UPDATES.md)
+before enabling automatic security updates or restarting a database.
 
 The local HTTP listener defaults to `127.0.0.1:8080`. Use `/healthz` for
 process health, `/readyz` for setup, database and disk readiness, and
@@ -211,7 +212,7 @@ Use [the browser migration wizard](PROTECTION-AND-MIGRATION.md#copy-from-another
 to copy multiple IMAP mailboxes and DAV collections before a DNS change.
 The following commands cover the separate file and single-folder jobs.
 
-Versions 0.2.0 through 0.2.9 share database generation 6. For a migration from
+Versions 0.2.0 through 0.3.0 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

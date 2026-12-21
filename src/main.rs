@@ -200,8 +200,25 @@ enum Command {
     Update {
         #[arg(long)]
         check: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "components")]
         version: Option<String>,
+        /// Check or apply managed Linux package updates instead of a GitHub release.
+        #[arg(long, conflicts_with = "release_dir")]
+        components: bool,
+        /// Register the daily component worker. Automatic upgrades start off.
+        #[arg(long, requires="components", conflicts_with_all=["check","only","security","scheduled"])]
+        setup: bool,
+        /// Explicitly adopt locally installed components when registering the worker.
+        #[arg(long, requires="setup", value_delimiter=',', value_parser=["clamav","rspamd","postgresql"])]
+        manage: Vec<String>,
+        /// Restrict a manual upgrade to one component.
+        #[arg(long, requires="components", value_parser=["clamav","rspamd","postgresql"], conflicts_with_all=["check","security","scheduled"])]
+        only: Option<String>,
+        /// Automatically install classified scanner security updates on supported systems.
+        #[arg(long, requires="components", value_parser=["on","off"], conflicts_with_all=["check","scheduled"])]
+        security: Option<String>,
+        #[arg(long, requires = "components", hide = true, conflicts_with = "check")]
+        scheduled: bool,
         /// Apply a locally supplied release bundle verified with the pinned public key.
         #[arg(long)]
         release_dir: Option<PathBuf>,
@@ -651,6 +668,30 @@ fn main() -> Result<()> {
     if let Command::Pitr(action) = cli.command {
         return pitr::run(action);
     }
+    if let Command::Update {
+        components: true,
+        check,
+        setup,
+        manage,
+        only,
+        security,
+        scheduled,
+        ..
+    } = &cli.command
+    {
+        let action = if *setup {
+            "setup"
+        } else if *scheduled {
+            "scheduled"
+        } else if *check {
+            "check"
+        } else if let Some(value) = security {
+            if value == "on" { "enable" } else { "disable" }
+        } else {
+            only.as_deref().unwrap_or("all")
+        };
+        return solidmailer::components::run(&cli.config, action, manage);
+    }
     let mut inputs = Inputs::default();
     let data_operation = matches!(
         cli.command,
@@ -827,6 +868,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
             check,
             version,
             release_dir,
+            ..
         } => {
             let config = load_config(&cli.config, &inputs)?;
             solidmailer::update::update(
@@ -1139,7 +1181,11 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                     app.monitor(&actor).await?
                 }
                 SystemCommand::Monitor => app.monitor(&actor).await?,
-                SystemCommand::Updates => solidmailer::update::catalog().await?,
+                SystemCommand::Updates => {
+                    let mut catalog = solidmailer::update::catalog().await?;
+                    catalog["components"] = app.components(&actor).await?;
+                    catalog
+                }
                 SystemCommand::Notifications => app.notification_center(&actor).await?,
                 SystemCommand::Channels { file } => {
                     app.set_channels(&actor, serde_json::from_slice(&std::fs::read(file)?)?)
