@@ -18,4 +18,4 @@ For a first contribution, try a documented setup step on a disposable VPS or imp
 
 ## Release notes
 
-When preparing a release, include the [project](https://www.solidmailer.dev/), [installation guide](https://www.solidmailer.dev/install/) and [documentation](https://www.solidmailer.dev/docs/) links. The release-links workflow fills in missing links when GitHub emits a release publication event. Include them in the draft when publishing from automation that suppresses new workflow runs.
+When preparing a release, include links to the [project](https://www.solidmailer.dev/), [installation guide](https://www.solidmailer.dev/install/), [documentation](https://www.solidmailer.dev/docs/) and [supporters](https://www.solidmailer.dev/supporters/). The release-links workflow fills in missing links when GitHub emits a release publication event. Include them in the draft when publishing from automation that suppresses new workflow runs.

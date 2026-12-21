@@ -26,7 +26,8 @@ jobs:
             | [
                 ["Website", "https://www.solidmailer.dev/"],
                 ["Installation", "https://www.solidmailer.dev/install/"],
-                ["Documentation", "https://www.solidmailer.dev/docs/"]
+                ["Documentation", "https://www.solidmailer.dev/docs/"],
+                ["Supporters", "https://www.solidmailer.dev/supporters/"]
               ]
             | map(. as $link | select($body | contains("(" + $link[1] + ")") | not)
                   | "[\(.[0])](\(.[1]))")

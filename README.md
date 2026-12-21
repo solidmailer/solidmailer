@@ -90,6 +90,31 @@ The service uses a dedicated account, versioned binaries in `/opt/solidmailer`, 
 Read the [contribution guide](CONTRIBUTING.md) and [roadmap](https://www.solidmailer.dev/roadmap/).
 Please [report vulnerabilities privately](https://github.com/solidmailer/solidmailer/security/advisories/new).
 
+## Supported by
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="25%">
+      <a href="https://www.blacktel.io/"><img src=".github/images/blacktel.png" alt="" width="44" height="44"><br><strong>Blacktel</strong></a><br>
+      Virtual numbers, calls, SMS and travel eSIMs
+    </td>
+    <td align="center" valign="top" width="25%">
+      <a href="https://www.cryptotraveler.com/"><img src=".github/images/cryptotraveler.png" alt="" width="44" height="44"><br><strong>CryptoTraveler</strong></a><br>
+      Book flights and hotels with crypto
+    </td>
+    <td align="center" valign="top" width="25%">
+      <a href="https://www.rockthecoin.com/"><img src=".github/images/rockthecoin.svg" alt="" width="44" height="44"><br><strong>RockTheCoin</strong></a><br>
+      Create tokens and NFTs without code
+    </td>
+    <td align="center" valign="top" width="25%">
+      <a href="https://www.whollycrypto.com/"><img src=".github/images/whollycrypto.svg" alt="" width="44" height="44"><br><strong>Wholly Crypto</strong></a><br>
+      Self-hosted crypto checkout
+    </td>
+  </tr>
+</table>
+
+[Meet our supporters](SUPPORTERS.md) · [Become a supporter](https://www.solidmailer.dev/supporters/#join)
+
 ## Build and test
 
 For development, install Rust 1.100.1, Node.js 26, pnpm 12.29.0, the native build
