@@ -81,6 +81,7 @@ pub struct App {
     pub(crate) credential_key: crate::credentials::Key,
     pub(crate) external_api_slots: Semaphore,
     pub(crate) dns_check_slots: Semaphore,
+    pub(crate) antivirus: crate::antivirus::Scanner,
     pub(crate) screening: crate::screening::Clients,
     pub(crate) logging: Arc<crate::logging::Capture>,
 }
@@ -159,6 +160,7 @@ impl App {
             credential_key,
             external_api_slots: Semaphore::new(1),
             dns_check_slots: Semaphore::new(2),
+            antivirus: Default::default(),
             screening: Default::default(),
             logging,
             maildrop_locks: Mutex::new(HashSet::new()),
@@ -659,6 +661,11 @@ impl App {
         );
         let flags = mail::normalize_flags(&flags).map_err(invalid)?;
         let parsed = mail::metadata(&raw).map_err(invalid)?;
+        let av = crate::antivirus::policy(&self.pool).await?;
+        if av.internal {
+            self.av_check(&av, crate::antivirus::Source::Internal, None, &raw, None)
+                .await?;
+        }
         let mut tx = self.pool.begin().await?;
         lock_owner(&mut tx, owner).await?;
         let blob = self.write_blob(&mut tx, &raw).await?;

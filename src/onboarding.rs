@@ -216,8 +216,13 @@ impl App {
             "manual" => "manual",
             _ => "deferred",
         };
-        sqlx::query("UPDATE screening SET rspamd=$1")
+        sqlx::query("UPDATE screening SET rspamd=$1,antivirus=$2")
             .bind(self.config.setup_rspamd)
+            .bind(self.config.setup_clamav)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE antivirus_policy SET outbound=$1,internal=$1,webdav=$1")
+            .bind(self.config.setup_clamav)
             .execute(&mut *tx)
             .await?;
         let backups = request.backups.unwrap_or(crate::snapshots::Schedule {

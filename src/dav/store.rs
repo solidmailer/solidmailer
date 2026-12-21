@@ -229,6 +229,19 @@ impl App {
             CoreError::Invalid("invalid content type".into())
         );
 
+        if path.starts_with("files/") {
+            let av = crate::antivirus::policy(&mut **tx).await?;
+            if av.webdav {
+                self.av_check(
+                    &av,
+                    crate::antivirus::Source::Webdav,
+                    None,
+                    &bytes,
+                    Some((&path, content_type)),
+                )
+                .await?;
+            }
+        }
         let parent = parent(&path).map_err(invalid)?;
         let parent_type: Option<String> = sqlx::query_scalar(
             "SELECT content_type FROM dav_nodes WHERE owner_id=$1 AND path=$2 AND collection",

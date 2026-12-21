@@ -22,7 +22,6 @@ import { Reputation } from './admin-monitor';
 interface Screening extends Lists {
   rspamd: boolean;
   rspamd_port: number;
-  antivirus: boolean;
   dmarc: string;
   defer_on_error: boolean;
   reject_spf: boolean;
@@ -46,7 +45,6 @@ export function Spam({ notify }: { notify: Notify }) {
             await api(root + 'spam', 'PUT', {
               dmarc: text(f, 'dmarc'),
               rspamd: f.has('rspamd'),
-              antivirus: f.has('antivirus'),
               defer_on_error: f.has('defer'),
               reject_spf: f.has('spf'),
               reject_dkim: f.has('dkim'),
@@ -74,7 +72,6 @@ export function Spam({ notify }: { notify: Notify }) {
           <h2>Optional scanners</h2>
           <div className="inline-actions">
             <Check name="rspamd" label="Local Rspamd" on={data.rspamd} />
-            <Check name="antivirus" label="Local ClamAV" on={data.antivirus} />
             <Check name="defer" label="Defer on scanner error" on={data.defer_on_error} />
           </div>
           <p className="hint">
@@ -131,6 +128,7 @@ export function Spam({ notify }: { notify: Notify }) {
   );
 }
 interface Held {
+  antivirus_hold: boolean;
   id: string;
   subject: string;
   sender: string;
@@ -188,7 +186,7 @@ export function Quarantine({ notify }: { notify: Notify }) {
             actions={(r) => (
               <>
                 <button className="text-button" onClick={() => review(r, true)}>
-                  Release
+                  {r.antivirus_hold ? 'Rescan and release' : 'Release'}
                 </button>
                 <button className="text-button danger-text" onClick={() => review(r, false)}>
                   Delete

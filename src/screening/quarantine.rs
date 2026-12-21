@@ -24,10 +24,10 @@ impl App {
         ensure!(fits, Rejection("452 4.3.1 Quarantine storage full\r\n"));
         let recipients: Vec<String> = plan.local.values().flatten().cloned().collect();
         let reason = v.hold.unwrap_or("Spam policy");
-        sqlx::query("INSERT INTO quarantine(id,recipients,routing,sender,subject,message_ref,reason,score,size,raw)
-         VALUES($1,$2,$3,$4,left($5,512),left($6,512),$7,$8,$9,$10)")
+        sqlx::query("INSERT INTO quarantine(id,recipients,routing,sender,subject,message_ref,reason,score,size,raw,antivirus_hold)
+         VALUES($1,$2,$3,$4,left($5,512),left($6,512),$7,$8,$9,$10,$11)")
         .bind(plan.trace).bind(&recipients).bind(json!(plan.local)).bind(from).bind(&parsed.subject)
-        .bind(&parsed.message_id).bind(reason).bind(v.score).bind(raw.len() as i64).bind(raw).execute(&mut **tx).await?;
+        .bind(&parsed.message_id).bind(reason).bind(v.score).bind(raw.len() as i64).bind(raw).bind(v.antivirus_hold).execute(&mut **tx).await?;
         Event {
             trace: plan.trace,
             message_id: &parsed.message_id,
@@ -49,7 +49,7 @@ impl App {
             invalid("Invalid search text")
         );
         Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',id,'created_at',created_at,'recipients',recipients,'sender',sender,
-            'subject',subject,'message_id',message_ref,'size',size,'score',score,'reason',reason)
+            'subject',subject,'message_id',message_ref,'size',size,'score',score,'reason',reason,'antivirus_hold',antivirus_hold)
             FROM quarantine WHERE $1='' OR strpos(lower(concat_ws(' ',sender,array_to_string(recipients,' '),subject,message_ref,id)),lower($1))>0
             ORDER BY created_at DESC LIMIT 200").bind(query.trim()).fetch_all(&self.pool).await?)
     }
@@ -68,6 +68,11 @@ impl App {
         let mut notices = Vec::new();
         if release {
             let raw: Vec<u8> = row.get("raw");
+            let av = crate::antivirus::policy(&mut *tx).await?;
+            if av.inbound || row.get::<bool, _>("antivirus_hold") {
+                self.av_check(&av, crate::antivirus::Source::Review, Some(id), &raw, None)
+                    .await?;
+            }
             let parsed = mail::metadata(&raw).map_err(invalid)?;
             let mut plan = delivery_store::resolve(&mut tx, &recipients, false, &from).await?;
             ensure!(

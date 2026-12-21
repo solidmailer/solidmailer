@@ -199,6 +199,14 @@ try {
   );
   assert.equal(await page.evaluate(() => document.cookie), '');
   await page.getByRole('link', { name: 'Admin', exact: true }).click();
+  await page.getByRole('link', { name: 'Antivirus', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'ClamAV' })).toBeVisible();
+  await expect(page.getByLabel('Incoming mail', { exact: true })).not.toBeChecked();
+  await page.getByText('Attachment rules', { exact: true }).click();
+  await expect(page.getByLabel('Block risky file types')).toBeChecked();
+  await page.getByRole('button', { name: 'Save policy' }).click();
+  await expect(page.getByText('Antivirus settings saved.')).toBeVisible();
+  await page.screenshot({ path: path.join(artifacts, 'antivirus.png'), fullPage: true });
   await page.getByRole('link', { name: 'Mailboxes', exact: true }).click();
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
   const account = page.getByRole('dialog', { name: 'Create account', exact: true });

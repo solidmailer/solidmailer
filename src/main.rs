@@ -41,6 +41,9 @@ enum Command {
         /// Disable local Rspamd scanning at first setup.
         #[arg(long)]
         without_rspamd: bool,
+        /// Disable local antivirus scanning at first setup.
+        #[arg(long)]
+        without_clamav: bool,
         /// Extra local mail storage mounts (PostgreSQL, WAL or tablespaces).
         #[arg(long)]
         storage_volume: Vec<PathBuf>,
@@ -92,6 +95,13 @@ enum Command {
         domain: String,
         #[arg(long)]
         run: bool,
+    },
+    /// Inspect local antivirus, apply a JSON policy or run an administrator action.
+    Antivirus {
+        #[arg(long, conflicts_with = "action")]
+        apply: bool,
+        #[arg(value_enum)]
+        action: Option<solidmailer::antivirus::Action>,
     },
     /// Review outbound holds and per-mailbox spam learning.
     Guard {
@@ -649,6 +659,7 @@ fn main() -> Result<()> {
             | Command::Doctor
             | Command::ClientAccess { .. }
             | Command::Diagnostics { .. }
+            | Command::Antivirus { .. }
             | Command::Guard { .. }
             | Command::Admin(_)
             | Command::User(_)
@@ -758,6 +769,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
             data_dir,
             http_bind,
             without_rspamd,
+            without_clamav,
             storage_volume,
         } => {
             let database_url = std::env::var("SOLIDMAILER_DATABASE_URL")
@@ -767,6 +779,7 @@ async fn run(cli: Cli, mut inputs: Inputs) -> Result<()> {
                 data_dir,
                 http_bind,
                 setup_rspamd: !without_rspamd,
+                setup_clamav: !without_clamav,
                 storage_volumes: storage_volume,
                 ..Config::default()
             };
@@ -1452,6 +1465,20 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
             println!(
                 "{}",
                 serde_json::to_string_pretty(&app.diagnostic_history(&actor, &domain).await?)?
+            );
+        }
+        Command::Antivirus { apply, action } => {
+            let actor = administrator(&app).await?;
+            if apply {
+                app.set_antivirus(&actor, serde_json::from_reader(io::stdin().take(16384))?)
+                    .await?;
+            }
+            if let Some(action) = action {
+                app.antivirus_action(&actor, action).await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.antivirus_status(&actor).await?)?
             );
         }
         Command::Guard {

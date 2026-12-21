@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Context, bail};
+use anyhow::bail;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mail_auth::{
     AuthenticatedMessage, AuthenticationResults, DkimResult, DmarcResult, MessageAuthenticator,
@@ -11,11 +11,7 @@ use mail_auth::{
     spf::verify::SpfParameters,
 };
 use std::{net::IpAddr, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::OnceCell,
-    time::timeout,
-};
+use tokio::{sync::OnceCell, time::timeout};
 
 /// Reuse DNS caches and scanner connections. CLI invocations and servers
 /// without inbound mail need neither client.
@@ -37,6 +33,7 @@ pub(crate) struct Connection<'a> {
 pub(crate) struct Decision {
     pub score: f32,
     pub threshold: f32,
+    pub antivirus_hold: bool,
     pub hold: Option<&'static str>,
     pub junk: bool,
     pub allowed: bool,
@@ -179,10 +176,20 @@ impl App {
         }
         v.allowed = v.aligned && listed(&policy.allow_list, visible);
         if policy.antivirus {
-            match timeout(Duration::from_secs(25), clamd(raw)).await {
-                Ok(Ok(false)) => (),
-                Ok(Ok(true)) => bail!(Rejection("550 5.7.1 Malware detected\r\n")),
-                _ => bail!(Rejection(RETRY)),
+            let av = crate::antivirus::policy(&self.pool).await?;
+            if self
+                .av_check(
+                    &av,
+                    crate::antivirus::Source::Inbound,
+                    Some(c.trace),
+                    raw,
+                    None,
+                )
+                .await?
+            {
+                v.hold = Some("Antivirus policy");
+                v.antivirus_hold = true;
+                return Ok(v);
             }
         }
         if policy.rspamd {
@@ -417,28 +424,4 @@ impl Clients {
         );
         Ok(scan)
     }
-}
-async fn clamd(raw: &[u8]) -> Result<bool> {
-    let mut conn = tokio::net::UnixStream::connect("/run/clamav/clamd.ctl").await?;
-    conn.write_all(b"zINSTREAM\0").await?;
-    for chunk in raw.chunks(65536) {
-        conn.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
-        conn.write_all(chunk).await?;
-    }
-    conn.write_all(&[0; 4]).await?;
-    let mut buf = Vec::new();
-    loop {
-        ensure!(buf.len() < 4096, "Antivirus response too long");
-        let b = conn.read_u8().await?;
-        if b == 0 {
-            break;
-        }
-        buf.push(b);
-    }
-    let reply = std::str::from_utf8(&buf).context("Antivirus response")?;
-    ensure!(
-        reply == "stream: OK" || reply.ends_with(" FOUND"),
-        "Antivirus unavailable"
-    );
-    Ok(reply.ends_with(" FOUND"))
 }

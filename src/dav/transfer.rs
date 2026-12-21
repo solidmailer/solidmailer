@@ -97,6 +97,27 @@ impl App {
         let target_prefix = format!("{target}/");
         let source_paths:Vec<String>=sqlx::query_scalar("SELECT path FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($4 AND left(path,length($3))=$3)) ORDER BY path").bind(owner).bind(&source).bind(&source_prefix).bind(deep||moving).fetch_all(&mut *tx).await?;
         let source_size:i64=sqlx::query_scalar("SELECT COALESCE(sum(octet_length(content)),0)::bigint FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($4 AND left(path,length($3))=$3))").bind(owner).bind(&source).bind(&source_prefix).bind(deep||moving).fetch_one(&mut *tx).await?;
+        // A rename can change the attachment policy even for unchanged bytes.
+        if !collection && target.starts_with("files/") {
+            let av = crate::antivirus::policy(&mut *tx).await?;
+            if av.webdav {
+                let content: Vec<u8> = sqlx::query_scalar(
+                    "SELECT content FROM dav_nodes WHERE owner_id=$1 AND path=$2",
+                )
+                .bind(owner)
+                .bind(&source)
+                .fetch_one(&mut *tx)
+                .await?;
+                self.av_check(
+                    &av,
+                    crate::antivirus::Source::Webdav,
+                    None,
+                    &content,
+                    Some((&target, &source_type)),
+                )
+                .await?;
+            }
+        }
         let mut metadata = None;
         if !collection && matches!(parent_type.as_str(), "text/calendar" | "text/vcard") {
             let raw: Vec<u8> =

@@ -74,7 +74,7 @@ impl App {
           'connections',(SELECT numbackends FROM pg_stat_database WHERE datname=current_database()),
           'pending',(SELECT active FROM spool_total),'failed',(SELECT count(*) FROM queue WHERE status='failed' AND completed_at>now()-interval '24 hours'),
           'quarantine',(SELECT count(*) FROM quarantine),'analyzed',analyzed_at,'heartbeat',heartbeat_at,'heartbeat_ok',heartbeat_ok,
-          'rspamd',rspamd,'port',rspamd_port,'antivirus',antivirus,'reserve',reserve_mib) FROM operations,screening,traffic_policy")
+          'rspamd',rspamd,'port',rspamd_port,'antivirus',antivirus OR (SELECT outbound OR internal OR webdav FROM antivirus_policy),'reserve',reserve_mib) FROM operations,screening,traffic_policy")
             .fetch_one(&self.pool).await?;
         let scanner = if row["rspamd"] == true {
             let url = format!("http://127.0.0.1:{}/ping", row["port"]);
@@ -93,14 +93,7 @@ impl App {
             None
         };
         let clam = if row["antivirus"] == true {
-            Some(matches!(
-                tokio::time::timeout(
-                    Duration::from_millis(800),
-                    tokio::net::UnixStream::connect("/run/clamav/clamd.ctl")
-                )
-                .await,
-                Ok(Ok(_))
-            ))
+            Some(self.antivirus_healthy().await)
         } else {
             None
         };

@@ -1,8 +1,9 @@
 # Sending protection, diagnostics and migration
 
 These controls are in the server administration panel. The installer enables
-local Rspamd unless you select `--without-rspamd`. Updates retain your scanner
-settings. There is no new service to maintain or public port to open.
+local Rspamd unless you select `--without-rspamd`. [ClamAV](ANTIVIRUS.md) also
+runs by default unless you select `--without-clamav`. Updates retain your scanner
+settings. Neither scanner requires a public port.
 
 ## Protect outgoing mail
 

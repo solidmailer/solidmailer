@@ -4,6 +4,7 @@ import { Diagnostics } from './admin-safety';
 import { Spam, Deliverability, Quarantine, Routing } from './admin-delivery';
 import { Backups, Certificates, Hosts, Migrations, Updates } from './admin-system';
 import { Title } from './admin-tools';
+import { Antivirus } from './admin-antivirus';
 import { Fragment } from 'react';
 import { useEffect, useState } from 'react';
 import { api, bytes, date } from './api';
@@ -79,6 +80,7 @@ const navigation = [
   ['diagnostics', 'search', textLabel('Diagnostics'), textLabel('Delivery')],
   ['deliverability', 'check', textLabel('Deliverability'), textLabel('Delivery')],
   ['spam', 'shield', textLabel('Spam'), textLabel('Security')],
+  ['antivirus', 'shield', textLabel('Antivirus'), textLabel('Security')],
   ['quarantine', 'lock', textLabel('Quarantine'), textLabel('Security')],
   ['security', 'shield', textLabel('Authentication'), textLabel('Security')],
   ['certificates', 'lock', textLabel('Certificates'), textLabel('Security')],
@@ -170,6 +172,8 @@ export function Admin({
           <Deliverability notify={notify} />
         ) : section === 'spam' ? (
           <Spam notify={notify} />
+        ) : section === 'antivirus' ? (
+          <Antivirus notify={notify} />
         ) : section === 'quarantine' ? (
           <Quarantine notify={notify} />
         ) : section === 'certificates' ? (

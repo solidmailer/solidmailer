@@ -109,14 +109,15 @@ impl App {
         if let Err(e) = attempt {
             let limit = e.is::<crate::traffic::SendingLimit>();
             let retry = limit
+                || e.is::<crate::antivirus::Unavailable>()
                 || e.is::<sqlx::Error>()
                 || matches!(
                     core::classify_error(&e),
                     Some(CoreError::RateLimited | CoreError::Quota)
                 );
             sqlx::query("UPDATE scheduled_mail SET attempts=attempts+1,retry_at=now()+interval '10 minutes',
-               failure=CASE WHEN $2 AND attempts<143 THEN NULL ELSE 'Check recipients, sending limits or available storage' END WHERE id=$1")
-                .bind(id).bind(retry).execute(&self.pool).await?;
+               failure=CASE WHEN $2 AND attempts<143 THEN NULL WHEN $3 THEN 'Blocked by antivirus policy' ELSE 'Check recipients, sending limits or available storage' END WHERE id=$1")
+                .bind(id).bind(retry).bind(e.is::<crate::antivirus::Blocked>()).execute(&self.pool).await?;
             tracing::warn!(%id,"Scheduled submission deferred or failed");
         }
         Ok(true)

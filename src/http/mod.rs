@@ -86,6 +86,11 @@ impl IntoResponse for ApiError {
             Some(CoreError::Invalid(message)) => {
                 (StatusCode::BAD_REQUEST, "invalid", message.clone())
             }
+            None if self.0.is::<crate::antivirus::Unavailable>() => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scanner_unavailable",
+                "Antivirus temporarily unavailable".into(),
+            ),
             None => {
                 tracing::error!(error=%self.0,"HTTP operation failed");
                 (

@@ -103,6 +103,7 @@ fn failure(error: anyhow::Error) -> Response {
             Some(CoreError::Quota) => StatusCode::INSUFFICIENT_STORAGE,
             Some(CoreError::Invalid(_)) => StatusCode::BAD_REQUEST,
             Some(CoreError::RateLimited) => StatusCode::TOO_MANY_REQUESTS,
+            None if error.is::<crate::antivirus::Unavailable>() => StatusCode::SERVICE_UNAVAILABLE,
             None => {
                 tracing::debug!(error=%error,"DAV request failed");
                 if error.downcast_ref::<sqlx::Error>().is_some() {

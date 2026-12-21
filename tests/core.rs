@@ -21,6 +21,8 @@ mod native_http;
 #[path = "support/credential_sessions.rs"]
 mod credential_sessions;
 
+#[path = "support/antivirus.rs"]
+mod antivirus;
 #[path = "support/migration.rs"]
 mod migration;
 #[path = "support/operations.rs"]
@@ -204,6 +206,7 @@ impl Fixture {
             database_connections: 4,
             // The isolated database fixture has no local Rspamd service.
             setup_rspamd: false,
+            setup_clamav: false,
             ..Config::default()
         };
         let app = App::open(config).await.unwrap();

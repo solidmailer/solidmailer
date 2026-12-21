@@ -27,6 +27,7 @@ pub struct Settings {
     pub reject_dkim: bool,
     pub rspamd: bool,
     pub rspamd_port: i32,
+    #[serde(default)]
     pub antivirus: bool,
     pub defer_on_error: bool,
     pub junk_score: f32,
@@ -97,9 +98,9 @@ impl App {
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
         sqlx::query("UPDATE screening SET dmarc=$1,reject_spf=$2,reject_dkim=$3,rspamd=$4,rspamd_port=$5,
-        antivirus=$6,defer_on_error=$7,junk_score=$8,hold_score=$9,reject_score=$10,retention_days=$11,allow_list=$12,block_list=$13")
+        defer_on_error=$6,junk_score=$7,hold_score=$8,reject_score=$9,retention_days=$10,allow_list=$11,block_list=$12")
         .bind(s.dmarc).bind(s.reject_spf).bind(s.reject_dkim).bind(s.rspamd).bind(s.rspamd_port)
-        .bind(s.antivirus).bind(s.defer_on_error).bind(s.junk_score).bind(s.hold_score).bind(s.reject_score)
+        .bind(s.defer_on_error).bind(s.junk_score).bind(s.hold_score).bind(s.reject_score)
         .bind(s.retention_days).bind(s.allow_list).bind(s.block_list).execute(&mut *tx).await?;
         directory::audit(&mut tx, actor, "spam.updated", "").await?;
         tx.commit().await?;
@@ -163,6 +164,7 @@ impl App {
         .await?)
     }
     pub(crate) async fn trim_spam(&self) -> Result<()> {
+        sqlx::query("DELETE FROM antivirus_events WHERE created_at<now()-interval '30 days' OR created_at< (SELECT created_at FROM antivirus_events ORDER BY created_at DESC OFFSET 9999 LIMIT 1)").execute(&self.pool).await?;
         sqlx::query("DELETE FROM quarantine USING screening WHERE created_at<now()-retention_days*interval '1 day'").execute(&self.pool).await?;
         sqlx::query("DELETE FROM spam_reports WHERE created_at<now()-interval '90 days'")
             .execute(&self.pool)

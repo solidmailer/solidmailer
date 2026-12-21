@@ -1,6 +1,6 @@
 # Install solidMailer on a fresh Linux VPS
 
-Use a Linux VPS with an x86-64 or ARM64 CPU, at least 2 GiB free under `/var`, and
+Use a Linux VPS with an x86-64 or ARM64 CPU, 4 GiB RAM or more, at least 5 GiB free under `/var`, and
 systemd or OpenRC. Start with an updated OS image and a hostname such as
 `mail.example.com` for the VPS. The installer provisions PostgreSQL 19 and the
 solidMailer service account, then installs the signed static binary and embedded
@@ -14,26 +14,37 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-For v0.2.0 through v0.2.7, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+For v0.2.0 through v0.2.8, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
 database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.8/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.2.8
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.9/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.2.9
 ```
 
-Fresh installations include **Rspamd**. The installer uses your distribution's
+Fresh installations include **ClamAV and Rspamd** by default. FreshClam
+downloads verified signatures and checks for updates automatically. Allow
+several minutes on first start. Open **Security → Antivirus** after setup
+and run **Test scanner**. See [antivirus settings](ANTIVIRUS.md) for existing
+installations, quarantine and scan limits.
+
+**Rspamd** checks for spam. The installer uses your distribution's
 package and configures one local scanning worker. If Rspamd is already installed,
 it keeps the existing configuration. The scanner must answer on `127.0.0.1:11333`.
 The installer waits up to ten minutes for the first startup before creating the
 mail database. The web setup wizard enables scanning when you finish setup.
 
-For a smaller installation or if your repositories lack Rspamd, use
-`sudo sh install_solidmailer.sh --version 0.2.8 --without-rspamd` as the second command.
-This skips the scanner entirely and leaves built-in mail authentication enabled.
+Optional flags for the second command work independently.
+
+| Flag | Effect |
+| --- | --- |
+| `--without-clamav` | Skip ClamAV and FreshClam. Keep Rspamd and allow a 2 GiB minimum free disk check. |
+| `--without-rspamd` | Skip Rspamd and keep ClamAV. |
+| `--without-rspamd --without-clamav` | Skip both scanners. Built-in mail authentication remains enabled. |
+
 See [mail filtering](OPERATIONS.md#incoming-mail).
 
 Use `--no-start` for a [guided restore](BACKUPS.md#restore-to-a-fresh-vps)
@@ -157,7 +168,7 @@ switching versions. Rollback also requires a matching database generation.
 Existing app passwords keep their access. Review [client policies and rollback
 requirements](CLIENT-ACCESS.md#upgrade-and-rollback) before enabling restrictions.
 
-Updates from v0.2.0 through v0.2.7 preserve scanner settings and leave OS packages unchanged.
+Updates from v0.2.0 through v0.2.8 preserve scanner settings and leave OS packages unchanged.
 Before updating, review the new [outbound limits and Junk learning](PROTECTION-AND-MIGRATION.md).
 After updating, open **Spam** to adjust the defaults and **Diagnostics** to
 check the domain. No additional public ports are required.

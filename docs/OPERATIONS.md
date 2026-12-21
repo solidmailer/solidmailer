@@ -1,4 +1,4 @@
-# Operating solidMailer 0.2.8
+# Operating solidMailer 0.2.9
 
 See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
 client setup, delivery pacing and automated DNS and certificate maintenance.
@@ -33,11 +33,12 @@ sudo solidmailer system monitor
 
 The server calls `/checkv2` with message and SMTP metadata. Configure DNS
 reputation lists and any provider-specific access in Rspamd. These checks
-depend on the scanner's DNS resolver and enabled modules. Enable **Local
-ClamAV** only after installing clamd, updating its databases and allowing the
-service account to connect to `/run/clamav/clamd.ctl`. No scanner needs a
-public port. The default defers mail on scanner errors. Disable an unavailable
-scanner in the panel or run `sudo solidmailer spam rspamd false`.
+depend on the scanner's DNS resolver and enabled modules.
+
+[ClamAV](ANTIVIRUS.md) is enabled separately by default on fresh installations.
+Use `--without-clamav` to skip it. Open **Security → Antivirus** to check
+signatures, test detection and control incoming, internal, outgoing and WebDAV
+scans. No scanner needs a public port. Scanner outages defer protected mail.
 
 The default score thresholds are 6 for Junk, 12 for quarantine and 20 for
 rejection. Explicit scanner actions can also affect delivery. Review held
@@ -210,7 +211,7 @@ Use [the browser migration wizard](PROTECTION-AND-MIGRATION.md#copy-from-another
 to copy multiple IMAP mailboxes and DAV collections before a DNS change.
 The following commands cover the separate file and single-folder jobs.
 
-Versions 0.2.0 through 0.2.8 share database generation 6. For a migration from
+Versions 0.2.0 through 0.2.9 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

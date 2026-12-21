@@ -15,6 +15,7 @@ async fn init_enables_rspamd_at_setup_unless_explicitly_skipped() {
     use std::sync::Arc;
 
     assert!(Config::default().setup_rspamd);
+    assert!(Config::default().setup_clamav);
     for enabled in [true, false] {
         let mut f = Fixture::new().await;
         let config_path = f.app.config.data_dir.join("init.toml");
@@ -24,15 +25,22 @@ async fn init_enables_rspamd_at_setup_unless_explicitly_skipped() {
             .arg("init")
             .env("SOLIDMAILER_DATABASE_URL", &f.app.config.database_url);
         if !enabled {
-            init.arg("--without-rspamd");
+            init.arg("--without-rspamd").arg("--without-clamav");
         }
         assert!(init.status().await.unwrap().success());
         let config = Config::load(&config_path).unwrap();
         assert_eq!(config.setup_rspamd, enabled);
+        assert_eq!(config.setup_clamav, enabled);
+        Arc::get_mut(&mut f.app).unwrap().config.setup_clamav = config.setup_clamav;
         Arc::get_mut(&mut f.app).unwrap().config.setup_rspamd = config.setup_rspamd;
         f.admin().await;
         let policy = f.app.spam_settings(&f.operator().await).await.unwrap();
         assert_eq!(policy.rspamd, enabled);
+        assert_eq!(policy.antivirus, enabled);
+        let status = f.app.antivirus_status(&f.operator().await).await.unwrap();
+        for key in ["inbound", "outbound", "internal", "webdav"] {
+            assert_eq!(status["policy"][key], enabled);
+        }
         f.close().await;
     }
 }

@@ -76,6 +76,8 @@ pub struct Config {
     /// Direct delivery uses IPv4 until the operator configures IPv6 mail identity.
     pub outbound_ipv6: bool,
     pub setup_rspamd: bool,
+    pub setup_clamav: bool,
+    pub clamav_socket: PathBuf,
     pub outbound_relay: Option<Relay>,
 }
 
@@ -147,6 +149,8 @@ impl Default for Config {
             outbound_require_tls: false,
             outbound_ipv6: false,
             setup_rspamd: true,
+            setup_clamav: true,
+            clamav_socket: "/run/clamav/clamd.ctl".into(),
             outbound_relay: None,
         }
     }

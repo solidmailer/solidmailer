@@ -511,6 +511,13 @@ pub async fn rollback(config: &Config) -> Result<()> {
                 .fetch_one(&mut connection).await?;
             ensure!(!restricted,"Remove scoped or expiring app credentials and restore default client policies before rolling back to a release without these controls");
         }
+        if Version::parse(previous)? < Version::new(0,2,9) {
+            let mut connection=crate::db::maintenance(config).await?;
+            let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM antivirus_policy WHERE outbound OR internal OR webdav OR (started IS NOT NULL AND finished IS NULL))
+                OR EXISTS(SELECT FROM quarantine WHERE antivirus_hold) OR EXISTS(SELECT FROM screening WHERE antivirus)")
+                .fetch_one(&mut connection).await?;
+            ensure!(!active,"Stop rescans, resolve antivirus holds and disable scanning before rolling back to a version without these controls");
+        }
         activate(root, previous)?;
         service.run("start").await?;
         healthy(config, previous).await

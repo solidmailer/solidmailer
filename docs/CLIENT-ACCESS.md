@@ -76,7 +76,7 @@ Use `--revoke-all` only when all app passwords for that mailbox should stop
 working. The optional [admin API](API.md#client-access) supports the same
 policy and revocation operations.
 
-## Protocol support in v0.2.8
+## Protocol support in v0.2.9
 
 - IMAP, POP3 and SMTP submission support SASL PLAIN and LOGIN after TLS.
   A client may supply an initial response or wait for the challenge. Sending

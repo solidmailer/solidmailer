@@ -253,6 +253,18 @@ pub(crate) async fn persist(
 ) -> Result<Outcome> {
     let local: Vec<_> = plan.local.values().flatten().cloned().collect();
     if let Some(owner) = sender {
+        let av = crate::antivirus::policy(&mut **tx).await?;
+        let source = if av.outbound && (!plan.remote.is_empty() || !plan.forwards.is_empty()) {
+            Some(crate::antivirus::Source::Outbound)
+        } else if av.internal && (!plan.local.is_empty() || !plan.inboxes.is_empty()) {
+            Some(crate::antivirus::Source::Internal)
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            app.av_check(&av, source, Some(plan.trace), raw, None)
+                .await?;
+        }
         crate::guard::admit(tx, owner, plan.remote.len()).await?;
         crate::traffic::reserve(
             tx,

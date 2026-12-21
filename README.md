@@ -40,25 +40,26 @@ Start with a [supported distribution](docs/INSTALL.md), a public IP address and 
 Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.8/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.2.8
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.2.9/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.2.9
 ```
 
 1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
 2. Choose a server hostname, create the administrator and configure TLS. Add your first domain and mailbox.
 3. Publish the DNS records shown under **Admin → Domains**. Run **Check DNS** and `sudo solidmailer doctor`.
 
-The installer provisions PostgreSQL 19 and Rspamd and installs a systemd or OpenRC service.
-To skip Rspamd, add `--without-rspamd` to the second command.
+Fresh installs include PostgreSQL 19, Rspamd and [ClamAV](docs/ANTIVIRUS.md) with automatic signature updates.
+Plan for 4 GiB RAM and 5 GiB free under `/var` before installation.
+Add `--without-clamav` or `--without-rspamd` to skip either scanner. You can combine both flags.
 Use `https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/` for webmail.
 
-**Already running v0.2.0 through v0.2.7?** Verify a backup and run `sudo solidmailer update`.
+**Already running v0.2.0 through v0.2.8?** Verify a backup and run `sudo solidmailer update`.
 The updater preserves scanner settings, verifies the signed release manifest and checks the new service.
 Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 ## What you can run
 
-| Area | Included in v0.2.8 |
+| Area | Included in v0.2.9 |
 | --- | --- |
 | [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
 | [Webmail](docs/WEBMAIL.md) | Browser inbox, contacts, calendars and files, with an optional separate hostname |
@@ -67,6 +68,7 @@ Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 | [Mailboxes](docs/MAILBOXES.md) | Multiple domains, aliases, forwarding, Sieve filters, vacation replies and delegation |
 | [Administration](docs/ADMINISTRATION.md) | Separate admin accounts, optional two-factor authentication, TLS, Cloudflare DNS checks and log retention |
 | [Delivery](docs/MAIL-OPERATIONS.md) | DKIM signing, SPF and DMARC checks, local Rspamd, relay rules and a persistent queue |
+| [Antivirus](docs/ANTIVIRUS.md) | Local ClamAV scans, attachment rules, optional quarantine and stored mail rescans |
 | [Server protection](docs/PROTECTION-AND-MIGRATION.md) | Outgoing holds, mailbox spam learning and domain diagnostics |
 | [Migration](docs/PROTECTION-AND-MIGRATION.md#copy-from-another-provider) | Resumable IMAP, CalDAV and CardDAV copies in the admin panel |
 | [Recovery](docs/BACKUPS.md) | Scheduled encrypted backups, remote copies and mailbox recovery |

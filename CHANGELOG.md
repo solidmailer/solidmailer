@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.9 · 2026-12-21
+
+- Install [ClamAV and FreshClam](docs/ANTIVIRUS.md) alongside Rspamd by
+  default. Use `--without-clamav` or `--without-rspamd` independently.
+  Existing installations keep their scanner settings and packages on update.
+- Scan incoming, internal and outgoing messages, including scheduled mail
+  and external forwards. Check WebDAV files before writing them.
+- Block detections and risky attachment types. Optionally quarantine incoming
+  items for a fresh scan before release. Defer mail during scanner outages.
+- Check signatures, test detection, request updates and rescan stored mail
+  from **Security → Antivirus**, the CLI or the optional admin API.
+
 ## v0.2.8 · 2026-12-20
 
 - Give each device a [scoped app password](docs/CLIENT-ACCESS.md) with

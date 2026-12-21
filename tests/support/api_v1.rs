@@ -591,6 +591,7 @@ async fn admin_actions_use_the_same_data_and_keep_access_controls_private() {
         "traffic",
         "traffic/stats",
         "spam",
+        "antivirus",
         "transport",
         "notifications",
         "forwarders",

@@ -25,6 +25,10 @@ pub(super) fn panel_actions() -> Router<HttpState> {
             "/admin/diagnostics/analyze",
             post(diagnostic_analyze).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
+        .route(
+            "/admin/antivirus",
+            get(antivirus).put(antivirus_set).post(antivirus_action),
+        )
         .route("/admin/guard", get(guard).put(guard_set))
         .route("/admin/guard/{id}", post(guard_resolve))
         .route("/admin/migrations/sources", get(sources))
@@ -381,6 +385,30 @@ async fn diagnostic_analyze(
             .analyze_authentication(&actor.user, p.ip, &p.helo, &p.sender, &bytes)
             .await?,
     ))
+}
+async fn antivirus(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.antivirus_status(&actor.user).await?))
+}
+async fn antivirus_set(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<crate::antivirus::Policy>,
+) -> Result<StatusCode, ApiError> {
+    s.app.set_antivirus(&actor.user, p).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AntivirusAction {
+    action: crate::antivirus::Action,
+}
+async fn antivirus_action(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(p): Json<AntivirusAction>,
+) -> Result<StatusCode, ApiError> {
+    s.app.antivirus_action(&actor.user, p.action).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn guard(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     Ok(Json(s.app.guard_status(&actor.user).await?))

@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "solidmailer"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -3062,6 +3062,7 @@ dependencies = [
  "mailrs-sieve-core",
  "md-5 0.10.6",
  "md4",
+ "memchr",
  "percent-encoding",
  "proptest",
  "qrcode",

@@ -250,7 +250,10 @@ impl App {
         if settings.tls_status == "error" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM host_certificates WHERE status='error' OR expires_at<now()+interval '10 days')").fetch_one(&self.pool).await? {
             self.alert(None,"Certificate error","Automatic certificate issuance failed. Review the TLS status in the administration panel.").await?;
         }
-        let probe: bool=sqlx::query_scalar("SELECT ('services'=ANY(categories)) AND (rspamd OR antivirus OR heartbeat) FROM operations,screening")
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM antivirus_events WHERE created_at>now()-interval '1 hour' AND outcome IN ('blocked','flagged','held'))").fetch_one(&self.pool).await? {
+            self.alert(None,"Antivirus detection","An item triggered antivirus policy. Review Security → Antivirus in the administration panel.").await?;
+        }
+        let probe: bool=sqlx::query_scalar("SELECT ('services'=ANY(categories)) AND (rspamd OR antivirus OR (SELECT outbound OR internal OR webdav FROM antivirus_policy) OR heartbeat) FROM operations,screening")
             .fetch_one(&self.pool).await?;
         if probe {
             let status = self.sample().await?;

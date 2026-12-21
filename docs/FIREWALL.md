@@ -1,6 +1,6 @@
 # Firewall and network ports
 
-This guide covers the default service ports in solidMailer v0.2.8. Apply the
+This guide covers the default service ports in solidMailer v0.2.9. Apply the
 rules in both the VPS firewall and your provider firewall.
 
 For receiving Internet mail and using the built-in Let's Encrypt integration,
@@ -36,7 +36,7 @@ webmail, DAV and JMAP on 443 while restricting management, first test access
 to `https://YOUR_VPS_IP:8443/admin/` from a trusted IP. Then open **Admin →
 Server settings** and turn off public administration. Restrict 8443 to your
 trusted addresses. Keep PostgreSQL, the local HTTP metrics listener and scanner
-workers private. Rspamd uses `127.0.0.1:11333` and needs no inbound firewall
+workers private. ClamAV uses `/run/clamav/clamd.ctl`. Keep TCP 3310 closed and allow FreshClam outbound DNS and HTTPS. Rspamd uses `127.0.0.1:11333` and needs no inbound firewall
 rule. S3 backups, HTTPS alerts, MTA-STS and updates use outbound
 HTTPS. DNS lookups, including DNSSEC and reputation checks, need a working
 resolver.

@@ -99,6 +99,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     }
     let renewal = tokio::spawn(tls::maintain(app.clone(), manager));
     let mut delivery = tokio::spawn(crate::delivery::worker(app.clone(), cancel.clone()));
+    let rescan = tokio::spawn(app.clone().rescan_worker());
     let cleanup = tokio::spawn(housekeeping(app.clone()));
     let automation = tokio::spawn(crate::automation::worker(app.clone()));
     let scheduled = tokio::spawn(crate::jmap::scheduled_worker(app.clone()));
@@ -130,6 +131,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         delivery.abort();
         let _ = delivery.await;
     }
+    rescan.abort();
     cleanup.abort();
     automation.abort();
     scheduled.abort();
@@ -137,7 +139,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     monitor.abort();
     hooks.abort();
     let _ = tokio::join!(
-        renewal, cleanup, automation, monitor, backups, scheduled, hooks
+        renewal, cleanup, rescan, automation, monitor, backups, scheduled, hooks
     );
     app.pool.close().await;
     outcome

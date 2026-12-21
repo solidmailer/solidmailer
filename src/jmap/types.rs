@@ -99,6 +99,12 @@ pub fn error(error: anyhow::Error) -> Value {
         object.insert("type".into(), fault.kind.into());
         return Value::Object(object);
     }
+    if error.is::<crate::antivirus::Unavailable>() {
+        return json!({"type":"serverUnavailable","description":"Antivirus temporarily unavailable"});
+    }
+    if error.is::<crate::antivirus::Blocked>() {
+        return json!({"type":"forbiddenToSend","description":"Blocked by antivirus policy"});
+    }
     if error.is::<crate::traffic::SendingLimit>() {
         return json!({"type":"overQuota","description":"Hourly or daily sending limit reached"});
     }

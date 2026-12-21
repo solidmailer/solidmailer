@@ -242,6 +242,42 @@ async fn attempt_unless_stopping(
         .bind(blob)
         .fetch_one(&app.pool)
         .await?;
+    // Also covers forwards, automated messages, and jobs accepted under an older policy.
+    let av = crate::antivirus::policy(&app.pool).await?;
+    if av.outbound
+        && let Err(error) = app
+            .av_check(
+                &av,
+                crate::antivirus::Source::Outbound,
+                Some(id),
+                &raw,
+                None,
+            )
+            .await
+    {
+        let temporary = error.is::<crate::antivirus::Unavailable>();
+        let (status, description, delay) = if temporary {
+            (
+                "pending",
+                "Antivirus unavailable",
+                policy.delay(attempts).min(remaining.num_seconds().max(1)),
+            )
+        } else {
+            ("failed", "Blocked by antivirus policy", 0)
+        };
+        record_outcome(
+            app,
+            id,
+            lease,
+            owner,
+            &recipient,
+            status,
+            Some(description),
+            delay,
+        )
+        .await?;
+        return Ok(true);
+    }
     match crate::guard::inspect(app, &row, &raw).await? {
         crate::guard::Check::Send => (),
         crate::guard::Check::Deferred => return Ok(true),

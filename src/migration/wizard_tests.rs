@@ -42,6 +42,7 @@ async fn imap_and_dav_resume_verify_and_protect_local_changes() -> Result<()> {
         database_url: url.to_string(),
         data_dir: dir.path().to_path_buf(),
         setup_rspamd: false,
+        setup_clamav: false,
         ..Default::default()
     })
     .await?;

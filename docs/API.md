@@ -340,6 +340,7 @@ inventory endpoints above.
 | Delivery | `GET /queue`, `POST /queue/{id}/retry`, `POST /queue/{id}/restore`, `GET /tracking`, `POST /delivery-test`, `GET/PUT /transport`, `PUT /transport/{domain}` |
 | Reputation | `GET /reputation/{domain}`, `POST /reputation/{domain}/dkim/{action}`, `POST /reputation/{domain}/report` |
 | Spam | `GET/PUT /spam`, `GET /spam/reports`, `GET /quarantine`, `POST /quarantine/{id}` with `release` |
+| [Antivirus](ANTIVIRUS.md) | `GET/PUT/POST /antivirus` |
 | Outbound protection | `GET/PUT /guard`, `POST /guard/{mailbox-id}`, `GET /learning`, `DELETE /learning/{mailbox-id}` |
 | [Client access](#client-access) | `GET/PUT /protocols/access`, `DELETE /protocols/credentials/{mailbox}/{credential}` |
 | Diagnostics | `GET /diagnostics/{domain}`, `POST /diagnostics`, `POST /diagnostics/analyze` |
@@ -379,6 +380,13 @@ Use the `/api/v1/admin` prefix and an administrator key. Mutations need
 write access. See the [operator guide](PROTECTION-AND-MIGRATION.md) for
 limits, privacy and handling a paused mailbox.
 
+- `GET /antivirus` returns the scan policy, version, signature age, counters,
+  events and rescan progress. `PUT /antivirus` takes the complete `policy`
+  object with booleans `inbound`, `outbound`, `internal`, `webdav`, `quarantine`,
+  `dangerous`, `encrypted`, `mismatch` and `macros` plus integer `max_mib` (1–100).
+  `POST /antivirus` takes `{"action":"test"}`, `update`, `rescan` or `stop`.
+  Only installer-managed scanners accept the update request. These endpoints
+  require server administrator access. The API remains disabled by default.
 - `PUT /guard` accepts a complete policy. Defaults are
   `{"scan":true,"score":12,"burst":60,"hourly":500,"failures":50,"minimum":20,"learning":true}`.
   Use `GET /admin/queue?view=review` under `/api/v1` for held jobs.
