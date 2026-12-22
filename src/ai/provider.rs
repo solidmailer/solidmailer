@@ -34,11 +34,14 @@ fn request(client: &Client, r: &Route, key: &str, p: &Prompt) -> RequestBuilder 
             let mut body=json!({"model":r.model,"stream":false,"messages":chat,"options":{"num_predict":p.output}});
             if p.risk {
                 body["format"] = json!({
-                    "type":"object", "required":["risk","signals"], "additionalProperties":false,
+                    "type":"object", "required":["evidence","risk"], "additionalProperties":false,
                     "properties":{
-                        "risk":{"type":"string","enum":["low","medium","high"]},
-                        "signals":{"type":"array","maxItems":7,"items":{"type":"string",
-                            "enum":["payment_change","credentials","impersonation","urgency","reply_mismatch","suspicious_link","sensitive_data"]}}
+                        "evidence":{"type":"array","maxItems":7,"items":{
+                            "type":"object","required":["quote","signal"],"additionalProperties":false,
+                            "properties":{"quote":{"type":"string"},"signal":{"type":"string",
+                                "enum":["credentials","payment_change","impersonation","urgency","reply_mismatch","suspicious_link","sensitive_data"]}}
+                        }},
+                        "risk":{"type":"string","enum":["low","medium","high"]}
                     }
                 });
                 body["options"]["temperature"] = json!(0);

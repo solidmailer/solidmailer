@@ -53,8 +53,11 @@ manual action to check again. AI does not affect SMTP acceptance, mailbox
 placement, quarantine, forwarding or the local spam learner.
 
 Webmail shows medium and high risk warnings with explanations such as a
-request for credentials, impersonation or changed bank details. These are
-model judgments that can be wrong. Check important requests through an
+request for credentials, impersonation or changed bank details. The server
+checks quoted evidence against the supplied excerpt and verifies link and
+reply-domain indicators locally. It discards the quotes and unsupported
+signals. A warning without usable evidence leaves the mail unchecked.
+Matching words cannot establish intent. Models can still be wrong. Check important requests through an
 independent channel. Missing warnings do not establish that mail is safe.
 The server stores only fixed risk and reason codes, provider name,
 truncation flag and time alongside the message. Deleting the message clears

@@ -179,7 +179,7 @@ impl App {
         .await?;
         let response = provider::call(&client, route, &key, &input.prompt).await?;
         let result = if action.task == Task::Phishing {
-            content::assessment(&response.text).map(|a| json!({"risk":a}))
+            input.assessment(&response.text).map(|a| json!({"risk":a}))
         } else {
             Ok(json!({"text":response.text}))
         };

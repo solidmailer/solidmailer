@@ -33,7 +33,7 @@ async fn ai_permissions_privacy_delivery_and_concurrent_limits() {
         let sent=observed.clone();
         async move{
             let reply=match input["model"].as_str().unwrap(){
-                "risk"=>r#"{"risk":"high","signals":["payment_change","urgency"]}"#,
+                "risk"=>r#"{"risk":"high","evidence":[{"signal":"payment_change","quote":"changed payment details"},{"signal":"urgency","quote":"today"},{"signal":"credentials","quote":"invented"}]}"#,
                 "draft"=>"Here is my reply",
                 "translate"=>"Bonjour",
                 "fail"=>return Json(json!({"error":"private test key or message"})),
@@ -94,7 +94,7 @@ async fn ai_permissions_privacy_delivery_and_concurrent_limits() {
         "translation":{"provider":"ollama","model":"translate"},"reply":{"provider":"ollama","model":"draft"}}}});
     send(&api, "PUT", ADMIN, &admin, update.clone(), 204).await;
     assert!(
-        screening::inbound(&f, "Review 123456")
+        screening::inbound(&f, "Review changed payment details today 123456")
             .await
             .starts_with("250")
     );
@@ -115,6 +115,9 @@ async fn ai_permissions_privacy_delivery_and_concurrent_limits() {
         loop {
             let v = send(&api, "GET", &path, &token, Value::Null, 200).await;
             if v["risk"]["risk"] == "high" {
+                assert_eq!(v["risk"]["signals"], json!(["payment_change", "urgency"]));
+                assert!(v["risk"].get("evidence").is_none());
+                assert!(!v["risk"].to_string().contains("changed payment details"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
