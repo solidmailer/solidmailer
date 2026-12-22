@@ -812,3 +812,69 @@ textarea::placeholder {
 .client-policy .field select {
   width: 100%;
 }
+
+.ai-policy details,
+.ai-task,
+.ai-credential {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.ai-policy details > summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.ai-policy details[open] > summary {
+  margin-bottom: 16px;
+}
+.ai-policy .ai-task {
+  row-gap: 8px;
+  align-items: end;
+}
+.ai-task .text-button {
+  justify-self: start;
+}
+.ai-credential {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+.ai-credential .field {
+  flex: 1 1 200px;
+  margin: 0;
+}
+.mail-ai {
+  margin: 0 clamp(20px, 3vw, 30px) 18px;
+  overflow-wrap: anywhere;
+}
+.mail-ai > select {
+  display: inline-block;
+  width: auto;
+  max-width: 100%;
+  margin-right: 12px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.ai-review {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  padding: 16px;
+  border-radius: 10px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+.ai-review pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  font-family: inherit;
+  max-height: 42vh;
+  overflow: auto;
+  user-select: text;
+}
+.ai-review .checkbox {
+  margin-bottom: 12px;
+}
+.ai-review .inline-actions {
+  flex-wrap: wrap;
+}

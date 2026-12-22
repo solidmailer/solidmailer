@@ -96,6 +96,7 @@ function Workspace({
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
+  const [suggestion, suggest] = useState<string>();
   const [compose, setCompose] = useState<ComposeKind>();
   const [checked, check] = useState<string[]>([]);
   const [advanced, searchOptions] = useState(false);
@@ -697,6 +698,10 @@ function Workspace({
             email={message.data}
             folders={ordered}
             reply={setCompose}
+            suggest={(body) => {
+              suggest(body);
+              setCompose('reply');
+            }}
             open={open}
             notify={notify}
             edit={() => setCompose('edit')}
@@ -728,10 +733,12 @@ function Workspace({
           user={user}
           folders={ordered}
           kind={compose}
+          prefill={compose === 'reply' && suggestion ? { to: '', body: suggestion } : undefined}
           scheduled={undo}
           reply={compose !== 'new' && compose !== 'edit' ? message.data : undefined}
           initial={compose === 'edit' ? message.data : undefined}
           close={(draftChanged) => {
+            suggest(undefined);
             setCompose(undefined);
             if (!draftChanged) return;
             // Each save replaces the draft with a new Email id. Do not retain

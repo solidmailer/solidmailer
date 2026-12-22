@@ -703,8 +703,13 @@ async fn file_local(
         )
         .await?;
         if let Some(verdict) = verdict {
-            sqlx::query("INSERT INTO junk_verdicts(message,reason,score,junk) VALUES($1,$2::jsonb->>'reason',($2::jsonb->>'score')::real,$3)")
-              .bind(message).bind(verdict).bind(junk).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO junk_verdicts(message,reason,score,junk,ai_revision,ai_queued)
+              VALUES($1,$2::jsonb->>'reason',($2::jsonb->>'score')::real,$3,
+                (SELECT revision FROM ai_policy WHERE NOT $3 AND settings @> '{\"enabled\":true,\"automatic\":true}'
+                 AND ($2::jsonb->>'score')::real >= (settings->>'min_score')::real
+                 AND NOT EXISTS(SELECT 1 FROM ai_opt_out WHERE owner_id=$4)
+                 AND NOT EXISTS(SELECT 1 FROM teams WHERE owner_id=$4)),now())")
+              .bind(message).bind(verdict).bind(junk).bind(owner).execute(&mut **tx).await?;
         }
         sqlx::query("UPDATE exchange_events SET mapi_new_mail=true,mapi_flags=$4 WHERE owner_id=$1 AND collection_id=$2 AND source_id=$3 AND kind='message' AND operation='created'")
                 .bind(owner).bind(mailbox).bind(message).bind(if parsed.has_attachment { 16i32 } else { 0 }).execute(&mut **tx).await?;

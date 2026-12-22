@@ -104,6 +104,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     let automation = tokio::spawn(crate::automation::worker(app.clone()));
     let scheduled = tokio::spawn(crate::jmap::scheduled_worker(app.clone()));
     let backups = tokio::spawn(crate::snapshots::worker(app.clone()));
+    let ai = tokio::spawn(crate::ai::worker(app.clone()));
     let hooks = tokio::spawn(crate::mail_events::worker(app.clone()));
     let monitor = tokio::spawn(provider_loop(app.clone()));
     let outcome = tokio::select! {
@@ -137,9 +138,10 @@ pub async fn run(app: Arc<App>) -> Result<()> {
     scheduled.abort();
     backups.abort();
     monitor.abort();
+    ai.abort();
     hooks.abort();
     let _ = tokio::join!(
-        renewal, cleanup, rescan, automation, monitor, backups, scheduled, hooks
+        renewal, cleanup, rescan, automation, monitor, backups, scheduled, hooks, ai
     );
     app.pool.close().await;
     outcome

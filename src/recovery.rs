@@ -120,6 +120,13 @@ pub(crate) async fn finish(
     sqlx::raw_sql("DELETE FROM sync_states; DELETE FROM exchange_devices;")
         .execute(&mut *tx)
         .await?;
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('ai_policy') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        sqlx::query("UPDATE ai_policy SET settings=jsonb_set(settings,'{enabled}','false'),revision=gen_random_uuid()")
+            .execute(&mut *tx).await?;
+    }
     // A snapshot predates everything already sent from the original instance.
     // Preserve each draft and require an explicit cancellation and reschedule.
     let held_schedules=sqlx::query("UPDATE scheduled_mail SET failure='Restored draft. Cancel and reschedule to send.' WHERE failure IS NULL")

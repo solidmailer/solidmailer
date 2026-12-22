@@ -1,3 +1,4 @@
+import { aiSettings, mailAssistant } from './ai.mjs';
 import { serverTools, personalTools } from './workspace.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -41,6 +42,51 @@ if (fixture.scenario === 'domainless') {
     await browser.close();
   }
   process.exit(0);
+}
+async function importMail(raw) {
+  await page.evaluate(async (raw) => {
+    const owner = (await (await fetch('/api/me')).json()).id;
+    const request = async (name, args) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const wire = await fetch('/jmap', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
+            methodCalls: [[name, { accountId: owner, ...args }, 'seed']],
+          }),
+        });
+        const response = await wire.json();
+        const result = response.methodResponses?.[0];
+        const busyRead =
+          name === 'Mailbox/get' &&
+          (wire.status === 503 ||
+            (result?.[0] === 'error' && result[1]?.type === 'serverUnavailable'));
+        if (busyRead && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          continue;
+        }
+        if (!wire.ok || result?.[0] !== name)
+          throw new Error(
+            `Unable to prepare browser fixture ${name}: HTTP ${wire.status}, ${result?.[1]?.type || response.type || 'missing response'}`,
+          );
+        return result[1];
+      }
+    };
+    const boxes = await request('Mailbox/get', {});
+    const inbox = boxes.list.find((folder) => folder.role === 'inbox').id;
+    const blob = await (
+      await fetch(`/jmap/upload/${owner}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'message/rfc822' },
+        body: raw,
+      })
+    ).json();
+    const result = await request('Email/import', {
+      emails: { sample: { blobId: blob.blobId, mailboxIds: { [inbox]: true } } },
+    });
+    if (!result.created?.sample) throw new Error('Unable to import browser fixture');
+  }, raw);
 }
 const errors = [];
 const external = [];
@@ -253,6 +299,7 @@ try {
   await expect(page.getByLabel('Automatic certificates')).toHaveValue('off');
   await page.getByRole('button', { name: 'Close dialog' }).click();
   await serverTools(page, artifacts);
+  await aiSettings(page, artifacts);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByLabel('Username or delegated email')).toBeVisible();
   await page.goto(base);
@@ -330,6 +377,16 @@ try {
   await expect(
     page.getByRole('status').filter({ hasText: 'Message submitted for delivery.' }),
   ).toBeVisible();
+  await page.getByRole('link', { name: 'Account settings', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'AI privacy' })).toBeVisible();
+  await expect.poll(() => pendingJmap.size).toBe(0);
+  await importMail(
+    'From: Alex <alex@remote.example>\r\nReply-To: team@remote.example\r\nTo: admin@example.test\r\nSubject: Meeting notes\r\n\r\nPlease confirm our meeting.\r\n',
+  );
+  await page.getByRole('link', { name: 'Mail', exact: true }).click();
+  await page.getByRole('button', { name: /Meeting notes/ }).click();
+  await mailAssistant(page, artifacts);
+  assert.equal(submissionAttempts, 2);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
   await page.getByLabel('Email address', { exact: true }).fill('bob@example.test');
@@ -347,6 +404,8 @@ try {
     page.getByRole('heading', { name: 'Hello from the browser', exact: true }),
   ).toBeVisible();
   await expect(page.locator('article.reader .plain-message')).toHaveText(plainBody);
+  // Bob's mailbox is shared, so the assistant stays unavailable even to the owner.
+  await expect(page.getByLabel('AI assistant', { exact: true })).toHaveCount(0);
   await expect(page.locator('article.reader iframe')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Admin', exact: true })).toHaveCount(0);
   assert.equal(await page.evaluate(async () => (await fetch('/api/admin/users')).status), 403);
@@ -428,49 +487,7 @@ try {
     '<iframe src="https://attacker.invalid/frame"></iframe>' +
     '<form action="https://attacker.invalid/form"><input value="secret"><button>Submit</button></form>\r\n' +
     '--browser-mail\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n<img src="https://attacker.invalid/plain">\r\n--browser-mail--\r\n';
-  await page.evaluate(async (raw) => {
-    const owner = (await (await fetch('/api/me')).json()).id;
-    const request = async (name, args) => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const wire = await fetch('/jmap', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-            methodCalls: [[name, { accountId: owner, ...args }, 'seed']],
-          }),
-        });
-        const response = await wire.json();
-        const result = response.methodResponses?.[0];
-        const busyRead =
-          name === 'Mailbox/get' &&
-          (wire.status === 503 ||
-            (result?.[0] === 'error' && result[1]?.type === 'serverUnavailable'));
-        if (busyRead && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-          continue;
-        }
-        if (!wire.ok || result?.[0] !== name)
-          throw new Error(
-            `Unable to prepare browser fixture ${name}: HTTP ${wire.status}, ${result?.[1]?.type || response.type || 'missing response'}`,
-          );
-        return result[1];
-      }
-    };
-    const boxes = await request('Mailbox/get', {});
-    const inbox = boxes.list.find((folder) => folder.role === 'inbox').id;
-    const blob = await (
-      await fetch(`/jmap/upload/${owner}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'message/rfc822' },
-        body: raw,
-      })
-    ).json();
-    const result = await request('Email/import', {
-      emails: { hostile: { blobId: blob.blobId, mailboxIds: { [inbox]: true } } },
-    });
-    if (!result.created?.hostile) throw new Error('Unable to import browser fixture');
-  }, raw);
+  await importMail(raw);
   await page.getByRole('link', { name: 'Mail', exact: true }).click();
   await page.getByRole('button', { name: /An untrusted HTML message/ }).click();
   const frame = page.frameLocator('iframe[title="Message content"]');

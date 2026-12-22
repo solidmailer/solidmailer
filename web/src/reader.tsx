@@ -1,3 +1,4 @@
+import { MailAI } from './mail-ai';
 import { useState } from 'react';
 import { address, api, bytes, date, download, jmap, resourceBlob } from './api';
 import type { Get, Email, Mailbox, User } from './api';
@@ -11,6 +12,7 @@ export function Reader({
   email,
   folders,
   reply,
+  suggest,
   open,
   notify,
   edit,
@@ -21,6 +23,7 @@ export function Reader({
   user: User;
   email: Email;
   folders: Mailbox[];
+  suggest: (text: string) => void;
   reply: (kind: ComposeKind) => void;
   open: (email: Email) => void;
   notify: (msg: string, error?: boolean) => void;
@@ -246,6 +249,9 @@ export function Reader({
             )}
           </div>
         </header>
+        {!user.teamRights && (
+          <MailAI key={email.id} id={email.id} draft={!!email.keywords.$draft} reply={suggest} />
+        )}
         {expanded && (
           <div className="conversation">
             {conversation.loading ? (

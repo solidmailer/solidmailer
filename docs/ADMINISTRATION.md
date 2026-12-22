@@ -9,6 +9,12 @@ See [operations](OPERATIONS.md) for traffic tracking, site certificates,
 the optional admin hostname, alerts, spam quarantine, updates and migration.
 Use [Backups](BACKUPS.md) to create and verify an encrypted snapshot.
 
+## AI integration
+
+In **Integrations → Configure AI**, select a model for each task, limit access
+to specific domains or mailboxes and review usage. [AI setup and data sharing](AI.md)
+covers the local-only option and hosted providers. AI starts off.
+
 ## Management API
 
 Use **Admin → API** for `/api/v1` access, named keys, optional Basic Auth,

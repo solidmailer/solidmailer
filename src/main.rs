@@ -28,6 +28,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show AI routes and usage, or apply a revisioned JSON policy from stdin.
+    Ai {
+        #[arg(long)]
+        configure: bool,
+    },
     /// Print build and source information.
     Version,
     /// Run the server in the foreground (normally managed by systemd or OpenRC).
@@ -696,6 +701,7 @@ fn main() -> Result<()> {
     let data_operation = matches!(
         cli.command,
         Command::SetupToken
+            | Command::Ai { .. }
             | Command::Status
             | Command::Doctor
             | Command::ClientAccess { .. }
@@ -1277,6 +1283,21 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
             println!(
                 "{}",
                 serde_json::to_string_pretty(&app.transport_status(&actor).await?)?
+            );
+        }
+        Command::Ai { configure } => {
+            let actor = administrator(&app).await?;
+            if configure {
+                let mut data = zeroize::Zeroizing::new(Vec::new());
+                io::stdin().take(16385).read_to_end(&mut data)?;
+                ensure!(data.len() <= 16384, "AI settings must fit in 16 KiB");
+                let update = serde_json::from_slice(&data)
+                    .map_err(|_| anyhow::anyhow!("Invalid AI settings JSON"))?;
+                app.ai_update(&actor, update).await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.ai_admin(&actor).await?)?
             );
         }
         Command::Spam(command) => {

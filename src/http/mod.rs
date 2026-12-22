@@ -21,6 +21,7 @@ use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
 mod administration;
+mod ai;
 mod console;
 pub(crate) mod devices;
 mod directory;
@@ -263,6 +264,7 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
 fn panel_actions(max: usize) -> Router<HttpState> {
     Router::new()
         .merge(operations::panel_actions())
+        .merge(ai::routes())
         .merge(devices::panel())
         .route(
             "/admin/protocols/access",

@@ -1,3 +1,4 @@
+import { AdminAI } from './admin-ai';
 import { textLabel } from './ui';
 import { Monitoring, Notifications, History, TrafficConfig } from './admin-monitor';
 import { Diagnostics } from './admin-safety';
@@ -195,9 +196,20 @@ export function Admin({
           </>
         ) : section === 'api' ? (
           <AdminApi notify={notify} />
+        ) : section === 'integrations' && domain === 'ai' ? (
+          <AdminAI notify={notify} />
         ) : section === 'integrations' ? (
           <>
             <Title>Integrations</Title>
+            <section className="card">
+              <div className="card-heading">
+                <h2>AI</h2>
+                <a className="button secondary" href="#admin/integrations/ai">
+                  Configure AI
+                </a>
+              </div>
+              <p>Phishing checks, summaries, translations and reply drafts</p>
+            </section>
             <CloudflareConnection notify={notify} />
             <a href="#admin/notifications">External notifications &amp; monitoring</a>
           </>

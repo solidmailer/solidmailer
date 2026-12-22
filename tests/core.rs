@@ -1,3 +1,5 @@
+#[path = "support/ai.rs"]
+mod ai;
 #[path = "support/imap_scale.rs"]
 mod imap_scale;
 #[path = "support/mail_operations.rs"]

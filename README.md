@@ -22,6 +22,7 @@ A Rust mail server with webmail, calendars, contacts and a separate admin panel.
   <a href="https://www.solidmailer.dev/">Website</a> ·
   <a href="https://www.solidmailer.dev/install/">Install</a> ·
   <a href="https://www.solidmailer.dev/docs/">Documentation</a> ·
+  <a href="https://www.solidmailer.dev/ai/">AI features</a> ·
   <a href="https://www.solidmailer.dev/migration/">Migration</a> ·
   <a href="https://www.solidmailer.dev/changelog/">Changelog</a> ·
   <a href="https://www.solidmailer.dev/contributing/">Contribute</a>
@@ -34,14 +35,24 @@ A Rust mail server with webmail, calendars, contacts and a separate admin panel.
   </picture>
 </a>
 
+## Bring your own AI model
+
+Add [phishing warnings and a webmail assistant](https://www.solidmailer.dev/ai/).
+Use local **Ollama** for sensitive mail or connect **OpenAI, Anthropic Claude,
+Google Gemini or Venice AI**. Pick a model for each task in **Admin → Integrations → AI**.
+
+Check suspicious payment requests, summarize conversations, translate email and
+draft replies for review. AI starts off. You control which mailboxes have access
+and how much they can use. [Set up providers and privacy controls](docs/AI.md)
+
 ## Install on a fresh VPS
 
 Start with a [supported distribution](docs/INSTALL.md), a public IP address and a domain you control.
 Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.0/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.0
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.1/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.1
 ```
 
 1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
@@ -53,14 +64,14 @@ Plan for 4 GiB RAM and 5 GiB free under `/var` before installation.
 Add `--without-clamav` or `--without-rspamd` to skip either scanner. You can combine both flags.
 Use `https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/` for webmail.
 
-**Already running v0.2.0 through v0.2.9?** Verify a backup and run `sudo solidmailer update`.
+**Already running v0.2.0 through v0.3.0?** Verify a backup and run `sudo solidmailer update`.
 The updater preserves scanner settings, verifies the signed release manifest and checks the new service.
-Open **Admin → System → Updates** for package versions and scanner freshness. [Register the component worker](docs/UPDATES.md#existing-servers) once after an upgrade.
+Open **Admin → System → Updates** for package versions and scanner freshness. For installations created before v0.3.0, [register the component worker](docs/UPDATES.md#existing-servers) once.
 Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 ## What you can run
 
-| Area | Included in v0.3.0 |
+| Area | Included in v0.3.1 |
 | --- | --- |
 | [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
 | [Webmail](docs/WEBMAIL.md) | Browser inbox, contacts, calendars and files, with an optional separate hostname |
@@ -69,6 +80,7 @@ Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 | [Mailboxes](docs/MAILBOXES.md) | Multiple domains, aliases, forwarding, Sieve filters, vacation replies and delegation |
 | [Administration](docs/ADMINISTRATION.md) | Separate admin accounts, optional two-factor authentication, TLS, Cloudflare DNS checks and log retention |
 | [Delivery](docs/MAIL-OPERATIONS.md) | DKIM signing, SPF and DMARC checks, local Rspamd, relay rules and a persistent queue |
+| [Optional AI](docs/AI.md) | Phishing explanations, summaries, translations and reply suggestions with per-task models |
 | [Antivirus](docs/ANTIVIRUS.md) | Local ClamAV scans, attachment rules, optional quarantine and stored mail rescans |
 | [Server protection](docs/PROTECTION-AND-MIGRATION.md) | Outgoing holds, mailbox spam learning and domain diagnostics |
 | [Migration](docs/PROTECTION-AND-MIGRATION.md#copy-from-another-provider) | Resumable IMAP, CalDAV and CardDAV copies in the admin panel |

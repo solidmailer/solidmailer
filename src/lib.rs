@@ -1,4 +1,5 @@
 //! Shared state and management operations for solidMailer.
+pub mod ai;
 pub mod antivirus;
 pub mod api_access;
 pub mod auth;

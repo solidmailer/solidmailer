@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.1 · 2026-12-22
+
+- Bring your own model with [optional AI](docs/AI.md) in **Admin → Integrations**.
+  Choose OpenAI, Anthropic Claude, Google Gemini, Ollama or Venice AI per task.
+- Check for phishing manually or after delivery. Webmail explains warning signs
+  without changing existing spam, quarantine or antivirus decisions.
+- Summarize messages or conversations, translate mail and review replies in the editor.
+- Manage encrypted provider keys, local-only mode, masking, mailbox access,
+  request caps and estimated budgets. Use the panel, `solidmailer ai` or API v1.
+  AI stays off on fresh installs and upgrades.
+
 ## v0.3.0 · 2026-12-21
 
 - Manage [component updates](docs/UPDATES.md) under **Admin → System → Updates**.

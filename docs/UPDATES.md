@@ -28,7 +28,7 @@ Omit absent scanners, custom services and remote or shared databases from
 `--manage`. For a server with external PostgreSQL and local Rspamd only,
 use `--manage rspamd`. Omit the option for inventory and signed release
 updates only. Repeating setup replaces the list and turns automation off.
-On a fresh v0.3.0 installation the installer registers only the services it
+On a fresh installation since v0.3.0 the installer registers only the services it
 provisions. A server supplied with `--database-url-file` stays externally managed.
 
 The worker expects the standard installation paths, service names, local

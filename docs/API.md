@@ -477,3 +477,46 @@ database. The last two values switch automatic scanner security updates on and
 off. A successful response is HTTP 202. Poll the GET endpoint for `pending`,
 `running`, `finished`, `error` and the per-component `updated` timestamps.
 Never send a shell command, package name or repository URL.
+
+## AI
+
+The [optional AI service](AI.md) is independent of the public API switch.
+Use an administration key for configuration. Writes and connection tests
+require **Administration · Read and write**. Only a **Full webmail** key
+can call the mailbox actions for its bound mailbox.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/v1/admin/integrations/ai` | Read revision, settings, connected provider names and UTC monthly usage |
+| `PUT /api/v1/admin/integrations/ai` | Replace settings using the latest revision and optional key changes |
+| `POST /api/v1/admin/integrations/ai/test` | Send a fixed test with the saved task and revision |
+| `GET /api/v1/mail/ai` | Read availability and allowed models |
+| `PUT /api/v1/mail/ai` | Send `{"opted_out":true}` to disable AI for this mailbox and clear warnings |
+| `GET /api/v1/mail/ai/{message_id}` | Read options, revision, pending status and any assessment |
+| `POST /api/v1/mail/ai/{message_id}` | Run an enabled task with the revision from GET |
+
+For a local policy, start with the settings from GET. Example PUT body using
+an installed local model and allowing only one mailbox follows.
+
+```json
+{
+  "revision": "REPLACE_WITH_REVISION_FROM_GET",
+  "settings": {
+    "enabled": true,
+    "local_only": true,
+    "allow": ["me@example.com"],
+    "routes": {"summary": {"provider": "ollama", "model": "qwen3:4b"}}
+  }
+}
+```
+
+Omitted settings use defaults. An optional `keys` object accepts `openai`,
+`anthropic`, `gemini` and `venice`. Omit unchanged keys. Use null to remove a key.
+`budget_cents` is in US cents. Route prices `input_rate` and `output_rate` are
+in cents per million tokens. Usage `cost` is in millionths of a cent.
+
+A mailbox POST takes `revision` and `task`. Use `summary` with optional
+`thread: true`, `translation` with `language`, `reply` with optional `notes` or
+`phishing`. Responses include `messages`, `truncated` and either `text` or
+`risk`. A stale revision can return 409. Refresh settings and confirm the
+provider before retrying. Calls can incur costs. Avoid automatic retries.

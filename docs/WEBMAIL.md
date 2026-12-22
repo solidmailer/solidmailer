@@ -3,6 +3,12 @@
 The webmail client is embedded in the Rust server. It shares PostgreSQL and
 the mailbox, calendar, contacts and file collections used by native clients.
 
+## AI assistant
+
+When enabled, open an email and choose **AI assistant** to check for phishing,
+summarize the conversation, translate or draft a reply. See the [privacy and
+usage guide](AI.md) before sharing excerpts. Turn it off under **Account settings**.
+
 ## Choose a webmail address
 
 For example, use the following addresses for a server named `mail.example.com`.

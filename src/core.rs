@@ -79,6 +79,7 @@ pub struct App {
     pub response_bytes: Arc<Semaphore>,
     pub(crate) dummy_password: String,
     pub(crate) credential_key: crate::credentials::Key,
+    pub(crate) ai_slots: Semaphore,
     pub(crate) external_api_slots: Semaphore,
     pub(crate) dns_check_slots: Semaphore,
     pub(crate) antivirus: crate::antivirus::Scanner,
@@ -114,7 +115,7 @@ impl App {
         .fetch_optional(&pool)
         .await?;
         let integration_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM external_integrations UNION ALL SELECT 1 FROM console_factors)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM external_integrations UNION ALL SELECT 1 FROM service_secrets UNION ALL SELECT 1 FROM console_factors)")
                 .fetch_one(&pool)
                 .await?;
         let credential_key = if let Some((owner, credential, encrypted)) = verifier {
@@ -158,6 +159,7 @@ impl App {
             response_bytes: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             dummy_password: auth::hash_password(auth::token()).await?,
             credential_key,
+            ai_slots: Semaphore::new(3),
             external_api_slots: Semaphore::new(1),
             dns_check_slots: Semaphore::new(2),
             antivirus: Default::default(),

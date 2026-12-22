@@ -1,4 +1,4 @@
-# Operating solidMailer 0.3.0
+# Operating solidMailer 0.3.1
 
 See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
 client setup, delivery pacing and automated DNS and certificate maintenance.
@@ -212,7 +212,7 @@ Use [the browser migration wizard](PROTECTION-AND-MIGRATION.md#copy-from-another
 to copy multiple IMAP mailboxes and DAV collections before a DNS change.
 The following commands cover the separate file and single-folder jobs.
 
-Versions 0.2.0 through 0.3.0 share database generation 6. For a migration from
+Versions 0.2.0 through 0.3.1 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

@@ -1,5 +1,7 @@
 # Sending protection, diagnostics and migration
 
+See [optional AI phishing checks](AI.md#phishing-protection) for advisory warnings in webmail after delivery.
+
 These controls are in the server administration panel. The installer enables
 local Rspamd unless you select `--without-rspamd`. [ClamAV](ANTIVIRUS.md) also
 runs by default unless you select `--without-clamav`. Updates retain your scanner

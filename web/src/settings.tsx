@@ -1,3 +1,4 @@
+import { MailPrivacy } from './mail-ai';
 import { Teams, Devices } from './teams';
 import { Personal } from './personal';
 import { clean } from './rich-editor';
@@ -46,6 +47,7 @@ export function AccountSettings({
           </p>
         </div>
       </div>
+      <MailPrivacy />
       <Devices />
       <Teams notify={notify} />
       <Personal switched={switched} user={user} notify={notify} />
