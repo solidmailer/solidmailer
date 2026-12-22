@@ -34,7 +34,8 @@ Ollama runs separately. Install and size it for your model, bind it to
 loopback and [disable its cloud features](https://docs.ollama.com/faq)
 with `OLLAMA_NO_CLOUD=1`. solidMailer checks local model metadata for remote
 aliases before sharing an excerpt. Keep the local service under your control.
-The installer adds no model and opens no new port.
+Local inference can take up to three minutes per request. Hosted requests
+time out after 40 seconds. The installer adds no model and opens no new port.
 
 ## Phishing protection
 
@@ -62,7 +63,8 @@ the assessment. Rechecking replaces it. IMAP message bytes stay unchanged.
 ## Webmail assistant
 
 - **Summarize** works on the selected email. Choose the conversation option
-  to include up to four other recent messages in the same thread.
+  to include up to four other recent messages in the same thread. Additional
+  messages exclude drafts, trash, junk and messages marked for deletion.
 - **Translate** accepts a target language. The web interface stays in English.
 - **Draft a reply** accepts optional notes. Review the suggestion, then choose
   **Open in reply editor**. Normal reply addressing, autosave and sending rules

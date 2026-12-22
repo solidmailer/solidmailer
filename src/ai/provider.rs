@@ -9,6 +9,7 @@ pub(super) struct Response {
 }
 
 pub(super) struct Prompt {
+    pub risk: bool,
     pub system: String,
     pub input: String,
     pub output: i64,
@@ -29,8 +30,24 @@ fn request(client: &Client, r: &Route, key: &str, p: &Prompt) -> RequestBuilder 
             .header("x-goog-api-key",key)
             .json(&json!({"systemInstruction":{"parts":[{"text":p.system}]},
                 "contents":[{"role":"user","parts":[{"text":p.input}]}],"generationConfig":{"maxOutputTokens":p.output}})),
-        Provider::Ollama=>client.post("http://127.0.0.1:11434/api/chat")
-            .json(&json!({"model":r.model,"stream":false,"messages":chat,"options":{"num_predict":p.output}})),
+        Provider::Ollama => {
+            let mut body=json!({"model":r.model,"stream":false,"messages":chat,"options":{"num_predict":p.output}});
+            if p.risk {
+                body["format"] = json!({
+                    "type":"object", "required":["risk","signals"], "additionalProperties":false,
+                    "properties":{
+                        "risk":{"type":"string","enum":["low","medium","high"]},
+                        "signals":{"type":"array","maxItems":7,"items":{"type":"string",
+                            "enum":["payment_change","credentials","impersonation","urgency","reply_mismatch","suspicious_link","sensitive_data"]}}
+                    }
+                });
+                body["options"]["temperature"] = json!(0);
+            }
+            client.post("http://127.0.0.1:11434/api/chat")
+                // CPU-only models can take over a minute even for short mail.
+                .timeout(Duration::from_secs(180))
+                .json(&body)
+        }
     }
 }
 
@@ -187,6 +204,7 @@ mod tests {
         crate::tls::ensure_crypto_provider();
         let client = Client::new();
         let prompt = Prompt {
+            risk: false,
             system: "rules".into(),
             input: "sample".into(),
             output: 512,

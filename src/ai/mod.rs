@@ -141,6 +141,7 @@ impl App {
         let route = s.routes.get(&task).ok_or(CoreError::Forbidden)?;
         let key = self.ai_key(route.provider).await?;
         let prompt = provider::Prompt {
+            risk: false,
             system: "Reply with OK only.".into(),
             input: "Connection test".into(),
             output: 256,
@@ -217,7 +218,7 @@ impl App {
             SELECT j.message,j.ai_revision,j.ai_queued>now()-interval '24 hours' AND j.ai_revision=p.revision AS fresh,m.owner_id
             FROM junk_verdicts j JOIN messages m ON m.id=j.message CROSS JOIN ai_policy p
             WHERE j.ai_revision IS NOT NULL ORDER BY j.ai_queued LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
-            UPDATE junk_verdicts j SET ai_revision=NULL,ai_running=CASE WHEN c.fresh THEN now()+interval '60 seconds' END FROM candidate c WHERE j.message=c.message
+            UPDATE junk_verdicts j SET ai_revision=NULL,ai_running=CASE WHEN c.fresh THEN now()+interval '210 seconds' END FROM candidate c WHERE j.message=c.message
             RETURNING j.message,c.owner_id,c.ai_revision,c.fresh")
             .fetch_optional(&self.pool).await?;
         let Some((id, owner, revision, fresh)) = job else {

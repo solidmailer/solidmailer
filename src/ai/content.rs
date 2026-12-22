@@ -50,12 +50,13 @@ fn excerpt(raw: &[u8], limit: usize, redact: bool) -> Result<(Value, bool)> {
     let mut left = limit;
     let mut cut = false;
     for part in msg.text_body() {
-        if part.is_attachment()
-            || part.attachment_name().is_some()
-            || part
-                .content_disposition()
-                .is_some_and(|d| d.is_attachment())
-        {
+        // A text leaf can be part of a multipart attachment. The body list
+        // classifies leaves independently of their enclosing dispositions.
+        if std::iter::successors(Some(part), |p| p.parent()).any(|p| {
+            p.is_attachment()
+                || p.attachment_name().is_some()
+                || p.content_disposition().is_some_and(|d| d.is_attachment())
+        }) {
             continue;
         }
         let Some(value) = part.text() else { continue };
@@ -108,8 +109,22 @@ pub(super) async fn build(
         invalid("Only summaries support conversations")
     );
     if action.thread {
-        let mut more:Vec<Uuid>=sqlx::query_scalar("SELECT id FROM messages WHERE owner_id=$1 AND thread_id=(SELECT thread_id FROM messages WHERE owner_id=$1 AND id=$2) AND id<>$2 ORDER BY received_at DESC,id LIMIT 4")
-            .bind(owner).bind(id).fetch_all(&app.pool).await?;
+        // A thread can contain unsent drafts or discarded messages. Only
+        // the explicitly selected message may come from those folders.
+        let mut more: Vec<Uuid> = sqlx::query_scalar(
+            r"SELECT m.id FROM messages m
+              WHERE m.owner_id=$1 AND m.id<>$2
+              AND m.thread_id=(SELECT thread_id FROM messages WHERE owner_id=$1 AND id=$2)
+              AND (SELECT bool_and(COALESCE(b.role,'') NOT IN ('trash','junk','drafts')
+                         AND NOT (mm.flags && ARRAY['\Draft','\Deleted','$junk']::text[]))
+                   FROM mailbox_messages mm JOIN mailboxes b ON b.id=mm.mailbox_id
+                   WHERE mm.message_id=m.id AND b.owner_id=m.owner_id)
+              ORDER BY m.received_at DESC,m.id LIMIT 4",
+        )
+        .bind(owner)
+        .bind(id)
+        .fetch_all(&app.pool)
+        .await?;
         ids.append(&mut more);
     }
     let mut messages = vec![];
@@ -173,6 +188,7 @@ pub(super) async fn build(
     }
     Ok(Input {
         prompt: provider::Prompt {
+            risk: action.task == Task::Phishing,
             system: format!("{SYSTEM} {instruction}"),
             input: data.to_string(),
             output,
@@ -246,6 +262,22 @@ mod tests {
         }
         assert!(excerpt(raw, 3, true).unwrap().1);
     }
+    #[test]
+    fn omit_multipart_attachments_including_their_text_children() {
+        for header in [
+            "Content-Disposition: attachment",
+            "Content-Disposition: inline; filename=hidden.mime",
+            "Content-Disposition: attachment; filename=hidden.mime",
+        ] {
+            let raw = format!(
+                "Subject: outer\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: text/plain\r\n\r\nsafe\r\n--X\r\nContent-Type: multipart/alternative; boundary=Y\r\n{header}\r\n\r\n--Y\r\nContent-Type: text/plain\r\n\r\nprivate inside attachment\r\n--Y--\r\n--X--\r\n"
+            );
+            let (excerpt, _) = excerpt(raw.as_bytes(), 512, false).unwrap();
+            assert!(excerpt["text"].as_str().unwrap().contains("safe"));
+            assert!(!excerpt.to_string().contains("private"));
+        }
+    }
+
     #[test]
     fn no_free_form_risk_or_instructions() {
         assert!(assessment(r#"{"risk":"high","signals":["credentials"]}"#).is_ok());

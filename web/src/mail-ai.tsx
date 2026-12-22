@@ -120,7 +120,7 @@ export function MailAI({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
-    if (!data?.pending || manual || poll >= 15) return;
+    if (!data?.pending || manual || poll >= 42) return;
     const timer = setTimeout(() => tick((v) => v + 1), 5000);
     return () => clearTimeout(timer);
   }, [data, poll, manual]);

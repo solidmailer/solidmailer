@@ -127,6 +127,35 @@ async fn ai_permissions_privacy_delivery_and_concurrent_limits() {
     let request = json!({"revision":rev,"task":"summary","thread":true});
     send(&api, "POST", &path, &alice, request.clone(), 404).await;
     send(&api, "GET", &path, &alice, Value::Null, 404).await;
+    assert_eq!(f.app.messages(user.id, None, 5, 0).await.unwrap().len(), 1);
+    assert_eq!(first["format"]["type"], "object");
+    // All these messages are in the same conversation. Only the received
+    // message and the ordinary sent copy should be shared for a summary.
+    for (folder, flag, body) in [
+        ("Sent", None, "prior reply"),
+        ("Trash", None, "hidden trash"),
+        ("Junk", None, "hidden junk"),
+        ("Drafts", None, "hidden unsent"),
+        ("INBOX", Some("\\Draft"), "hidden draft flag"),
+        ("INBOX", Some("\\Deleted"), "hidden deleted flag"),
+        ("INBOX", Some("$junk"), "hidden junk flag"),
+    ] {
+        let mailbox = f.app.mailbox_named(user.id, folder).await.unwrap();
+        let raw = format!("From: sender@remote.test\r\nSubject: Review\r\n\r\n{body}\r\n");
+        let (added, _) = f
+            .app
+            .append(
+                user.id,
+                mailbox.id,
+                raw.into_bytes(),
+                flag.into_iter().map(String::from).collect(),
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE messages SET thread_id=(SELECT thread_id FROM messages WHERE id=$1) WHERE id=$2")
+            .bind(id).bind(added).execute(&f.app.pool).await.unwrap();
+    }
     for (task, output) in [
         ("summary", "Summary"),
         ("translation", "Bonjour"),
@@ -137,13 +166,18 @@ async fn ai_permissions_privacy_delivery_and_concurrent_limits() {
             "POST",
             &path,
             &token,
-            json!({"revision":rev,"task":task,"language":"French","notes":"Thank you"}),
+            json!({"revision":rev,"task":task,"language":"French","notes":"Thank you","thread":task=="summary"}),
             200,
         )
         .await;
         assert_eq!(result["text"], output);
+        let sent = events.recv().await.unwrap();
+        assert!(sent.get("format").is_none());
+        assert!(!sent.to_string().contains("hidden"));
+        assert_eq!(sent.to_string().contains("prior reply"), task == "summary");
+        assert_eq!(result["messages"], if task == "summary" { 2 } else { 1 });
     }
-    assert_eq!(f.app.messages(user.id, None, 5, 0).await.unwrap().len(), 1);
+
     let status = send(&api, "GET", ADMIN, &admin, Value::Null, 200).await;
     assert_eq!(status["connected"], json!([]));
     assert_eq!(status["usage"].as_array().unwrap().len(), 4);
