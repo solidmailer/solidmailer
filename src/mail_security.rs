@@ -46,6 +46,7 @@ impl App {
         address: &str,
         password: &str,
         peer: IpAddr,
+        login_revision: Option<Uuid>,
     ) -> Result<(Tx<'_>, User)> {
         ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
         ensure!(
@@ -68,6 +69,10 @@ impl App {
             return Err(CoreError::Unauthorized.into());
         }
         let mut tx = self.pool.begin().await?;
+        if let Some(revision) = login_revision {
+            ensure!(sqlx::query_scalar::<_,Uuid>("SELECT interface_revision FROM settings WHERE singleton AND webmail_enabled FOR SHARE")
+                .fetch_optional(&mut *tx).await?==Some(revision),CoreError::NotFound);
+        }
         let user:User=sqlx::query_as("SELECT id,COALESCE(sync_identity,id) AS sync_id,email,display_name,role,active,quota_bytes,change_seq
             FROM users WHERE id=$1 AND active AND email=$2 AND password_hash=$3 FOR UPDATE")
             .bind(id).bind(address).bind(hash).fetch_optional(&mut *tx).await?.ok_or(CoreError::Unauthorized)?;
@@ -79,7 +84,9 @@ impl App {
         password: &str,
         peer: IpAddr,
     ) -> Result<()> {
-        let (tx, user) = self.confirm_mail(&actor.email, password, peer).await?;
+        let (tx, user) = self
+            .confirm_mail(&actor.email, password, peer, None)
+            .await?;
         ensure!(user.id == actor.id, CoreError::Unauthorized);
         tx.commit().await?;
         Ok(())
@@ -91,8 +98,11 @@ impl App {
         code: &str,
         peer: IpAddr,
         agent: &str,
+        revision: Uuid,
     ) -> Result<Option<(User, String)>> {
-        let (mut tx, user) = self.confirm_mail(address, password, peer).await?;
+        let (mut tx, user) = self
+            .confirm_mail(address, password, peer, Some(revision))
+            .await?;
         let factor:Option<(Vec<u8>,i64)>=sqlx::query_as("SELECT seed,last_step FROM mail_factors WHERE owner_id=$1 AND pending_until IS NULL FOR UPDATE")
             .bind(user.id).fetch_optional(&mut *tx).await?;
         if let Some((encrypted, last)) = factor {
@@ -161,7 +171,7 @@ impl App {
             core::lock_owner(&mut tx, user.id).await?;
             tx
         } else {
-            let (tx, verified) = self.confirm_mail(&user.email, password, peer).await?;
+            let (tx, verified) = self.confirm_mail(&user.email, password, peer, None).await?;
             ensure!(verified.id == user.id, CoreError::Unauthorized);
             tx
         };

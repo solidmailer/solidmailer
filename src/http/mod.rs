@@ -27,6 +27,7 @@ pub(crate) mod devices;
 mod directory;
 mod mail_security;
 pub(crate) mod management_access;
+pub use management_access::ManagementListener;
 mod operations;
 mod organizer;
 mod v1;
@@ -374,6 +375,12 @@ pub fn router(state: HttpState) -> Router {
         .route("/api/credentials", get(credentials).post(create_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
         .route(
+            "/api/admin/web-interfaces",
+            get(management_access::interfaces)
+                .put(management_access::change_interfaces)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/api/admin/management-access",
             get(management_access::status)
                 .put(management_access::update)
@@ -476,6 +483,7 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
             "/api/login"
                 | "/api/setup"
                 | "/api/admin/management-access"
+                | "/api/admin/web-interfaces"
                 | "/api/admin/webmail"
                 | "/api/admin/logs/settings"
                 | "/api/admin/dns-identity"
@@ -617,7 +625,7 @@ async fn health(State(state): State<HttpState>) -> Result<StatusCode, ApiError> 
 async fn status(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
     let settings = state.app.settings().await?;
     Ok(Json(
-        json!({"configured":settings.configured,"hostname":settings.hostname,"webmail_hostname":settings.webmail_hostname,"version":crate::VERSION,"source":crate::SOURCE_URL}),
+        json!({"configured":settings.configured,"hostname":settings.hostname,"webmail_hostname":settings.webmail_hostname,"webmail_enabled":settings.webmail_enabled,"version":crate::VERSION,"source":crate::SOURCE_URL}),
     ))
 }
 
@@ -657,10 +665,14 @@ async fn login(State(state): State<HttpState>, request: Request) -> Result<Respo
         .peer
         .ip();
     let headers = request.headers().clone();
+    let grant = *request
+        .extensions()
+        .get::<crate::web_interfaces::Grant>()
+        .ok_or(CoreError::Forbidden)?;
     let Json(input) = Json::<Login>::from_request(request, &state)
         .await
         .map_err(|_| CoreError::Invalid("Invalid login request".into()))?;
-    mail_security::login(&state, &headers, input, peer).await
+    mail_security::login(&state, &headers, input, peer, grant.revision).await
 }
 
 async fn me(State(state): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {

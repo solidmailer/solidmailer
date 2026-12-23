@@ -6,6 +6,7 @@ interface Settings {
   hostname: string;
   url: string;
   enabled: boolean;
+  webmail_enabled: boolean;
   username: string;
 }
 
@@ -172,16 +173,24 @@ export function WebmailSettings({
             <section className="card">
               <div className="card-heading">
                 <h2>Webmail address</h2>
-                <span className="pill positive">
-                  {current.hostname ? 'Standalone' : 'Server address'}
+                <span className={current.webmail_enabled ? 'pill positive' : 'pill'}>
+                  {!current.webmail_enabled
+                    ? 'Disabled'
+                    : current.hostname
+                      ? 'Standalone'
+                      : 'Server address'}
                 </span>
               </div>
               <dl className="details">
                 <dt>Sign in</dt>
                 <dd>
-                  <a href={current.url} target="_blank" rel="noreferrer">
-                    {current.url}
-                  </a>
+                  {current.webmail_enabled ? (
+                    <a href={current.url} target="_blank" rel="noreferrer">
+                      {current.url}
+                    </a>
+                  ) : (
+                    <a href="#admin/settings">Enable in Server settings</a>
+                  )}
                 </dd>
                 <dt>Basic Auth</dt>
                 <dd>{current.enabled ? 'Enabled' : 'Off'}</dd>

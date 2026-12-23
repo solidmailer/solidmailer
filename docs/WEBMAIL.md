@@ -3,6 +3,12 @@
 The webmail client is embedded in the Rust server. It shares PostgreSQL and
 the mailbox, calendar, contacts and file collections used by native clients.
 
+Webmail starts enabled. Use [Server settings → Web interfaces](ADMINISTRATION.md#web-interfaces)
+or `sudo solidmailer webmail disable` to close all webmail sites and end
+active webmail sessions. Use `sudo solidmailer webmail enable` to reopen
+the saved sites. In `webmail status`, `enabled` describes webmail and
+`gate_enabled` describes the optional shared browser password.
+
 ## AI assistant
 
 When enabled, open an email and choose **AI assistant** to check for phishing,

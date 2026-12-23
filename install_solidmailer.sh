@@ -21,7 +21,7 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install_solidmailer.sh [--version 0.3.1] [--database-url-file /private/file]
+Usage: sh install_solidmailer.sh [--version 0.3.2] [--database-url-file /private/file]
                                 [--release-dir /path/to/signed/release]
                                 [--no-start] [--without-rspamd] [--without-clamav]
 

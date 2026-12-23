@@ -152,7 +152,7 @@ async fn domainless_setup_alerts_and_service_routing() {
     f.close().await;
 }
 
-fn code(key: &str, offset: i64) -> String {
+pub(super) fn code(key: &str, offset: i64) -> String {
     use ring::hmac;
     let seed = data_encoding::BASE32_NOPAD.decode(key.as_bytes()).unwrap();
     let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &seed);

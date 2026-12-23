@@ -36,6 +36,7 @@ pub struct Setup {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Update {
+    public_https: Option<bool>,
     enabled: bool,
     basic: Option<Basic>,
     allowed_ips: Vec<String>,
@@ -77,6 +78,7 @@ pub(crate) struct NewKey {
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct Policy {
+    public_https: bool,
     pub enabled: bool,
     pub basic_username: String,
     pub password_hash: Option<String>,
@@ -177,21 +179,42 @@ impl Prepared {
         .bind(self.rate)
         .execute(&mut **tx)
         .await?;
-        if !self.enabled {
-            // Keep the configured destination but never resume an old event backlog.
-            sqlx::raw_sql(
-                "UPDATE mail_webhook SET revision=gen_random_uuid(); DELETE FROM mail_webhook_jobs",
-            )
-            .execute(&mut **tx)
-            .await?;
-        }
-        sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'api.settings',$2)")
-            .bind(actor)
-            .bind(if self.enabled { "enabled" } else { "disabled" })
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
+        audit_change(tx, actor, self.enabled).await
     }
+}
+
+// The caller holds the settings lock and has checked the API revision.
+pub(crate) async fn switch(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Uuid,
+    enabled: bool,
+) -> Result<()> {
+    sqlx::query("UPDATE api_access SET enabled=$1,revision=gen_random_uuid() WHERE singleton")
+        .bind(enabled)
+        .execute(&mut **tx)
+        .await?;
+    audit_change(tx, actor, enabled).await
+}
+
+async fn audit_change(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Uuid,
+    enabled: bool,
+) -> Result<()> {
+    if !enabled {
+        // Keep the configured destination but never resume an old event backlog.
+        sqlx::raw_sql(
+            "UPDATE mail_webhook SET revision=gen_random_uuid(); DELETE FROM mail_webhook_jobs",
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query("INSERT INTO audit_log(actor_id,action,target) VALUES($1,'api.settings',$2)")
+        .bind(actor)
+        .bind(if enabled { "enabled" } else { "disabled" })
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 impl Policy {
@@ -207,7 +230,7 @@ impl Policy {
 impl App {
     pub(crate) async fn api_policy(&self) -> Result<Policy> {
         Ok(sqlx::query_as(
-            "SELECT enabled,basic_username,password_hash,allowed_ips,requests_per_minute,revision
+            "SELECT public_https,enabled,basic_username,password_hash,allowed_ips,requests_per_minute,revision
             FROM api_access WHERE singleton",
         )
         .fetch_one(&self.pool)
@@ -226,7 +249,7 @@ impl App {
         .fetch_all(&self.pool)
         .await?;
         Ok(
-            json!({"enabled":p.enabled,"basic_username":p.basic_username,"allowed_ips":p.allowed_ips,
+            json!({"enabled":p.enabled,"public_https":p.public_https,"basic_username":p.basic_username,"allowed_ips":p.allowed_ips,
             "requests_per_minute":p.requests_per_minute,"revision":p.revision,"keys":keys,"webhook":self.hook_status().await?}),
         )
     }
@@ -260,6 +283,16 @@ impl App {
         prepared.revision = Some(input.revision);
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
+        if let Some(public) = input.public_https {
+            ensure!(
+                public || crate::web_interfaces::management_address(&self.config).is_some(),
+                invalid("Keep a separate management listener enabled")
+            );
+            sqlx::query("UPDATE api_access SET public_https=$1 WHERE singleton")
+                .bind(public)
+                .execute(&mut *tx)
+                .await?;
+        }
         prepared.save(&mut tx, actor.id).await?;
         tx.commit().await?;
         Ok(())
@@ -396,6 +429,7 @@ mod tests {
         assert!(network("invalid").is_err());
         assert!(network("::ffff:192.0.2.1/128").is_err());
         let mut policy = Policy {
+            public_https: true,
             enabled: true,
             basic_username: String::new(),
             password_hash: None,

@@ -239,7 +239,7 @@ impl App {
             .execute(&mut *tx)
             .await?;
         let token = if sign_in {
-            console::issue(&mut tx, id).await?
+            console::issue(&mut tx, id, None).await?
         } else {
             String::new()
         };

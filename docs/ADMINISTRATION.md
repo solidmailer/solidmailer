@@ -9,6 +9,75 @@ See [operations](OPERATIONS.md) for traffic tracking, site certificates,
 the optional admin hostname, alerts, spam quarantine, updates and migration.
 Use [Backups](BACKUPS.md) to create and verify an encrypted snapshot.
 
+## Web interfaces
+
+Open **Admin → Server settings → Web interfaces** as a server administrator.
+New servers enable administration on 443 and 8443, enable webmail and leave
+the REST API off. First-run setup stays available until you finish it.
+
+| Administration panel | Access after setup |
+| --- | --- |
+| Public HTTPS | Port 443, optionally with a dedicated admin hostname. Port 8443 is also enabled by default. |
+| Management port only | Port 8443. Restrict it to trusted addresses in the firewall. |
+| Local only | Direct loopback on the management listener, for example via SSH. |
+| Disabled | The panel and its browser endpoints return 404 on all hosts. |
+
+Select **Review changes**. Confirm with your current password and, if enrolled,
+a fresh six-digit authenticator code. Changing the panel signs out all server
+and domain administrators and clears browser unlocks. Keep CLI access.
+Turning off webmail ends mailbox browser sessions across all sites. Both
+switches preserve hostnames and extra passwords. SMTP, IMAP, POP3, JMAP, DAV
+and certificate renewal keep running.
+
+The [REST API](API.md) has its own switch and public listener policy. An
+enabled API remains usable with existing keys when the panel is off. Check
+**Admin → API** before closing the panel. Disabling a web interface leaves
+the shared HTTPS listener running for other services.
+
+### Check or recover panel access
+
+```sh
+sudo solidmailer doctor --panel
+sudo solidmailer doctor --recover-panel
+```
+
+The first command reports the active mode, saved scope, listener addresses,
+local TCP reachability, active administrator count and recovery instructions.
+The second adds up to 30 minutes of loopback access if needed. It preserves
+your normal policy, administrator password, optional management password and
+two-factor authentication. Use the SSH command in the report from your workstation.
+For the default IPv4 listener, replace `USER@SERVER` with your SSH login.
+
+```sh
+ssh -N -L 127.0.0.1:18443:127.0.0.1:8443 USER@SERVER
+```
+
+Keep the tunnel open and visit `https://127.0.0.1:18443/admin/`. Check the
+server certificate fingerprint before entering credentials. Local access needs
+a separate management listener bound to loopback or a wildcard address.
+Keep reverse proxies away from the management listener. If the service is down,
+check `sudo solidmailer status` and the listener configuration first.
+
+### CLI controls
+
+```sh
+sudo solidmailer webpanel status
+sudo solidmailer webpanel disable
+sudo solidmailer webpanel enable --for 30m
+sudo solidmailer webpanel enable --mode local
+sudo solidmailer webmail status
+sudo solidmailer webmail disable
+sudo solidmailer webmail enable
+```
+
+Each line is a separate operation. Plain `webpanel enable` restores the saved
+scope, which can include public HTTPS. Choose `--mode public`, `restricted`
+or `local` to change it. Explicit public mode enables both listeners. A
+duration from 1 second to 24 hours (`30s`, `30m`, `2h`) closes the panel
+when time runs out, including across restarts. `webpanel disable` cancels
+temporary and recovery access immediately. Use [account recovery](#recovery-and-local-access)
+if you also lost your administrator credentials.
+
 ## AI integration
 
 In **Integrations → Configure AI**, select a model for each task, limit access

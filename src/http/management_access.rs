@@ -114,6 +114,37 @@ pub fn hostname(headers: &HeaderMap) -> String {
         .unwrap_or_default()
 }
 
+#[derive(sqlx::FromRow)]
+struct Routes {
+    configured: bool,
+    admin_hostname: String,
+    admin_on_https: bool,
+    api_public: bool,
+    panel_management: bool,
+    panel_local_only: bool,
+    panel_available: bool,
+    panel_until: Option<chrono::DateTime<chrono::Utc>>,
+    rescue: Option<chrono::DateTime<chrono::Utc>>,
+    revision: uuid::Uuid,
+    webmail_hostname: String,
+    webmail_enabled: bool,
+    alias: Option<bool>,
+}
+
+// Only the actual management listener can admit SSH-forwarded traffic.
+// Never infer either the listener or the peer address from a forwarded header.
+fn local_request(request: &Request, host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+        && request
+            .extensions()
+            .get::<Transport>()
+            .is_some_and(|t| t.secure && t.peer.ip().to_canonical().is_loopback())
+        && !request.headers().keys().any(|k| {
+            matches!(k.as_str(), "forwarded" | "x-real-ip" | "cf-connecting-ip")
+                || k.as_str().starts_with("x-forwarded-")
+        })
+}
+
 pub(super) async fn browser_access(
     State(state): State<HttpState>,
     mut request: Request,
@@ -129,24 +160,45 @@ pub(super) async fn browser_access(
     }
     let host = hostname(request.headers());
     let management = request.extensions().get::<ManagementListener>().is_some();
-    let (webmail,console,public,alias,configured):(String,String,bool,Option<bool>,bool)=match sqlx::query_as(
-        "SELECT webmail_hostname,admin_hostname,admin_on_https,(SELECT w.domain IS NULL OR d.active FROM webmail_hosts w LEFT JOIN domains d ON d.name=w.domain WHERE w.hostname=$1),configured FROM settings WHERE singleton"
+    let routes:Routes=match sqlx::query_as(
+        "SELECT configured,admin_hostname,admin_on_https,panel_management,panel_local_only,
+         panel_enabled AND (panel_until IS NULL OR panel_until>clock_timestamp()) AS panel_available,
+         panel_until,CASE WHEN panel_recovery_until>clock_timestamp() THEN panel_recovery_until END AS rescue,
+         interface_revision AS revision,webmail_hostname,webmail_enabled,
+         (SELECT public_https FROM api_access WHERE singleton) AS api_public,
+         (SELECT w.domain IS NULL OR d.active FROM webmail_hosts w LEFT JOIN domains d ON d.name=w.domain WHERE w.hostname=$1) AS alias
+         FROM settings WHERE singleton"
     ).bind(&host).fetch_one(&state.app.pool).await{Ok(v)=>v,Err(e)=>return ApiError::from(e).into_response()};
+    let webmail = routes.webmail_hostname;
+    let console = routes.admin_hostname;
     let is_console = !console.is_empty() && host == console;
-    if configured
-        && !management
-        && (automation
-            || admin_page
-            || admin_api
-            || path == "/admin"
-            || path == "/api/setup"
-            || path == "/setup")
-        && (!public || (!console.is_empty() && !is_console))
-    {
+    let standalone = matches_host(request.headers(), &webmail) || routes.alias == Some(true);
+    let public_host = console.is_empty() || is_console;
+    if routes.alias == Some(false) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if automation {
+        if !routes.configured || standalone || (!management && (!routes.api_public || !public_host))
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return next.run(request).await;
+    }
+    let local = management && local_request(&request, &host);
+    let normal = routes.panel_available
+        && if management {
+            routes.panel_management && (!routes.panel_local_only || local)
+        } else {
+            routes.admin_on_https && public_host
+        };
+    let rescue = local && routes.rescue.is_some();
+    let panel = !routes.configured || normal || rescue;
+    let mail = !routes.configured || routes.webmail_enabled;
+    if !panel && (admin_page || admin_api || matches!(path, "/admin" | "/setup" | "/api/setup")) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if is_console && !management {
-        if !public {
+        if !panel {
             return StatusCode::NOT_FOUND.into_response();
         }
         if path == "/" {
@@ -156,18 +208,27 @@ pub(super) async fn browser_access(
             return StatusCode::NOT_FOUND.into_response();
         }
     }
-    if alias == Some(false) {
+    if !mail
+        && (standalone
+            || path == "/"
+            || mail_api(path)
+            || path == "/api/branding"
+            || (!panel
+                && matches!(
+                    path,
+                    "/app.js"
+                        | "/app.css"
+                        | "/api/status"
+                        | "/assets/mark.svg"
+                        | "/assets/icon192.png"
+                        | "/assets/icon512.png"
+                        | "/manifest.webmanifest"
+                        | "/sw.js"
+                )))
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let standalone = matches_host(request.headers(), &webmail) || alias == Some(true);
-    if automation {
-        // Use the administration surface but never grant access via a browser
-        // cookie or replace the API's own authentication challenge.
-        if !configured || standalone {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        return next.run(request).await;
-    }
+    let login = matches!(path, "/api/admin/login" | "/api/login");
     let gate = if standalone {
         if !mail_path(path) {
             return StatusCode::NOT_FOUND.into_response();
@@ -243,7 +304,19 @@ pub(super) async fn browser_access(
             request.headers_mut().remove(header::AUTHORIZATION);
         }
     }
-    if standalone {
+    if login {
+        request
+            .extensions_mut()
+            .insert(crate::web_interfaces::Grant {
+                revision: routes.revision,
+                until: if normal {
+                    routes.panel_until
+                } else {
+                    routes.rescue
+                },
+            });
+    }
+    if standalone || !panel {
         request.extensions_mut().insert(WebmailOnly);
     }
     let mut response = next.run(request).await;
@@ -370,7 +443,7 @@ pub(super) async fn webmail_status(
         state.app.config.webmail_url(&status.hostname)
     };
     Ok(Json(
-        json!({"hostname":status.hostname,"url":url,"enabled":status.enabled,"username":status.username}),
+        json!({"hostname":status.hostname,"url":url,"webmail_enabled":state.app.settings().await?.webmail_enabled,"enabled":status.enabled,"username":status.username}),
     ))
 }
 pub(super) async fn update_webmail(
@@ -389,4 +462,35 @@ pub(super) async fn update_webmail(
             .set_webmail_access(Some(&actor.user), input)
             .await?,
     ))
+}
+
+pub(super) async fn interfaces(
+    State(state): State<HttpState>,
+    actor: Actor,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.app.require_admin(&actor.user).await?;
+    let mut result = state.app.web_interfaces().await?;
+    result["two_factor"] = state.app.console_profile(&actor.user).await?["two_factor"].clone();
+    Ok(Json(result))
+}
+
+pub(super) async fn change_interfaces(
+    State(state): State<HttpState>,
+    Extension(t): Extension<Transport>,
+    actor: Actor,
+    Json(input): Json<crate::web_interfaces::Update>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !t.secure {
+        return Err(CoreError::Forbidden.into());
+    }
+    let signed_out = state
+        .app
+        .change_interfaces(
+            &actor.user,
+            actor.session.as_deref().ok_or(CoreError::Unauthorized)?,
+            t.peer.ip(),
+            input,
+        )
+        .await?;
+    Ok(Json(json!({"signed_out":signed_out})))
 }

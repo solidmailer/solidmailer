@@ -1,3 +1,4 @@
+import { WebInterfaces } from './admin-interfaces';
 import { AdminAI } from './admin-ai';
 import { textLabel } from './ui';
 import { Monitoring, Notifications, History, TrafficConfig } from './admin-monitor';
@@ -189,7 +190,7 @@ export function Admin({
         ) : section === 'settings' ? (
           <>
             <Title>Server settings</Title>
-            <Hosts notify={notify} consoleOnly />
+            <WebInterfaces notify={notify} />
             <Routing notify={notify} />
             <TrafficConfig notify={notify} />
             <a href="#admin/security">Server identity &amp; TLS</a>

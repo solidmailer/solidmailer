@@ -51,8 +51,8 @@ Start with a [supported distribution](docs/INSTALL.md), a public IP address and 
 Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.1/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.1
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.2/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.2
 ```
 
 1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
@@ -64,14 +64,18 @@ Plan for 4 GiB RAM and 5 GiB free under `/var` before installation.
 Add `--without-clamav` or `--without-rspamd` to skip either scanner. You can combine both flags.
 Use `https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/` for webmail.
 
-**Already running v0.2.0 through v0.3.0?** Verify a backup and run `sudo solidmailer update`.
+Choose [web interfaces](docs/ADMINISTRATION.md#web-interfaces) under **Admin → Server settings**.
+Administration and webmail start on. The REST API starts off.
+Run `sudo solidmailer doctor --panel` to check admin access.
+
+**Already running v0.2.0 through v0.3.1?** Verify a backup and run `sudo solidmailer update`.
 The updater preserves scanner settings, verifies the signed release manifest and checks the new service.
 Open **Admin → System → Updates** for package versions and scanner freshness. For installations created before v0.3.0, [register the component worker](docs/UPDATES.md#existing-servers) once.
 Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 ## What you can run
 
-| Area | Included in v0.3.1 |
+| Area | Included in v0.3.2 |
 | --- | --- |
 | [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
 | [Webmail](docs/WEBMAIL.md) | Browser inbox, contacts, calendars and files, with an optional separate hostname |

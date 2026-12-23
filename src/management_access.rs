@@ -232,9 +232,14 @@ impl PreparedWebmail {
 
 async fn issue(tx: &mut Transaction<'_, Postgres>, version: Uuid) -> Result<String> {
     let token = auth::token();
+    // Also bound the extra Basic Auth unlock to temporary panel access.
+    // Apply this to cookies issued when changing the gate itself, too.
     sqlx::query(
         "INSERT INTO browser_access_sessions(token_hash,access_version,expires_at)
-            VALUES ($1,$2,now()+interval '12 hours')",
+            SELECT $1,$2,LEAST(now()+interval '12 hours',
+                CASE WHEN portal='management' AND panel_enabled AND panel_until>now() THEN panel_until END,
+                CASE WHEN portal='management' AND panel_recovery_until>now() THEN panel_recovery_until END)
+            FROM browser_access CROSS JOIN settings WHERE singleton AND version=$2",
     )
     .bind(auth::digest(&token))
     .bind(version)

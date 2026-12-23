@@ -81,10 +81,14 @@ pub struct UpdateProfile {
     pub password: String,
 }
 
-pub(crate) async fn issue(tx: &mut Tx<'_>, principal: Uuid) -> Result<String> {
+pub(crate) async fn issue(
+    tx: &mut Tx<'_>,
+    principal: Uuid,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<String> {
     let token = auth::token();
-    sqlx::query("INSERT INTO console_sessions(token_hash,principal,expires_at) VALUES($1,$2,now()+interval '12 hours')")
-        .bind(auth::digest(&token)).bind(principal).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO console_sessions(token_hash,principal,expires_at) VALUES($1,$2,LEAST(now()+interval '12 hours',$3::timestamptz))")
+        .bind(auth::digest(&token)).bind(principal).bind(until).execute(&mut **tx).await?;
     Ok(token)
 }
 
@@ -150,6 +154,17 @@ impl App {
         code: &str,
         peer: IpAddr,
     ) -> Result<Option<(User, String)>> {
+        self.routed_login(login, password, code, peer, None).await
+    }
+
+    pub(crate) async fn routed_login(
+        &self,
+        login: &str,
+        password: String,
+        code: &str,
+        peer: IpAddr,
+        grant: Option<crate::web_interfaces::Grant>,
+    ) -> Result<Option<(User, String)>> {
         ensure!(self.auth_rate.allowed(peer), CoreError::RateLimited);
         let _slot = self
             .auth_slots
@@ -175,14 +190,25 @@ impl App {
             return Err(CoreError::Unauthorized.into());
         };
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT singleton FROM settings WHERE singleton FOR UPDATE")
-            .execute(&mut *tx)
-            .await?;
+        // A CLI policy change during password verification cancels the login.
+        let (revision,until,active):(Uuid,Option<chrono::DateTime<chrono::Utc>>,bool)=sqlx::query_as(
+            "SELECT interface_revision,panel_until,panel_enabled AND (panel_until IS NULL OR panel_until>clock_timestamp()) FROM settings WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx).await?;
+        let deadline = if let Some(grant) = grant {
+            ensure!(
+                grant.revision == revision && grant.until.is_none_or(|d| d > chrono::Utc::now()),
+                CoreError::NotFound
+            );
+            grant.until
+        } else {
+            ensure!(active, CoreError::NotFound);
+            until
+        };
         ensure!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM console_accounts WHERE id=$1 AND password_hash=$2 AND login=$3)").bind(id).bind(hash).bind(name).fetch_one(&mut *tx).await?,CoreError::Unauthorized);
         if !self.check_factor(&mut tx, id, code, peer).await? {
             return Ok(None);
         }
-        let token = issue(&mut tx, id).await?;
+        let token = issue(&mut tx, id, deadline).await?;
         sqlx::query("INSERT INTO audit_log(actor_id,action) VALUES($1,'console.login')")
             .bind(id)
             .execute(&mut *tx)

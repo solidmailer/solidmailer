@@ -59,6 +59,7 @@ mod two_factor;
 pub mod update;
 mod volumes;
 mod web;
+pub mod web_interfaces;
 pub mod xml;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

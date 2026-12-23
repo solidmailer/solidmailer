@@ -25,6 +25,7 @@ interface Key {
 }
 interface Settings {
   enabled: boolean;
+  public_https: boolean;
   revision: string;
   basic_username: string;
   allowed_ips: string[];
@@ -48,6 +49,7 @@ function Policy({ initial, saved }: { initial: Settings; saved: () => void }) {
           await api(endpoint, 'PUT', {
             enabled,
             revision: initial.revision,
+            public_https: enabled ? form.has('public_https') : initial.public_https,
             basic: enabled
               ? basicSettings(form)
               : initial.basic_username
@@ -91,6 +93,10 @@ function Policy({ initial, saved }: { initial: Settings; saved: () => void }) {
                 max={6000}
               />
             </div>
+            <label className="checkbox">
+              <input type="checkbox" name="public_https" defaultChecked={initial.public_https} />
+              Allow API access on public HTTPS
+            </label>
             <BasicFields username={initial.basic_username} />
           </>
         ) : (
@@ -199,7 +205,7 @@ export function AdminApi({ notify }: { notify: Notify }) {
       <Title
         action={
           <a
-            href="https://github.com/solidmailer/solidmailer/blob/v0.2.8/docs/API.md"
+            href="https://github.com/solidmailer/solidmailer/blob/v0.3.2/docs/API.md"
             target="_blank"
             rel="noreferrer"
           >

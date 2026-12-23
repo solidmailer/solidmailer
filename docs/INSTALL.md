@@ -14,15 +14,15 @@ The initial message-size limit fits the server's memory budget, up to 25 MiB.
 | Fedora on x86-64 | PostgreSQL RPM repository where PostgreSQL 19 is available |
 | Alpine, Arch and openSUSE | The configured distribution repositories must provide PostgreSQL 19 |
 
-For v0.2.0 through v0.3.0, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
+For v0.2.0 through v0.3.1, use [the CLI updater](#updates-and-backups). Version 0.1.0 uses
 database generation 5 and requires a separate [data migration](OPERATIONS.md#move-data).
 
 For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.1/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.1
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.2/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.2
 ```
 
 Fresh installations include **ClamAV and Rspamd** by default. FreshClam
@@ -143,8 +143,9 @@ identifies that user's calendar, address book and file collections.
 The `management_https_bind` setting defaults to `"0.0.0.0:8443"`. It uses
 the administration application with the same authentication as port 443.
 To restrict administration to the dedicated listener while retaining other
-HTTPS services on 443, use **Server settings → Administration access**.
-Set it to another socket address or `false` in
+HTTPS services on 443, choose **Server settings → Web interfaces → Management port only**.
+[Panel recovery](ADMINISTRATION.md#check-or-recover-panel-access) uses this separate listener.
+Set `management_https_bind` to another socket address or `false` in
 `/etc/solidmailer/config.toml` to configure the listener, then restart the
 service. Keep a working management route when changing this setting.
 
@@ -168,7 +169,7 @@ switching versions. Rollback also requires a matching database generation.
 Existing app passwords keep their access. Review [client policies and rollback
 requirements](CLIENT-ACCESS.md#upgrade-and-rollback) before enabling restrictions.
 
-Updates from v0.2.0 through v0.3.0 preserve scanner settings and leave OS packages unchanged.
+Updates from v0.2.0 through v0.3.1 preserve scanner settings and leave OS packages unchanged.
 If originally installed before v0.3.0, [register the component worker](UPDATES.md#existing-servers) once.
 [AI features](AI.md) start off, including after an upgrade. No extra software or accounts are required.
 Fresh installations register it automatically. Check versions and protection data in

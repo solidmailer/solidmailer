@@ -1,4 +1,4 @@
-# Operating solidMailer 0.3.1
+# Operating solidMailer 0.3.2
 
 See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
 client setup, delivery pacing and automated DNS and certificate maintenance.
@@ -174,8 +174,9 @@ unchanged when you upgrade.
 
 ## Administration and monitoring
 
-Use **Server settings → Administration access** to restrict public HTTPS to a
-dedicated admin name or turn off administration on port 443. First verify
+Use [Server settings → Web interfaces](ADMINISTRATION.md#web-interfaces)
+to configure a dedicated admin name or restrict the panel to the management
+port, local access or CLI-only administration. First verify
 access through `https://YOUR_VPS_IP:8443/admin/`. Configure the hostname's
 DNS and certificate. Keep the dedicated management listener reachable from
 trusted addresses. To return to the default host, run
@@ -212,7 +213,7 @@ Use [the browser migration wizard](PROTECTION-AND-MIGRATION.md#copy-from-another
 to copy multiple IMAP mailboxes and DAV collections before a DNS change.
 The following commands cover the separate file and single-folder jobs.
 
-Versions 0.2.0 through 0.3.1 share database generation 6. For a migration from
+Versions 0.2.0 through 0.3.2 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

@@ -16,6 +16,7 @@ installPreferences();
 
 interface Status {
   configured: boolean;
+  webmail_enabled: boolean;
   hostname: string;
   version: string;
 }
@@ -36,6 +37,7 @@ function App() {
   const [status, setStatus] = useState<Status>();
   const [user, setUser] = useState<User | null>();
   const [error, setError] = useState('');
+  const [closed, setClosed] = useState(false);
   const [route, setRoute] = useState(currentRoute);
   const [webmailRequired, setWebmailRequired] = useState(false);
   const [managementRequired, setManagementRequired] = useState(false);
@@ -115,6 +117,13 @@ function App() {
       };
       accountChannel.current = channel;
     }
+    const closedPortal = () => {
+      changeAccount(null);
+      setClosed(true);
+    };
+    const updateInterfaces = () => void load();
+    window.addEventListener('solidmailer:interfaces', updateInterfaces);
+    window.addEventListener('solidmailer:panel-closed', closedPortal);
     window.addEventListener('solidmailer:webmail-required', webmailExpired);
     window.addEventListener('hashchange', hash);
     window.addEventListener('solidmailer:unauthorized', expired);
@@ -136,10 +145,15 @@ function App() {
         .then((next) => {
           if (isCurrentSession(version)) refreshAccount(next);
         })
-        .catch(() => undefined);
+        .catch((reason) => {
+          if (isCurrentSession(version) && reason instanceof RequestError && reason.status === 404)
+            closedPortal();
+        });
     }, 60000);
     return () => {
       window.removeEventListener('solidmailer:webmail-required', webmailExpired);
+      window.removeEventListener('solidmailer:interfaces', updateInterfaces);
+      window.removeEventListener('solidmailer:panel-closed', closedPortal);
       window.removeEventListener('hashchange', hash);
       window.removeEventListener('solidmailer:unauthorized', expired);
       window.removeEventListener('solidmailer:management-required', managementExpired);
@@ -158,6 +172,13 @@ function App() {
   const operator =
     !webmailOnly && (user?.role === 'admin' || Boolean(user?.managed_domains?.length));
   const administration = managementPortal;
+  if (closed)
+    return (
+      <main className="boot">
+        <Brand />
+        <p>Web access changed. You have been signed out.</p>
+      </main>
+    );
   return (
     <>
       {error ? (
@@ -179,6 +200,7 @@ function App() {
       ) : !status.configured || !user ? (
         <Authentication
           setup={!webmailOnly && !status.configured}
+          webmailEnabled={status.webmail_enabled}
           brand={brand}
           portal={managementPortal}
           ready={(account) => {
@@ -197,14 +219,20 @@ function App() {
       ) : (
         <div className="workspace" key={principal.current}>
           <aside className="rail">
-            <a className="rail-brand" href="/#mail" aria-label="solidMailer home">
+            <a
+              className="rail-brand"
+              href={administration ? '/admin/#admin/overview' : '/#mail'}
+              aria-label="solidMailer home"
+            >
               <img src="/assets/mark.svg" alt="solidMailer" />
             </a>
             <nav aria-label="Workspace">
-              <a href="/#mail" className={!administration && page === 'mail' ? 'active' : ''}>
-                <Icon name="mail" size={23} />
-                <span>Mail</span>
-              </a>
+              {status.webmail_enabled && (
+                <a href="/#mail" className={!administration && page === 'mail' ? 'active' : ''}>
+                  <Icon name="mail" size={23} />
+                  <span>Mail</span>
+                </a>
+              )}
               {!administration && (
                 <>
                   <a href="#calendar" className={page === 'calendar' ? 'active' : ''}>

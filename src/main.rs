@@ -81,8 +81,15 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Inspect DNS records, TLS and database status.
-    Doctor,
+    /// Inspect panel access, DNS records, TLS, queues and database status.
+    Doctor {
+        /// Check just the panel, without external DNS queries.
+        #[arg(long)]
+        panel: bool,
+        /// Allow local management HTTPS for 30 minutes. Preserves sign-in requirements.
+        #[arg(long)]
+        recover_panel: bool,
+    },
     /// Review client access. Apply a policy from JSON on stdin or revoke a mailbox's app passwords.
     ClientAccess {
         #[arg(long)]
@@ -138,7 +145,10 @@ enum Command {
     /// Configure an optional extra password for the administration portal.
     #[command(subcommand)]
     ManagementAccess(ManagementAccessCommand),
-    /// Configure the standalone webmail hostname and its optional browser password.
+    /// Control the administration panel independently of webmail and API keys.
+    #[command(subcommand)]
+    Webpanel(PanelCommand),
+    /// Control all webmail sites, the standalone hostname and its browser password.
     #[command(subcommand)]
     Webmail(WebmailCommand),
     /// Monitor delivery and configure queue retries and sending limits.
@@ -614,7 +624,50 @@ enum SpamCommand {
     },
 }
 #[derive(Subcommand)]
+enum PanelCommand {
+    /// Display the policy and any temporary access deadline.
+    Status,
+    /// Resume the saved listener policy or select an explicit mode.
+    Enable {
+        #[arg(long, value_enum)]
+        mode: Option<ActiveMode>,
+        /// Disable the panel again after this duration (e.g. 30m, 2h, at most 24h).
+        #[arg(long="for", value_parser=panel_duration)]
+        duration: Option<u32>,
+    },
+    /// End all administration sessions and close every panel route.
+    Disable,
+}
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ActiveMode {
+    Public,
+    Restricted,
+    Local,
+}
+fn panel_duration(input: &str) -> Result<u32, String> {
+    let (value, scale) = if let Some(v) = input.strip_suffix('m') {
+        (v, 60)
+    } else if let Some(v) = input.strip_suffix('h') {
+        (v, 3600)
+    } else if let Some(v) = input.strip_suffix('s') {
+        (v, 1)
+    } else {
+        return Err("Use a duration such as 30m or 2h".into());
+    };
+    value
+        .parse::<u32>()
+        .ok()
+        .and_then(|v| v.checked_mul(scale))
+        .filter(|s| (1..=86400).contains(s))
+        .ok_or_else(|| "Use a duration between 1s and 24h".into())
+}
+
+#[derive(Subcommand)]
 enum WebmailCommand {
+    /// Enable webmail on its saved hostnames.
+    Enable,
+    /// Turn off all webmail sites and end webmail sessions.
+    Disable,
     /// Display the current webmail address and browser password status.
     Status,
     /// Use a dedicated hostname. Supplying a username sets a browser password.
@@ -703,7 +756,8 @@ fn main() -> Result<()> {
         Command::SetupToken
             | Command::Ai { .. }
             | Command::Status
-            | Command::Doctor
+            | Command::Doctor { .. }
+            | Command::Webpanel(_)
             | Command::ClientAccess { .. }
             | Command::Diagnostics { .. }
             | Command::Antivirus { .. }
@@ -1405,10 +1459,37 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Command::Webpanel(command) => {
+            use solidmailer::web_interfaces::Mode;
+            match command {
+                PanelCommand::Status => (),
+                PanelCommand::Enable { mode, duration } => {
+                    app.set_panel(
+                        mode.map(|m| match m {
+                            ActiveMode::Public => Mode::Public,
+                            ActiveMode::Restricted => Mode::Restricted,
+                            ActiveMode::Local => Mode::Local,
+                        }),
+                        duration,
+                    )
+                    .await?
+                }
+                PanelCommand::Disable => app.set_panel(Some(Mode::Disabled), None).await?,
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.web_interfaces().await?)?
+            );
+        }
         Command::Webmail(command) => {
             use solidmailer::management_access::WebmailUpdate;
             let current = app.webmail_access().await?;
             let update = match command {
+                WebmailCommand::Enable | WebmailCommand::Disable => {
+                    app.set_webmail_enabled(matches!(command, WebmailCommand::Enable))
+                        .await?;
+                    None
+                }
                 WebmailCommand::Status => None,
                 WebmailCommand::Set {
                     hostname,
@@ -1449,7 +1530,10 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 Some(input) => app.set_webmail_access(None, input).await?,
                 None => current,
             };
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            let mut output = json!(status);
+            output["enabled"] = app.web_interfaces().await?["webmail"].clone();
+            output["gate_enabled"] = json!(status.enabled);
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Command::ManagementAccess(command) => {
             let status = match command {
@@ -1577,7 +1661,26 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
             state["learning"] = json!(app.learning_stats(&actor).await?);
             println!("{}", serde_json::to_string_pretty(&state)?);
         }
-        Command::Status | Command::Doctor => {
+        Command::Doctor { panel: true, .. }
+        | Command::Doctor {
+            recover_panel: true,
+            ..
+        } => {
+            if matches!(
+                command,
+                Command::Doctor {
+                    recover_panel: true,
+                    ..
+                }
+            ) {
+                app.recover_panel().await?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app.panel_diagnostics().await?)?
+            );
+        }
+        Command::Status | Command::Doctor { .. } => {
             let settings = app.settings().await?;
             let pending: i64 = sqlx::query_scalar("SELECT active FROM spool_total")
                 .fetch_one(&app.pool)
@@ -1591,7 +1694,10 @@ async fn execute(app: Arc<App>, command: Command, inputs: &mut Inputs) -> Result
                 .await?;
             let mut output = json!({"version":solidmailer::VERSION,"settings":settings,"database_version":version,"pending_deliveries":pending,"failed_deliveries":failed});
             output["direct_delivery_ipv6"] = json!(app.config.outbound_ipv6);
-            if matches!(command, Command::Doctor) && settings.configured {
+            if matches!(command, Command::Doctor { .. }) {
+                output["web_interfaces"] = app.panel_diagnostics().await?;
+            }
+            if matches!(command, Command::Doctor { .. }) && settings.configured {
                 let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
                 let ips = resolver
                     .lookup_ip(&settings.hostname)

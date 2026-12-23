@@ -149,6 +149,60 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
       403,
     );
     assert.equal((await blocked.context.request.get(`${base}/admin/`)).status(), 200);
+    const { page, context } = await open();
+    await page.goto(base + '/admin/');
+    await login(page);
+    await page.getByRole('link', { name: 'Server settings', exact: true }).click();
+    const settings = page
+      .locator('section.card')
+      .filter({ has: page.getByRole('heading', { name: 'Web interfaces' }) });
+    const mode = settings.getByLabel('Administration panel');
+    const mail = settings.getByLabel('Enable webmail on all sites');
+    const review = settings.getByRole('button', { name: 'Review changes' });
+    const modal = page.getByRole('dialog', { name: 'Confirm web access' });
+    const password = modal.getByLabel('Administrator password');
+    const apply = modal.getByRole('button', { name: 'Apply changes' });
+    await expect(mode).toHaveValue('public');
+    await expect(settings.getByLabel(/Allow administration on the management port/)).toBeChecked();
+    await expect(mail).toBeChecked();
+    await expect(settings.getByLabel('Enable REST API')).not.toBeChecked();
+    await expect(review).toBeDisabled();
+    await page.screenshot({ path: path.join(artifacts, 'web-interfaces.png') });
+    for (const enabled of [false, true]) {
+      await mail.setChecked(enabled);
+      await review.click();
+      await modal.getByLabel('I confirm these changes').check();
+      if (!enabled) {
+        await password.fill('wrong test password');
+        await apply.click();
+        await expect(modal.getByText('Check your current password')).toBeVisible();
+        assert.equal((await context.request.get(base)).status(), 200);
+      }
+      await password.fill(fixture.operatorPassword);
+      await apply.click();
+      await expect(modal).toBeHidden();
+      await expect(review).toBeDisabled();
+      assert.equal((await context.request.get(base)).status(), enabled ? 200 : 404);
+      assert.equal((await context.request.get(base + '/api/admin/me')).status(), 200);
+    }
+    await page.setViewportSize({ width: 375, height: 812 });
+    await mode.selectOption('disabled');
+    await review.click();
+    await expect(modal.getByText('sudo solidmailer doctor --recover-panel')).toBeVisible();
+    assert.equal(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+      ),
+      true,
+    );
+    await page.screenshot({ path: path.join(artifacts, 'panel-disable-mobile.png') });
+    await password.fill(fixture.operatorPassword);
+    await modal.getByLabel('I have access to the server CLI').check();
+    await apply.click();
+    await expect(page.getByText('Web access changed. You have been signed out.')).toBeVisible();
+    assert.equal((await context.request.get(base + '/admin/')).status(), 404);
+    assert.equal((await context.request.get(base + '/api/admin/me')).status(), 404);
+    assert.equal((await context.request.get(base)).status(), 200);
     assert.deepEqual(errors, []);
     console.log(
       'Optional management gate, account separation, credential scope, rotation and disable browser checks passed.',

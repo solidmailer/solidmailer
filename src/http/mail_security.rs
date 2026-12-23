@@ -133,6 +133,7 @@ pub(super) async fn login(
     headers: &HeaderMap,
     input: Login,
     peer: std::net::IpAddr,
+    revision: Uuid,
 ) -> Result<Response, ApiError> {
     let agent = headers
         .get(header::USER_AGENT)
@@ -156,7 +157,14 @@ pub(super) async fn login(
     };
     let Some((user, token)) = state
         .app
-        .web_login(&input.email, &input.password, &input.code, peer, agent)
+        .web_login(
+            &input.email,
+            &input.password,
+            &input.code,
+            peer,
+            agent,
+            revision,
+        )
         .await?
     else {
         return Ok(Json(json!({"challenge":"totp"})).into_response());

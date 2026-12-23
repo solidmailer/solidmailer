@@ -32,6 +32,7 @@ impl User {
 pub struct Settings {
     pub configured: bool,
     pub webmail_hostname: String,
+    pub webmail_enabled: bool,
     pub hostname: String,
     pub primary_domain: String,
     pub timezone: String,

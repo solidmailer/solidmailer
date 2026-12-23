@@ -1172,3 +1172,416 @@ async fn branded_alias_admin_binding_and_sni() {
     );
     f.close().await;
 }
+
+fn with_listener(r: &Router) -> Router {
+    r.clone()
+        .layer(axum::Extension(solidmailer::http::ManagementListener))
+}
+
+async fn panel_cli(f: &Fixture, args: &[&str]) -> Value {
+    let file = f._directory.path().join("cli.toml");
+    std::fs::write(&file, toml::to_string(&f.app.config).unwrap()).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_solidmailer"))
+        .env_remove("SOLIDMAILER_DATABASE_URL")
+        .arg("--config")
+        .arg(file)
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "CLI {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "uses isolated PostgreSQL and the local CLI"]
+async fn panel_cli_recovers_only_on_loopback_and_expires_without_a_restart() {
+    let f = Fixture::new().await;
+    let app = &f.app;
+    let r = solidmailer::http::router(HttpState {
+        app: app.clone(),
+        tls: TlsManager::open(&app.config).await.unwrap(),
+    });
+    let mgmt = with_listener(&r);
+    let get = async |router: &Router, host: &str, path: &str| {
+        request_host(router, "GET", (host, path), None, None, Value::Null, true).await
+    };
+    let server = "mail.example.test";
+    let local = "127.0.0.1:18443";
+    assert!(
+        app.set_panel(Some(solidmailer::web_interfaces::Mode::Disabled), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(get(&mgmt, server, "/setup").await.status, 200);
+    let mailbox = f.admin().await;
+    let session = f.console_token().await;
+    let mail = app.create_session(mailbox.id).await.unwrap();
+    let status = panel_cli(&f, &["doctor", "--panel"]).await;
+    for key in ["enabled", "webmail", "public_https", "management_https"] {
+        assert_eq!(status[key], true, "{key}");
+    }
+    assert_eq!(status["api"], false);
+    assert_eq!(status["active_administrators"], 1);
+    assert_eq!(get(&mgmt, server, "/admin/").await.status, 200);
+    let report = panel_cli(&f, &["webpanel", "enable", "--mode", "restricted"]).await;
+    assert_eq!(report["mode"], "restricted");
+    assert_eq!(
+        get(&r, "mail.example.test:8443", "/admin/").await.status,
+        404
+    );
+    assert_eq!(get(&mgmt, server, "/admin/").await.status, 200);
+    assert!(app.console_session(&session).await.unwrap().is_none());
+    let report = panel_cli(&f, &["webpanel", "enable", "--mode", "local"]).await;
+    assert_eq!(report["mode"], "local");
+    assert_eq!(get(&mgmt, server, "/admin/").await.status, 404);
+    assert_eq!(get(&mgmt, local, "/admin/").await.status, 200);
+    for (peer, forwarded) in [("192.0.2.1:443", false), ("127.0.0.1:443", true)] {
+        let mut req = axum::http::Request::builder()
+            .uri("/admin/")
+            .header("host", local)
+            .extension(Transport {
+                peer: peer.parse().unwrap(),
+                secure: true,
+                channel_binding: None,
+            });
+        if forwarded {
+            req = req.header("x-forwarded-for", "127.0.0.1");
+        }
+        assert_eq!(
+            mgmt.clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    app.set_management_access(
+        None,
+        solidmailer::management_access::Update {
+            enabled: true,
+            username: "gate".into(),
+            password: Some("independent gate password".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let auth = basic("gate", "independent gate password");
+    let unlock = async || {
+        request_host(
+            &mgmt,
+            "GET",
+            (local, "/admin/"),
+            Some(&auth),
+            None,
+            Value::Null,
+            true,
+        )
+        .await
+    };
+    let before = cookie(&unlock().await);
+    let status = panel_cli(&f, &["webpanel", "disable"]).await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["saved_scope"], "local");
+    assert_eq!(status["management_https"], false);
+    for router in [&r, &mgmt] {
+        for path in [
+            "/admin",
+            "/admin/",
+            "/api/admin/me",
+            "/api/admin/login",
+            "/api/admin/web-interfaces",
+            "/api/admin/hosts",
+            "/setup",
+        ] {
+            let reply = get(router, local, path).await;
+            assert_eq!(reply.status, 404, "{path}");
+            assert!(!reply.headers.contains_key("www-authenticate"));
+        }
+    }
+    assert_eq!(get(&r, server, "/").await.status, 200);
+    assert_eq!(
+        request(
+            &r,
+            "GET",
+            "/api/me",
+            Some(&format!("Bearer {mail}")),
+            None,
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        200
+    );
+    assert!(panel_cli(&f, &["doctor", "--panel"]).await["recovery_until"].is_null());
+    let report = panel_cli(&f, &["doctor", "--recover-panel"]).await;
+    assert_eq!(report["enabled"], false);
+    assert_eq!(report["management_password"], true);
+    assert!(report["recovery_until"].is_string());
+    assert_eq!(get(&r, local, "/admin/").await.status, 404);
+    assert_eq!(get(&mgmt, server, "/admin/").await.status, 404);
+    assert_eq!(
+        request_host(
+            &mgmt,
+            "GET",
+            (local, "/admin/"),
+            None,
+            Some(&before),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        401
+    );
+    let gate = cookie(&unlock().await);
+    let logged_in = request_host(
+        &mgmt,
+        "POST",
+        (local, "/api/admin/login"),
+        None,
+        Some(&gate),
+        json!({"username":"operator","password":Fixture::setup().password}),
+        true,
+    )
+    .await;
+    assert_eq!(logged_in.status, 200, "{}", logged_in.body);
+    let admin_cookie = cookie(&logged_in);
+    let within:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM console_sessions c,browser_access_sessions g,settings s WHERE c.expires_at <= s.panel_recovery_until AND g.expires_at <= s.panel_recovery_until AND s.panel_recovery_until BETWEEN now()+interval '28 minutes' AND now()+interval '30 minutes')").fetch_one(&app.pool).await.unwrap();
+    assert!(within);
+    sqlx::query("UPDATE settings SET panel_recovery_until=now()-interval '1 second'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(get(&mgmt, local, "/admin/").await.status, 404);
+    let report = panel_cli(&f, &["webpanel", "enable", "--for", "2s"]).await;
+    assert_eq!(report["mode"], "local");
+    assert!(report["until"].is_string());
+    assert_eq!(get(&mgmt, local, "/admin/").await.status, 401);
+    let fresh = cookie(&unlock().await);
+    let both = format!("{fresh}; {admin_cookie}");
+    assert_eq!(
+        request_host(
+            &mgmt,
+            "GET",
+            (local, "/api/admin/me"),
+            None,
+            Some(&both),
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        401
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(get(&mgmt, local, "/admin/").await.status, 404);
+    assert_eq!(
+        panel_cli(&f, &["webpanel", "status"]).await["mode"],
+        "disabled"
+    );
+    for (action, expected) in [("disable", false), ("enable", true)] {
+        assert_eq!(
+            panel_cli(&f, &["webmail", action]).await["enabled"],
+            expected
+        );
+        assert_eq!(
+            get(&r, server, "/").await.status,
+            if expected { 200 } else { 404 }
+        );
+        assert_eq!(get(&r, server, "/.well-known/jmap").await.status, 401);
+    }
+    assert_eq!(
+        request(
+            &r,
+            "GET",
+            "/api/me",
+            Some(&format!("Bearer {mail}")),
+            None,
+            Value::Null,
+            true
+        )
+        .await
+        .status,
+        401
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses isolated PostgreSQL"]
+async fn panel_changes_require_server_authority_current_password_and_fresh_factor() {
+    let f = Fixture::new().await;
+    let app = &f.app;
+    let mailbox = f.admin().await;
+    let op = f.operator().await;
+    app.set_delegate(&op, "example.test", mailbox.id, true)
+        .await
+        .unwrap();
+    let peer = [127, 0, 0, 1].into();
+    let (_, delegate) = app
+        .console_login(&mailbox.email, Fixture::setup().mailbox_password, "", peer)
+        .await
+        .unwrap()
+        .unwrap();
+    let delegate_auth = format!("Bearer {delegate}");
+    let session = f.console_token().await;
+    let auth = format!("Bearer {session}");
+    let r = solidmailer::http::router(HttpState {
+        app: app.clone(),
+        tls: TlsManager::open(&app.config).await.unwrap(),
+    });
+    let path = "/api/admin/web-interfaces";
+    let call = async |who: &str, method: &str, data: Value| {
+        request(&r, method, path, Some(who), None, data, true).await
+    };
+    let status = call(&auth, "GET", Value::Null).await;
+    assert_eq!(status.status, 200, "{}", status.body);
+    let mut form = json!({"revision":status.body["revision"],"api_revision":status.body["api_revision"],
+        "mode":"public","management":false,"hostname":"","webmail":true,"api":true,
+        "confirm":true,"password":Fixture::setup().password});
+    assert_eq!(call(&delegate_auth, "GET", Value::Null).await.status, 403);
+    assert_eq!(call(&delegate_auth, "PUT", form.clone()).await.status, 403);
+    for (field, val) in [
+        ("confirm", json!(false)),
+        ("password", json!("incorrect password")),
+    ] {
+        let mut bad = form.clone();
+        bad[field] = val;
+        assert_eq!(call(&auth, "PUT", bad).await.status, 400);
+    }
+    let enrollment = app
+        .start_factor(&op, &session, Fixture::setup().password, peer)
+        .await
+        .unwrap();
+    let key = enrollment["secret"].as_str().unwrap();
+    let first = super::console::code(key, 0);
+    app.finish_factor(&op, &session, &first, peer)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&auth, "GET", Value::Null).await.body["two_factor"],
+        true
+    );
+    assert_eq!(call(&auth, "PUT", form.clone()).await.status, 400);
+    form["code"] = json!(first);
+    assert_eq!(call(&auth, "PUT", form.clone()).await.status, 400);
+    let before = app.web_interfaces().await.unwrap();
+    assert_eq!(before["api"], false);
+    assert_eq!(before["management"], true);
+    form["code"] = json!(super::console::code(key, 1));
+    let change = call(&auth, "PUT", form).await;
+    assert_eq!(change.status, 200, "{}", change.body);
+    assert_eq!(change.body["signed_out"], true);
+    assert_eq!(app.web_interfaces().await.unwrap()["api"], true);
+    assert!(app.console_session(&session).await.unwrap().is_none());
+    assert!(app.console_session(&delegate).await.unwrap().is_none());
+    let mgmt = with_listener(&r);
+    assert_eq!(
+        request(&mgmt, "GET", "/admin/", None, None, Value::Null, true)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        request(&r, "GET", "/admin/", None, None, Value::Null, true)
+            .await
+            .status,
+        200
+    );
+    app.recover_panel().await.unwrap();
+    let login = request_host(
+        &mgmt,
+        "POST",
+        ("localhost", "/api/admin/login"),
+        None,
+        None,
+        json!({"username":"operator","password":Fixture::setup().password}),
+        true,
+    )
+    .await;
+    assert_eq!(login.body["second_factor"], true);
+    assert!(!login.headers.contains_key("set-cookie"));
+    let audit: String = sqlx::query_scalar(
+        "SELECT target FROM audit_log WHERE action='webpanel.access' AND actor_id=$1",
+    )
+    .bind(op.id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!audit.contains("password") && !audit.contains("code"));
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "uses isolated PostgreSQL"]
+async fn panel_disabling_preserves_standalone_webmail_native_and_stale_edits_fail() {
+    let f = Fixture::new().await;
+    let app = &f.app;
+    f.admin().await;
+    let auth = format!("Bearer {}", f.console_token().await);
+    let r = solidmailer::http::router(HttpState {
+        app: app.clone(),
+        tls: TlsManager::open(&app.config).await.unwrap(),
+    });
+    let path = "/api/admin/web-interfaces";
+    let update = async |data: Value| request(&r, "PUT", path, Some(&auth), None, data, true).await;
+    let before = app.web_interfaces().await.unwrap();
+    let mut form = json!({"revision":before["revision"],"api_revision":before["api_revision"],
+        "mode":"disabled","management":true,"hostname":"","webmail":true,"api":false,
+        "confirm":true,"password":Fixture::setup().password});
+    app.set_webmail_enabled(false).await.unwrap();
+    assert_eq!(update(form.clone()).await.status, 409);
+    app.set_webmail_enabled(true).await.unwrap();
+    form["revision"] = app.web_interfaces().await.unwrap()["revision"].clone();
+    sqlx::query("UPDATE api_access SET revision=gen_random_uuid()")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(update(form.clone()).await.status, 409);
+    form["api_revision"] = app.web_interfaces().await.unwrap()["api_revision"].clone();
+    app.set_webmail_access(
+        None,
+        solidmailer::management_access::WebmailUpdate {
+            hostname: "web.example.test".into(),
+            enabled: false,
+            username: String::new(),
+            password: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = update(form).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["signed_out"], true);
+    let get = async |host: &str, path: &str| {
+        request_host(&r, "GET", (host, path), None, None, Value::Null, true).await
+    };
+    assert_eq!(get("web.example.test", "/").await.status, 200);
+    assert_eq!(get("web.example.test", "/admin/").await.status, 404);
+    assert_eq!(get("mail.example.test", "/admin/").await.status, 404);
+    app.set_webmail_enabled(false).await.unwrap();
+    for host in ["web.example.test", "mail.example.test"] {
+        for path in [
+            "/",
+            "/api/me",
+            "/api/login",
+            "/app.js",
+            "/api/mail/profile",
+            "/api/admin/login",
+        ] {
+            assert_eq!(get(host, path).await.status, 404, "{host} {path}");
+        }
+    }
+    for path in ["/.well-known/jmap", "/dav/"] {
+        assert_eq!(get("mail.example.test", path).await.status, 401);
+    }
+    assert_eq!(get("mail.example.test", "/healthz").await.status, 200);
+    f.close().await;
+}

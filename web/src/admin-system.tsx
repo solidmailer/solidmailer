@@ -192,7 +192,6 @@ interface Host {
   background: string;
 }
 interface HostSettings {
-  console: { hostname: string; public_https: boolean };
   webmail: Host[];
 }
 async function image(form: FormData, key: string, old?: string) {
@@ -207,43 +206,10 @@ async function image(form: FormData, key: string, old?: string) {
     reader.readAsDataURL(file);
   });
 }
-export function Hosts({ notify, consoleOnly = false }: { notify: Notify; consoleOnly?: boolean }) {
+export function Hosts({ notify }: { notify: Notify }) {
   const panel = usePanel<HostSettings>('hosts', notify);
   const [editing, edit] = useState<Host | null>();
   if (!panel.data) return <Pending error={panel.error} />;
-  const config = panel.data.console;
-  if (consoleOnly)
-    return (
-      <section className="card">
-        <h2>Administration access</h2>
-        <ActionForm
-          key={JSON.stringify(config)}
-          action={async (f) => {
-            const host = text(f, 'hostname'),
-              enabled = f.has('public_https');
-            if (
-              (!enabled || host !== config.hostname) &&
-              !confirm(
-                'Confirm that direct IP management on port 8443 is reachable before continuing.',
-              )
-            )
-              return;
-            await api(root + 'hosts', 'PUT', { hostname: host, public_https: enabled });
-            notify('Management access saved.');
-            panel.refresh();
-          }}
-        >
-          <Field label="Admin hostname" help="Leave empty to use the mail hostname.">
-            <input name="hostname" defaultValue={config.hostname} placeholder="admin.example.com" />
-          </Field>
-          <Check
-            name="public_https"
-            on={config.public_https}
-            label="Allow administration on public HTTPS (443)"
-          />
-        </ActionForm>
-      </section>
-    );
   return (
     <>
       <section className="card">

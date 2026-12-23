@@ -83,12 +83,14 @@ export function Code() {
 }
 export function Login({
   portal: admin,
+  webmailEnabled = true,
   ready,
   add = false,
 }: {
   portal: boolean;
   ready: Ready;
   add?: boolean;
+  webmailEnabled?: boolean;
 }) {
   const portal = !webmailOnly && admin;
   const [factor, setFactor] = useState(false);
@@ -227,7 +229,7 @@ export function Login({
             {recovery ? 'Back to sign in' : 'Forgot password?'}
           </button>
         )}
-        {!webmailOnly && (
+        {!webmailOnly && (!portal || webmailEnabled) && (
           <a className="text-button" href={portal ? '/' : '/admin/'}>
             {portal ? 'Open webmail' : 'Administration'} <Icon name="chevron" size={14} />
           </a>
@@ -510,11 +512,13 @@ function SetupWizard() {
 
 export function Authentication({
   setup,
+  webmailEnabled,
   brand,
   portal,
   ready,
 }: {
   setup: boolean;
+  webmailEnabled: boolean;
   brand?: { title?: string; logo?: string; background?: string };
   portal: boolean;
   ready: Ready;
@@ -557,7 +561,7 @@ export function Authentication({
           ) : !webmailOnly && setup ? (
             <SetupWizard />
           ) : (
-            <Login portal={!webmailOnly && portal} ready={ready} />
+            <Login portal={!webmailOnly && portal} ready={ready} webmailEnabled={webmailEnabled} />
           )}
           <p className="auth-footer">
             solidMailer <span>·</span>{' '}

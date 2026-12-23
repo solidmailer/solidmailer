@@ -11,7 +11,7 @@ pub(super) fn routes() -> Router<HttpState> {
 }
 pub(super) fn panel_actions() -> Router<HttpState> {
     Router::new()
-        .route("/admin/hosts", get(hosts).put(set_console))
+        .route("/admin/hosts", get(hosts))
         .route(
             "/admin/hosts/webmail",
             put(set_site).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
@@ -498,14 +498,6 @@ async fn branding(State(s): State<HttpState>, headers: HeaderMap) -> Result<Json
 }
 async fn hosts(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     Ok(Json(s.app.browser_hosts(&actor.user).await?))
-}
-async fn set_console(
-    State(s): State<HttpState>,
-    actor: Actor,
-    Json(input): Json<crate::hosts::ConsoleHost>,
-) -> Result<StatusCode, ApiError> {
-    s.app.set_console_host(&actor.user, input).await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 async fn set_site(
     State(s): State<HttpState>,

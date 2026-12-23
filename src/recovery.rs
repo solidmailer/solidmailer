@@ -120,6 +120,11 @@ pub(crate) async fn finish(
     sqlx::raw_sql("DELETE FROM sync_states; DELETE FROM exchange_devices;")
         .execute(&mut *tx)
         .await?;
+    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='settings'::regclass AND attname='panel_until' AND NOT attisdropped)").fetch_one(&mut *tx).await? {
+        // Never restore a temporary grant, even if its deadline is in the future.
+        sqlx::query("UPDATE settings SET panel_enabled=panel_enabled AND panel_until IS NULL,panel_until=NULL,panel_recovery_until=NULL,interface_revision=gen_random_uuid()")
+            .execute(&mut *tx).await?;
+    }
     if sqlx::query_scalar::<_, bool>("SELECT to_regclass('ai_policy') IS NOT NULL")
         .fetch_one(&mut *tx)
         .await?

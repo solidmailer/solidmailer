@@ -241,8 +241,22 @@ async fn challenge(State(state): State<HttpState>, Path(token): Path<String>) ->
     }
 }
 
-async fn redirect(State(state): State<HttpState>, headers: axum::http::HeaderMap) -> Response {
+async fn redirect(
+    State(state): State<HttpState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    // The cleartext fallback only points to webmail. Management is HTTPS-only.
+    if uri.path() == "/admin"
+        || uri.path().starts_with("/admin/")
+        || uri.path().starts_with("/api/")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match state.app.settings().await {
+        Ok(settings) if settings.configured && !settings.webmail_enabled => {
+            StatusCode::NOT_FOUND.into_response()
+        }
         Ok(settings)
             if settings.configured
                 && http::management_access::matches_host(&headers, &settings.webmail_hostname) =>

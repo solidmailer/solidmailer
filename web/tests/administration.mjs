@@ -28,7 +28,7 @@ export async function verifyAdministration(browser, base, fixture, artifacts) {
       route.fulfill({
         json: {
           installed: '0.3.0',
-          latest: '0.3.1',
+          latest: '0.3.2',
           schema: 6,
           compatible: true,
           newer: true,

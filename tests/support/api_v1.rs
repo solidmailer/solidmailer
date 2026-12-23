@@ -336,7 +336,15 @@ async fn access_policy_is_independent_and_applies_to_the_direct_peer() {
         status(&r, key, None, LOCAL, "admin.example.test").await.0,
         200
     );
-    sqlx::query("UPDATE settings SET admin_on_https=false")
+    f.app
+        .set_panel(Some(solidmailer::web_interfaces::Mode::Disabled), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&r, key, None, LOCAL, "admin.example.test").await.0,
+        200
+    );
+    sqlx::query("UPDATE api_access SET public_https=false")
         .execute(&f.app.pool)
         .await
         .unwrap();

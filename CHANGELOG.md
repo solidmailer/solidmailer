@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.2 · 2026-12-23
+
+- Control [web interfaces](docs/ADMINISTRATION.md#web-interfaces) under **Admin → Server settings**.
+  Administration starts on both HTTPS ports, webmail starts on and the REST API starts off.
+- Choose public HTTPS, management port only, local access over SSH or disabled.
+  Panel changes require the administrator password and a fresh authenticator
+  code when enrolled. They end active administrator sessions.
+- Inspect access with `solidmailer doctor --panel`. Recover locally for 30 minutes
+  with `solidmailer doctor --recover-panel` or manage access with `webpanel` and `webmail`.
+- API v1 keeps the previous public access setting on upgrade. Manage its HTTPS
+  exposure separately in **Admin → API**. The admin host endpoint is now read-only.
+
 ## v0.3.1 · 2026-12-22
 
 - Bring your own model with [optional AI](docs/AI.md) in **Admin → Integrations**.

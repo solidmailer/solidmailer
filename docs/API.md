@@ -27,10 +27,15 @@ bound to one account. Changing its primary address, suspending the mailbox
 or deleting it revokes that key.
 
 The page shows the base URL for the current host. Use HTTPS with a matching
-certificate. Administration normally runs on 443 and 8443. A separate admin
-hostname or disabling public administration also restricts where v1 is
-available on 443. The management listener on 8443 stays available. A dedicated
-webmail hostname never serves v1. No extra port or DNS record is required.
+certificate. When enabled, v1 runs on the management listener (8443) and
+optionally on public HTTPS (443). A dedicated admin hostname also selects
+the public hostname for v1. Webmail-only hostnames never serve v1.
+
+Starting with v0.3.2, **Admin → API** controls public API access independently
+of the panel. Upgrading copies your prior public restriction. Changing the
+panel mode leaves v1 available on its configured listeners. Turning off v1
+stops API calls and clears the pending webhook backlog. Re-enabling it
+reactivates existing keys and access rules.
 
 ## Make a request
 
@@ -347,7 +352,7 @@ inventory endpoints above.
 | Migration wizard | `GET /migrations/sources`, `POST /migrations/discover`, `POST /migrations/sync` |
 | Traffic | `GET/PUT /traffic`, `GET /traffic/stats`, `PUT /traffic/limits` with `target`, `hourly` and `daily` |
 | Identity and TLS | `PUT /identity`, `POST /tls`, `GET /certificates`, `POST /certificates/{name}` |
-| Hosting | `GET/PUT /hosts`, `PUT /hosts/webmail`, `GET/DELETE /hosts/webmail/{name}`, `GET/PUT /webmail` |
+| Hosting | `GET /hosts`, `PUT /hosts/webmail`, `GET/DELETE /hosts/webmail/{name}`, `GET/PUT /webmail` |
 | Notifications | `GET/PUT /notifications`, `POST /notifications/seen`, `POST /alerts/test` |
 | Operations | `GET /monitor`, `GET /updates`, `GET/POST /updates/components`, `GET /migrations`, `GET/PUT/POST /backups`, `POST /analyze` |
 | Logs | `GET /logs`, `GET/PUT /logs/settings`, `GET /audit` |
@@ -357,7 +362,8 @@ For example, `PUT /api/v1/admin/domains/example.com/routing` accepts
 Use GET on the domains endpoint to inspect the domain first.
 
 Browser login, recovery, account switching, two-factor enrollment, browser
-gate management, server administrator changes and API key management stay
+gate management, [web interface controls](ADMINISTRATION.md#web-interfaces),
+server administrator changes and API key management stay
 in the interactive panels. Installing updates remains a CLI operation.
 
 ### Client access

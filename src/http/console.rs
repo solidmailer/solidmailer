@@ -79,12 +79,19 @@ fn secure(transport: Transport, state: &HttpState) -> Result<(), ApiError> {
 async fn login(
     State(state): State<HttpState>,
     Extension(t): Extension<Transport>,
+    Extension(grant): Extension<crate::web_interfaces::Grant>,
     Json(data): Json<Login>,
 ) -> Result<Response, ApiError> {
     secure(t, &state)?;
     match state
         .app
-        .console_login(&data.username, data.password, &data.code, t.peer.ip())
+        .routed_login(
+            &data.username,
+            data.password,
+            &data.code,
+            t.peer.ip(),
+            Some(grant),
+        )
         .await?
     {
         Some((user, token)) => signed_in(&state, user, token).await,

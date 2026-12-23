@@ -83,15 +83,10 @@ impl App {
         );
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
-        let ok=sqlx::query("UPDATE settings SET admin_hostname=$1,admin_on_https=$2 WHERE $1='' OR (
-           $1<>hostname AND $1<>webmail_hostname AND NOT EXISTS(SELECT 1 FROM webmail_hosts WHERE hostname=$1)
-           AND NOT EXISTS(SELECT 1 FROM sts_domains WHERE 'mta-sts.'||domain=$1))").bind(&name).bind(input.public_https).execute(&mut *tx).await?;
-        ensure!(
-            ok.rows_affected() == 1,
-            invalid("Choose a separate admin hostname")
-        );
-        directory::audit(&mut tx, actor, "admin.hostname", &name).await?;
-        cleanup(&mut tx).await?;
+        console_hostname(&mut tx, actor, &name).await?;
+        sqlx::query("UPDATE settings SET admin_on_https=$1,panel_management=true,panel_local_only=false,interface_revision=gen_random_uuid() WHERE singleton")
+            .bind(input.public_https).execute(&mut *tx).await?;
+        crate::web_interfaces::revoke(&mut tx, true).await?;
         tx.commit().await?;
         self.configured.notify_one();
         Ok(())
@@ -159,4 +154,20 @@ pub(crate) async fn cleanup(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> R
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+pub(crate) async fn console_hostname(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &User,
+    name: &str,
+) -> Result<()> {
+    let ok=sqlx::query("UPDATE settings SET admin_hostname=$1 WHERE singleton AND ($1='' OR (
+        $1<>hostname AND $1<>webmail_hostname AND NOT EXISTS(SELECT 1 FROM webmail_hosts WHERE hostname=$1)
+        AND NOT EXISTS(SELECT 1 FROM sts_domains WHERE 'mta-sts.'||domain=$1)))").bind(name).execute(&mut **tx).await?;
+    ensure!(
+        ok.rows_affected() == 1,
+        invalid("Choose a separate admin hostname")
+    );
+    directory::audit(tx, actor, "admin.hostname", name).await?;
+    cleanup(tx).await
 }

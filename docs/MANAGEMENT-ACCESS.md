@@ -22,10 +22,12 @@ dots, underscores or hyphens. Passwords require 12 to 1024 bytes.
 
 The gate covers `/admin/` and `/api/admin/` on every HTTPS listener, including
 both 443 and 8443. Protecting only port 8443 with a firewall does not restrict
-administration through port 443 unless you also disable public administration in **Server settings**. The root webmail page, first-run setup, JMAP,
+administration through port 443. Choose the [panel mode](ADMINISTRATION.md#web-interfaces)
+under **Server settings → Web interfaces**. The root webmail page, first-run setup, JMAP,
 DAV, SMTP, IMAP and POP3 retain their existing account authentication.
 
-The browser receives an additional Secure, HttpOnly cookie valid for 12 hours.
+The browser receives an additional Secure, HttpOnly cookie valid for up to 12 hours.
+Temporary panel access limits this unlock to the access window.
 It is independent of the account session and grants no administrator role.
 Changing or disabling the gate revokes existing management cookies. The browser
 saving the new settings receives a replacement cookie so it can continue working.
