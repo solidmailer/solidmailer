@@ -24,6 +24,7 @@ interface Components {
   signature_published?: number;
   rspamd: boolean;
   clamav?: string;
+  clamav_version_hidden?: boolean;
 }
 interface Status {
   days: Metrics[];
@@ -49,8 +50,10 @@ function Health({ data }: { data: Status }) {
         <small>Server-wide</small>
       </div>
       {data.rspamd && !c.rspamd && <Notice error>Rspamd unavailable</Notice>}
-      {data.clamav && !c.clamav && <Notice error>ClamAV unavailable</Notice>}
-      {data.clamav && (age === null || age >= data.warn_hours) && (
+      {data.clamav && !c.clamav && !c.clamav_version_hidden && (
+        <Notice error>ClamAV unavailable</Notice>
+      )}
+      {data.clamav && !c.clamav_version_hidden && (age === null || age >= data.warn_hours) && (
         <Notice error>Check FreshClam and the local signature database</Notice>
       )}
       {c.error && <Notice error>Maintenance · {c.error}</Notice>}
@@ -61,7 +64,9 @@ function Health({ data }: { data: Status }) {
             c.rspamd
               ? c.packages?.find((x) => x.name === 'rspamd')?.installed || 'Connected'
               : 'Unavailable',
-            c.clamav?.split('/')[0] || 'Unavailable',
+            c.clamav_version_hidden
+              ? textLabel('Connected')
+              : c.clamav?.split('/')[0] || 'Unavailable',
             age === null ? 'Unknown' : age + ' h',
             data.ai.automatic ? 'Automatic checks' : 'On demand',
           ];

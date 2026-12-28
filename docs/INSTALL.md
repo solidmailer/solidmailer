@@ -21,8 +21,8 @@ For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.3/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.3
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.4/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.4
 ```
 
 Fresh installations include **ClamAV and Rspamd** by default. FreshClam

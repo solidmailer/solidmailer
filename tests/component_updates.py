@@ -4,6 +4,8 @@ import importlib.util
 import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, call
@@ -14,6 +16,27 @@ spec.loader.exec_module(host)
 
 
 class Updates(unittest.TestCase):
+    def test_managed_socket_version_reporting(self):
+        # Exercise the actual embedded APT configuration step in a private directory.
+        installer = (Path(__file__).resolve().parents[1] / "install_solidmailer.sh").read_text()
+        options = installer.split("<<'OPTIONS'\n", 1)[1].split("\nOPTIONS", 1)[0] + "\n"
+        script = installer.split('python3 -I - "$sm_av_conf/scanning" <<\'PY\'\n', 1)[1].split("\nPY", 1)[0]
+        self.assertIn('conf=Path("/etc/clamav/clamd.conf")', script)
+        script = script.replace('conf=Path("/etc/clamav/clamd.conf")', 'conf=Path("clamd.conf")')
+        with tempfile.TemporaryDirectory() as folder:
+            conf = Path(folder) / "clamd.conf"
+            (Path(folder) / "scanning").write_text(options)
+            for setting in ("EnableVersionCommand false", "EnableVersionCommand true", ""):
+                conf.write_text("EnableShutdownCommand false\nTCPSocket 3310\n" + setting + "\n")
+                subprocess.run([sys.executable, "-I", "-", "scanning"], input=script, text=True, cwd=folder, check=True)
+                rendered = conf.read_text()
+                self.assertIn("EnableShutdownCommand false", rendered)
+                self.assertIn("LocalSocketMode 660", rendered)
+                self.assertNotIn("TCPSocket", rendered)
+                self.assertEqual(rendered.count("EnableVersionCommand"), int(bool(setting)))
+                if setting:
+                    self.assertIn("EnableVersionCommand yes", rendered)
+
     def test_exact_candidate_security_origin(self):
         text = """clamav-daemon:
   Installed: 1.4.5-1

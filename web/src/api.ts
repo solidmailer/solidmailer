@@ -160,6 +160,11 @@ function ensureResponseSession(version: number, response: Response): void {
 }
 export function fault(value?: Fault): string {
   if (!value) return /*i18n*/ 'The server returned an incomplete response.';
+  if (
+    value.type === 'serverUnavailable' &&
+    value.description === 'Antivirus temporarily unavailable'
+  )
+    return /*i18n*/ 'The antivirus scanner is unavailable. Try again after service is restored.';
   const messages: Record<string, string> = {
     overQuota: /*i18n*/ 'The account has reached its storage or item limit.',
     serverUnavailable: /*i18n*/ 'The server is busy. Please try again shortly.',

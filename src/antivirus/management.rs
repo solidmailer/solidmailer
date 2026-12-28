@@ -22,7 +22,9 @@ impl App {
     pub async fn antivirus_status(&self, actor: &User) -> Result<Value> {
         self.require_admin(actor).await?;
         let p = policy(&self.pool).await?;
-        let version = clamd::version(&self.config.clamav_socket).await.ok();
+        let probe = clamd::probe(&self.config.clamav_socket).await;
+        let version_hidden = matches!(probe, Ok(None));
+        let version = probe.ok().flatten();
         let age = version.as_deref().and_then(clamd::age_hours);
         let stats:Value=sqlx::query_scalar("SELECT jsonb_build_object('blocked',count(*) FILTER(WHERE outcome='blocked'),'held',count(*) FILTER(WHERE outcome='held'),'deferred',count(*) FILTER(WHERE outcome='deferred'),'flagged',count(*) FILTER(WHERE outcome='flagged')) FROM antivirus_events WHERE created_at>now()-interval '24 hours'").fetch_one(&self.pool).await?;
         let events: Vec<Value> = sqlx::query_scalar(
@@ -32,7 +34,7 @@ impl App {
         .await?;
         let job:Value=sqlx::query_scalar("SELECT jsonb_build_object('started',started,'finished',finished,'scanned',scanned,'findings',findings,'error',last_error,'update_requested',update_requested) FROM antivirus_policy").fetch_one(&self.pool).await?;
         Ok(
-            json!({"policy":p,"version":version,"age_hours":age,"stats":stats,"events":events,"job":job,
+            json!({"policy":p,"version":version,"version_hidden":version_hidden,"age_hours":age,"stats":stats,"events":events,"job":job,
             "scans":self.antivirus.calls.load(Ordering::Relaxed),"cached":self.antivirus.hits.load(Ordering::Relaxed),
             "updates":self.av_updates_managed()}),
         )

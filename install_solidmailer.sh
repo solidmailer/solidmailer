@@ -21,7 +21,7 @@ sm_locked=no
 fail() { printf 'solidMailer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: sh install_solidmailer.sh [--version 0.3.3] [--database-url-file /private/file]
+Usage: sh install_solidmailer.sh [--version 0.3.4] [--database-url-file /private/file]
                                 [--release-dir /path/to/signed/release]
                                 [--no-start] [--without-rspamd] [--without-clamav]
 
@@ -487,7 +487,13 @@ conf=Path("/etc/clamav/clamd.conf")
 options=Path(sys.argv[1]).read_text()
 keys={line.split()[0].lower() for line in options.splitlines()}
 keys.update(("tcpsocket","tcpaddr","alertencryptedarchive","alertencrypteddoc","archiveblockencrypted","ole2blockmacros"))
-lines=[line for line in conf.read_text().splitlines() if not line.split() or line.split()[0].lower() not in keys]
+existing=conf.read_text().splitlines()
+# Some Ubuntu packages disable VERSION by default. Only enable metadata
+# on this newly managed, group-restricted socket and only when supported.
+if any(line.split() and line.split()[0].lower()=="enableversioncommand" for line in existing):
+    keys.add("enableversioncommand")
+    options+="EnableVersionCommand yes\n"
+lines=[line for line in existing if not line.split() or line.split()[0].lower() not in keys]
 conf.write_text("\n".join(lines)+"\n"+options)
 PY
             systemctl daemon-reload
@@ -593,15 +599,35 @@ os.setgid(user.pw_gid)
 os.setuid(user.pw_uid)
 # The socket may already exist while clamd is still loading signatures.
 # Keep the same first-start allowance as the signature download and Rspamd.
+def command(payload):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect("/run/clamav/clamd.ctl")
+        s.sendall(payload)
+        with s.makefile("rb") as f:
+            reply=bytearray()
+            while len(reply)<4096:
+                byte=f.read(1)
+                if not byte:
+                    break
+                reply.extend(byte)
+                if byte==b"\0":
+                    break
+            return bytes(reply)
 deadline=time.monotonic()+600
 while True:
     try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(10)
-            s.connect("/run/clamav/clamd.ctl")
-            s.sendall(b"zINSTREAM\0\x00\x00\x00\x04test\x00\x00\x00\x00")
-            if s.makefile("rb").read(11)==b"stream: OK\0":
+        if command(b"zINSTREAM\0\x00\x00\x00\x04test\x00\x00\x00\x00")==b"stream: OK\0":
+            info=command(b"zVERSION\0")
+            if info==b"COMMAND UNAVAILABLE\0":
+                print("ClamAV version reporting disabled. Scans will run without caching.")
                 break
+            parts=info[:-1].split(b"/")
+            if (info.startswith(b"ClamAV ") and len(info)<=256 and info.endswith(b"\0")
+                    and all(c>=32 and c!=127 for c in info[:-1])
+                    and len(parts)>1 and parts[1].isdigit() and 0<int(parts[1])<2**64):
+                break
+            raise SystemExit("ClamAV reported an invalid database version. Check clamd and FreshClam.")
     except PermissionError:
         raise SystemExit("Grant solidmailer access to /run/clamav/clamd.ctl")
     except OSError:

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.4 · 2026-12-28
+
+- Fix sending and receiving with [ClamAV](docs/ANTIVIRUS.md) when the local
+  daemon disables version reporting. Protected items undergo a fresh scan
+  whenever the signature generation is unknown. Failed scans still stop delivery.
+- Check scanning and version reporting during installation. On new managed
+  APT sockets, enable version reporting when the package provides the setting.
+- Distinguish a hidden version from an unavailable scanner in Admin, and
+  identify antivirus outages in Webmail when the server reports one.
+
 ## v0.3.3 · 2026-12-28
 
 - [Admin](docs/ADMINISTRATION.md) and [Webmail](docs/WEBMAIL.md) have distinct

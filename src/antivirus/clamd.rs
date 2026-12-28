@@ -63,8 +63,13 @@ async fn command(path: &Path, content: Option<&[u8]>) -> Result<String> {
     Ok(String::from_utf8(buf)?)
 }
 
-pub(crate) async fn version(path: &Path) -> Result<String> {
+// Some packaged daemons intentionally disable VERSION on a working socket.
+// Only that explicit reply permits scanning without generation metadata.
+async fn version(path: &Path) -> Result<Option<String>> {
     let reply = timeout(Duration::from_secs(2), command(path, None)).await??;
+    if reply == "COMMAND UNAVAILABLE" {
+        return Ok(None);
+    }
     ensure!(
         reply.starts_with("ClamAV ")
             && reply.len() < 256
@@ -76,7 +81,18 @@ pub(crate) async fn version(path: &Path) -> Result<String> {
                 .is_some_and(|n| n > 0),
         "ClamAV signatures not loaded"
     );
-    Ok(reply)
+    Ok(Some(reply))
+}
+
+/// A hidden version alone does not establish scanner health. Check a real
+/// INSTREAM response before reporting an unversioned daemon as connected.
+pub(crate) async fn probe(path: &Path) -> Result<Option<String>> {
+    let info = version(path).await?;
+    if info.is_none() {
+        let reply = timeout(Duration::from_secs(4), command(path, Some(b"test"))).await??;
+        ensure!(reply == "stream: OK", "ClamAV probe failed");
+    }
+    Ok(info)
 }
 
 pub(super) fn age_hours(version: &str) -> Option<i64> {
@@ -121,7 +137,11 @@ impl Scanner {
                 .await
                 .0?;
             // Even a hit needs a live daemon and the same signature generation.
-            let generation = version(path).await?;
+            let Some(generation) = version(path).await? else {
+                // With no signature generation, never read or seed the cache.
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                return verdict(&command(path, Some(bytes)).await?);
+            };
             let digest: [u8; 32] = Sha256::new()
                 .chain_update(generation.as_bytes())
                 .chain_update(

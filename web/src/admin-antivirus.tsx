@@ -6,6 +6,7 @@ import type { Notify, Row } from './admin-tools';
 
 interface AntivirusState {
   version: string | null;
+  version_hidden?: boolean;
   age_hours: number | null;
   updates: boolean;
   policy: {
@@ -61,6 +62,11 @@ export function Antivirus({ notify }: { notify: Notify }) {
         </div>
         {state.version ? (
           <p>{state.version}</p>
+        ) : state.version_hidden ? (
+          <p>
+            Scanner connected. Version and signature age are hidden. Every file is scanned without
+            caching.
+          </p>
         ) : enabled ? (
           <Notice error>Scanner unavailable. Protected deliveries will wait.</Notice>
         ) : (

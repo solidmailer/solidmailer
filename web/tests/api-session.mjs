@@ -403,3 +403,15 @@ test('an upload response cannot attach an old-session blob to the new view', asy
   requests[0].resolve(response({ blobId: 'old-private-blob', size: 4 }));
   await old;
 });
+
+test('Webmail distinguishes an antivirus outage from a busy server without echoing arbitrary errors', async () => {
+  const { fault } = await import('../src/api.ts');
+  assert.match(
+    fault({ type: 'serverUnavailable', description: 'Antivirus temporarily unavailable' }),
+    /antivirus scanner is unavailable/,
+  );
+  assert.equal(
+    fault({ type: 'serverUnavailable', description: 'untrusted' }),
+    'The server is busy. Please try again shortly.',
+  );
+});

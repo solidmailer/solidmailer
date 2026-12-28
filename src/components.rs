@@ -223,7 +223,9 @@ impl App {
                 .await
                 .is_ok_and(|r| r.status().is_success())
         );
-        if let Ok(version) = crate::antivirus::scanner_version(&self.config.clamav_socket).await {
+        let probe = crate::antivirus::scanner_probe(&self.config.clamav_socket).await;
+        state["clamav_version_hidden"] = json!(matches!(probe, Ok(None)));
+        if let Ok(Some(version)) = probe {
             state["signature_published"] = json!(
                 version
                     .split('/')

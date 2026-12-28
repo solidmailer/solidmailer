@@ -7,7 +7,7 @@ use crate::{
     screening::Rejection,
 };
 use anyhow::Result;
-pub(crate) use clamd::{Scanner, version as scanner_version};
+pub(crate) use clamd::{Scanner, probe as scanner_probe};
 pub use management::Action;
 use serde::{Deserialize, Serialize};
 use sqlx::PgExecutor;
@@ -115,9 +115,11 @@ pub(crate) fn applies(p: &Policy, reason: &str) -> bool {
 
 impl App {
     pub(crate) async fn antivirus_healthy(&self, hours: i64) -> bool {
-        clamd::version(&self.config.clamav_socket)
-            .await
-            .is_ok_and(|v| clamd::age_hours(&v).is_some_and(|age| age < hours))
+        match clamd::probe(&self.config.clamav_socket).await {
+            Ok(Some(v)) => clamd::age_hours(&v).is_some_and(|age| age < hours),
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
     // A denied submission rolls its delivery transaction back. Keep the event
     // independent and bounded, including with a one-connection database pool.

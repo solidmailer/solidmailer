@@ -36,6 +36,7 @@ interface Components {
   repository_error?: boolean;
   database: string;
   clamav?: string;
+  clamav_version_hidden?: boolean;
   rspamd?: boolean;
   packages?: Package[];
   updated?: Record<string, number>;
@@ -312,13 +313,14 @@ export function Updates({ notify, version }: { notify: Notify; version?: string 
             rows={[
               {
                 name: 'ClamAV',
-                health: state.clamav
-                  ? textLabel('Ready')
-                  : state.packages?.some(
-                        (row) => row.name === 'clamav' && !row.installed && !row.managed,
-                      )
-                    ? textLabel('Not installed')
-                    : textLabel('Unavailable'),
+                health:
+                  state.clamav || state.clamav_version_hidden
+                    ? textLabel('Ready')
+                    : state.packages?.some(
+                          (row) => row.name === 'clamav' && !row.installed && !row.managed,
+                        )
+                      ? textLabel('Not installed')
+                      : textLabel('Unavailable'),
                 published: stamp(state.signature_published),
                 refreshed: stamp(state.signature_file),
               },

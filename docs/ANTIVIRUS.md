@@ -62,6 +62,26 @@ file if the socket path differs. Grant the service account access. Test it
 in the panel before enabling directions. Restrict changes to scanner
 configuration and signatures to trusted system accounts.
 
+## When ClamAV hides its version
+
+Some packages set `EnableVersionCommand false`. In v0.3.3 this could make
+Webmail report a busy server and defer protected operations even when the
+daemon could scan. Update with `sudo solidmailer update`. Existing scanner
+configuration stays in place. New installer-managed APT installations enable
+version reporting on the private Unix socket when the package supplies the
+setting. Leave external TCP access disabled.
+
+Starting with v0.3.4, when [ClamAV reports that VERSION is disabled](https://docs.clamav.net/manual/Usage/ClamdProtocol.html#version),
+solidMailer checks the connection using a clean test scan and submits every
+protected item for scanning. It skips the clean-result cache and shows the
+signature age as unknown. Check FreshClam separately for update failures.
+A timeout, incomplete scan or invalid version response still prevents delivery.
+
+Use `sudo solidmailer antivirus test` to verify detection without sending mail.
+Check **Sent**, **Scheduled messages** and **Admin → Delivery → Tracking**
+before retrying an earlier submission. A saved draft alone does not confirm
+delivery.
+
 ## Daily checks
 
 [System → Updates](UPDATES.md) shows engine packages and local refresh times.
