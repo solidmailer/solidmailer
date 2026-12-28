@@ -35,6 +35,12 @@ The worker expects the standard installation paths, service names, local
 readiness address, scanner socket and Rspamd port. It never provisionally
 installs a missing scanner. Follow the [antivirus setup](ANTIVIRUS.md) if needed.
 
+### DKIM after upgrading from v0.3.4 or earlier
+
+Run **Admin → Domains → Check DNS** for each domain. If a matching legacy
+key triggers a format warning, [replace the TXT value at the same selector](ADMINISTRATION.md#dkim-public-keys).
+The upgrade preserves your signing keys and leaves public DNS untouched.
+
 ## Manual maintenance
 
 Review the package plan, confirm a current backup and choose a maintenance

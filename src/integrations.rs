@@ -220,22 +220,36 @@ impl Cloudflare {
                     && dns::relevant(record, &dns::txt(&e.content))
             })
             .collect();
-        let correct = !incompatible
-            && relevant.len() == 1
-            && relevant
-                .iter()
-                .any(|e| !e.proxied && dns::matches(record, &dns::txt(&e.content), e.priority));
-        let status = if correct {
-            "correct"
-        } else if relevant.is_empty() && !incompatible {
-            "missing"
-        } else {
-            "conflict"
+        let comparison = match relevant.as_slice() {
+            [e] if !incompatible && !e.proxied => {
+                dns::compare(record, &dns::txt(&e.content), e.priority)
+            }
+            _ => dns::RecordMatch::Different,
+        };
+        let (status, detail) = match comparison {
+            dns::RecordMatch::Correct => ("correct", "Already configured."),
+            dns::RecordMatch::LegacyDkim => ("conflict", dns::LEGACY_DKIM),
+            dns::RecordMatch::Different if relevant.is_empty() && !incompatible => (
+                "missing",
+                "Will create this missing record in DNS-only mode.",
+            ),
+            dns::RecordMatch::Different => (
+                "conflict",
+                "Review this conflict in Cloudflare. Automatic addition preserves existing records.",
+            ),
         };
         let existing=relevant.iter().map(|e|json!({"type":e.kind,"content":e.content,"priority":e.priority,"proxied":e.proxied})).chain(entries.iter().filter(|e|(e.kind=="CNAME")!=(record.kind=="CNAME")).map(|e|json!({"type":e.kind,"content":e.content}))).collect();
         let fingerprint = serde_json::to_string(&entries)?;
-        Ok((Item {record:record.clone(),zone:zone.name,status:status.into(),existing,
-            detail:match status {"correct"=>"Already configured; existing valid SPF and DMARC policies are preserved.","missing"=>"Will create this missing record in DNS-only mode.",_=>"Review this conflict in Cloudflare. Automatic addition preserves existing records."}.into()},format!("{}:{fingerprint}",zone.id)))
+        Ok((
+            Item {
+                record: record.clone(),
+                zone: zone.name,
+                status: status.into(),
+                existing,
+                detail: detail.into(),
+            },
+            format!("{}:{fingerprint}", zone.id),
+        ))
     }
 }
 

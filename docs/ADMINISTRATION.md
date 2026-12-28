@@ -213,9 +213,31 @@ PTR record. Recent changes can remain in recursive DNS caches until their TTLs
 expire. A passing DNS check does not verify firewalls, provider SMTP restrictions,
 IP reputation or actual delivery.
 
+### DKIM public keys
+
+From v0.3.5, solidMailer displays RSA public keys in SubjectPublicKeyInfo
+(SPKI) format. This includes domains created before the upgrade and keys
+waiting for activation. The private key and selector stay the same.
+
+1. In **Admin → Domains**, run **Check DNS** for each domain.
+2. If the DKIM row warns about an older key format, copy the complete
+   **Expected** value, beginning with `v=DKIM1`. In Cloudflare or your DNS
+   provider, **edit the existing TXT record** at the exact name shown, for
+   example `sm1._domainkey.example.com`. Keep a single TXT record at that
+   selector. DNS may show the value in several quoted chunks.
+3. Wait for the previous DNS TTL to expire and check again. For an end-to-end
+   check, send a new message to a mailbox you control and look for `dkim=pass`
+   for your domain in the receiver’s `Authentication-Results` header.
+
+An older PKCS#1 value can represent the same public key, yet some receivers
+cannot load that encoding. **Check Cloudflare** flags this as a conflict for
+manual review. Adding missing records never overwrites it. Publish the SPKI
+value for a staged selector before activating it. Keep the prior selector
+published during its seven-day overlap.
+
 ## Cloudflare
 
-Open **Administration → Overview → Connect external APIs**. Create a scoped API
+Open **Admin → Integrations → Cloudflare**. Create a scoped API
 token with **Zone Read** and **DNS Edit** permissions for the zones containing
 your mail domains and mail hostname, then connect it. A domain using a hostname
 in another zone requires access to both zones. The connection verifies that at

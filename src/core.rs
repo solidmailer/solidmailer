@@ -1585,11 +1585,12 @@ pub(crate) async fn create_user_tx(
 }
 
 pub(crate) async fn generate_dkim() -> Result<(String, String)> {
+    use rcgen::PublicKeyData;
     tokio::task::spawn_blocking(|| -> Result<_> {
         let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)?;
         Ok((
             STANDARD.encode(pair.serialized_der()),
-            STANDARD.encode(pair.public_key_raw()),
+            STANDARD.encode(pair.subject_public_key_info()),
         ))
     })
     .await?

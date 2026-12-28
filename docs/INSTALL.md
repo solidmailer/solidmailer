@@ -21,8 +21,8 @@ For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.4/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.4
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.5/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.5
 ```
 
 Fresh installations include **ClamAV and Rspamd** by default. FreshClam
@@ -113,6 +113,8 @@ Use the DNS records shown under **Administration → Domains** for MX, SPF, DKIM
 and DMARC. Set reverse DNS for the VPS IP with its hosting provider. Check that
 the provider permits inbound and outbound TCP 25 before using direct delivery.
 Use DNS-only records for mail hostnames at providers that offer an HTTP proxy.
+Publish one TXT record per [DKIM selector](ADMINISTRATION.md#dkim-public-keys)
+and copy the entire suggested value, including the public key.
 Review **Admin → Recovery** after installation or upgrade. Trash and Junk
 expire after 30 days by default. Existing messages have a full grace period.
 For device discovery, shared mailboxes and optional Cloudflare DNS validation,

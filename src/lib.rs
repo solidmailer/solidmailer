@@ -17,6 +17,7 @@ pub mod delivery;
 mod delivery_store;
 pub mod diagnostics;
 pub mod directory;
+mod dkim;
 pub mod dns;
 #[cfg(feature = "exchange")]
 pub mod exchange;

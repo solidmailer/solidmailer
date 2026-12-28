@@ -361,13 +361,19 @@ impl Page {
     }
 }
 async fn domains(State(s): State<HttpState>, Query(page): Query<Page>) -> Output {
-    page.list(
+    let mut result = page.list(
         &s,
         "SELECT jsonb_build_object('name',name,'active',active,'plus_addressing',plus_addressing,
         'dkim_selector',dkim_selector,'dkim_public_key',dkim_public_key)
         FROM domains ORDER BY name LIMIT $1 OFFSET $2",
     )
-    .await
+    .await?;
+    if let Some(items) = result.0["items"].as_array_mut() {
+        for item in items {
+            crate::dkim::export_field(&mut item["dkim_public_key"]);
+        }
+    }
+    Ok(result)
 }
 async fn mailboxes(State(s): State<HttpState>, Query(page): Query<Page>) -> Output {
     page.list(&s,"SELECT jsonb_build_object('id',u.id,'email',u.email,'display_name',u.display_name,'active',u.active,

@@ -18,10 +18,11 @@ impl App {
     pub async fn reputation(&self, actor: &User, domain: &str) -> Result<Value> {
         self.require_admin(actor).await?;
         let domain = config::domain(domain).map_err(invalid)?;
-        let rotation:Value=sqlx::query_scalar("SELECT jsonb_build_object('active',d.dkim_selector,
+        let mut rotation:Value=sqlx::query_scalar("SELECT jsonb_build_object('active',d.dkim_selector,
         'selector',k.selector,'public_key',k.public_key,'created_at',k.created_at,'retire_at',k.retire_at)
         FROM domains d LEFT JOIN dkim_rotation k ON k.domain=d.name WHERE d.name=$1")
            .bind(&domain).fetch_optional(&self.pool).await?.ok_or(CoreError::NotFound)?;
+        crate::dkim::export_field(&mut rotation["public_key"]);
         let reports:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(a) FROM aggregate_reports a WHERE domain=$1 ORDER BY period_end DESC LIMIT 50")
             .bind(&domain).fetch_all(&self.pool).await?;
         Ok(json!({"rotation":rotation,"reports":reports}))
@@ -42,19 +43,16 @@ impl App {
             "activate" => {
                 let (selector,public):(String,String)=sqlx::query_as("SELECT selector,public_key FROM dkim_rotation WHERE domain=$1 AND retire_at IS NULL")
                     .bind(&domain).fetch_optional(&self.pool).await?.ok_or(CoreError::NotFound)?;
-                let record = dns::Record {
-                    kind: "TXT".into(),
-                    name: format!("{selector}._domainkey.{domain}"),
-                    content: format!("v=DKIM1; k=rsa; p={public}"),
-                    priority: None,
-                };
+                let record = dns::dkim_record(&domain, &selector, &public);
                 let resolver = TokioResolver::builder_tokio()?.build()?;
                 let found = dns::lookup(&resolver, &record.name, RecordType::TXT)
                     .await
                     .map_err(|_| invalid("Publish the new DKIM key before activating"))?;
                 ensure!(
-                    found.len() == 1 && dns::matches(&record, &dns::txt(&found[0]), None),
-                    invalid("New DKIM key is not visible in DNS yet")
+                    found.len() == 1
+                        && dns::compare(&record, &dns::txt(&found[0]), None)
+                            == dns::RecordMatch::Correct,
+                    invalid("Publish the displayed DKIM TXT value before activation")
                 );
                 (selector, public, String::new())
             }

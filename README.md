@@ -51,8 +51,8 @@ Start with a [supported distribution](docs/INSTALL.md), a public IP address and 
 Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.4/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.4
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.5/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.5
 ```
 
 1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
@@ -75,7 +75,7 @@ Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 ## What you can run
 
-| Area | Included in v0.3.4 |
+| Area | Included in v0.3.5 |
 | --- | --- |
 | [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
 | [Webmail](docs/WEBMAIL.md) | All inboxes, per-tab mailbox selection, contacts, calendars and files, with an optional separate hostname |

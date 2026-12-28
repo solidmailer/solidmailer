@@ -93,7 +93,75 @@ pub fn relevant(record: &Record, content: &str) -> bool {
     }
     content.to_ascii_lowercase().starts_with("v=spf1")
 }
+pub(crate) fn dkim_record(domain: &str, selector: &str, key: &str) -> Record {
+    Record {
+        kind: "TXT".into(),
+        name: format!("{selector}._domainkey.{domain}"),
+        content: format!("v=DKIM1; k=rsa; p={}", crate::dkim::export(key)),
+        priority: None,
+    }
+}
+
+pub(crate) const LEGACY_DKIM: &str = "The key matches, but some receivers reject its format. Replace the existing TXT value with the displayed SPKI record. Keep the same selector.";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecordMatch {
+    Correct,
+    LegacyDkim,
+    Different,
+}
+
+fn compare_dkim(record: &Record, content: &str) -> RecordMatch {
+    let expected = tags(&record.content);
+    let values = tags(content);
+    let Some((wanted, _)) = expected.get("p").and_then(|p| crate::dkim::parse(p)) else {
+        return RecordMatch::Different;
+    };
+    let Some((published, legacy)) = values.get("p").and_then(|p| crate::dkim::parse(p)) else {
+        return RecordMatch::Different;
+    };
+    if wanted != published
+        || values
+            .get("k")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("rsa"))
+        || values.get("v").is_some_and(|v| {
+            v != "DKIM1"
+                || content
+                    .split_once('=')
+                    .is_none_or(|(first, _)| first.trim() != "v")
+        })
+        || values.get("h").is_some_and(|v| {
+            !v.split(':')
+                .any(|h| h.trim().eq_ignore_ascii_case("sha256"))
+        })
+        || values
+            .get("s")
+            .is_some_and(|v| !v.split(':').any(|s| matches!(s.trim(), "*" | "email")))
+    {
+        RecordMatch::Different
+    } else if legacy {
+        RecordMatch::LegacyDkim
+    } else {
+        RecordMatch::Correct
+    }
+}
+
+pub(crate) fn compare(record: &Record, content: &str, priority: Option<u16>) -> RecordMatch {
+    if record.kind == "TXT" && record.name.contains("._domainkey.") {
+        compare_dkim(record, content)
+    } else if matches_other(record, content, priority) {
+        RecordMatch::Correct
+    } else {
+        RecordMatch::Different
+    }
+}
+
+/// Tests identity. Use compare() for publication readiness and diagnostics.
 pub fn matches(record: &Record, content: &str, priority: Option<u16>) -> bool {
+    compare(record, content, priority) != RecordMatch::Different
+}
+
+fn matches_other(record: &Record, content: &str, priority: Option<u16>) -> bool {
     match record.kind.as_str() {
         "SRV" => content
             .split_whitespace()
@@ -123,17 +191,6 @@ pub fn matches(record: &Record, content: &str, priority: Option<u16>) -> bool {
                 && values
                     .get("p")
                     .is_some_and(|v| matches!(v.as_str(), "none" | "quarantine" | "reject"))
-        }
-        "TXT" if record.name.contains("._domainkey.") => {
-            let expected = tags(&record.content);
-            let values = tags(content);
-            values.get("p") == expected.get("p")
-                && values
-                    .get("k")
-                    .is_none_or(|v| v.eq_ignore_ascii_case("rsa"))
-                && values
-                    .get("v")
-                    .is_none_or(|v| v.eq_ignore_ascii_case("DKIM1"))
         }
         "TXT" => {
             let parts: Vec<_> = content.split_whitespace().collect();
@@ -214,12 +271,7 @@ impl App {
                 content: "v=spf1 mx ~all".into(),
                 priority: None,
             },
-            Record {
-                kind: "TXT".into(),
-                name: format!("{selector}._domainkey.{domain}"),
-                content: format!("v=DKIM1; k=rsa; p={key}"),
-                priority: None,
-            },
+            dkim_record(&domain, &selector, &key),
             Record {
                 kind: "TXT".into(),
                 name: format!("_dmarc.{domain}"),
@@ -229,7 +281,7 @@ impl App {
         ];
         if let Some((selector,key))=sqlx::query_as::<_,(String,String)>("SELECT selector,public_key FROM dkim_rotation WHERE domain=$1 AND (retire_at IS NULL OR retire_at>now())")
             .bind(&domain).fetch_optional(&self.pool).await? {
-            records.push(Record{kind:"TXT".into(), name:format!("{selector}._domainkey.{domain}"),content:format!("v=DKIM1; k=rsa; p={key}"),priority:None});
+            records.push(dkim_record(&domain, &selector, &key));
         }
         let publish: Option<(String, bool)> =
             sqlx::query_as("SELECT revision,reports FROM sts_domains WHERE domain=$1")
@@ -339,39 +391,36 @@ impl App {
                 .iter()
                 .filter(|v| relevant(&record, &txt(v)))
                 .collect();
-            let correct = candidates.len() == 1
-                && candidates.iter().any(|value| {
-                    if record.kind == "MX" {
-                        value
-                            .split_once(' ')
-                            .is_some_and(|(p, host)| matches(&record, host, p.parse().ok()))
-                    } else {
-                        matches(&record, &txt(value), None)
-                    }
-                });
+            let comparison = match candidates.as_slice() {
+                [value] if record.kind == "MX" => value
+                    .split_once(' ')
+                    .map_or(RecordMatch::Different, |(p, host)| {
+                        compare(&record, host, p.parse().ok())
+                    }),
+                [value] => compare(&record, &txt(value), None),
+                _ => RecordMatch::Different,
+            };
+            let (status, detail) = match comparison {
+                _ if result.is_err() => (
+                    "error",
+                    "DNS lookup failed or timed out. Retry after checking the resolver.",
+                ),
+                RecordMatch::Correct => ("pass", "Record is configured correctly."),
+                RecordMatch::LegacyDkim => ("warning", LEGACY_DKIM),
+                RecordMatch::Different => (
+                    "fail",
+                    "Missing, conflicting or unexpected records. Check the expected value.",
+                ),
+            };
             checks.push(Check {
                 kind: record.kind,
                 name: record.name,
-                status: if result.is_err() {
-                    "error"
-                } else if correct {
-                    "pass"
-                } else {
-                    "fail"
-                }
-                .into(),
+                status: status.into(),
                 expected: record.priority.map_or(record.content.clone(), |p| {
                     format!("{p} {}", record.content)
                 }),
                 observed,
-                detail: if result.is_err() {
-                    "DNS lookup failed or timed out. Retry after checking the resolver."
-                } else if correct {
-                    "Record is configured correctly."
-                } else {
-                    "Missing, conflicting or unexpected records. Check the expected value."
-                }
-                .into(),
+                detail: detail.into(),
             });
         }
         let identity = self.dns_identity().await?;
@@ -511,6 +560,57 @@ pub(crate) async fn lookup(
 mod tests {
     use super::*;
     #[test]
+    fn dkim_recognizes_the_same_rsa_key_and_flags_legacy_publication() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rcgen::PublicKeyData;
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let spki = STANDARD.encode(key.subject_public_key_info());
+        let raw = STANDARD.encode(key.public_key_raw());
+        assert_ne!(raw, spki);
+        let record = dkim_record("example.test", "sm1", &raw);
+        assert_eq!(record.content, format!("v=DKIM1; k=rsa; p={spki}"));
+        let legacy = format!("v=DKIM1; k=rsa; p={raw}");
+        let mut previous = record.clone();
+        previous.content = legacy.clone();
+        assert!(matches(&previous, &record.content, None));
+        assert!(matches(&record, &legacy, None));
+        assert_eq!(compare(&record, &legacy, None), RecordMatch::LegacyDkim);
+        assert_eq!(
+            compare(&record, &record.content, None),
+            RecordMatch::Correct
+        );
+        let split = format!("\"v=DKIM1; p={}\" \"{}\"", &spki[..200], &spki[200..]);
+        assert_eq!(compare(&record, &txt(&split), None), RecordMatch::Correct);
+        let wrapped = format!("p={} \t{}; h=sha256; s=email", &spki[..128], &spki[128..]);
+        assert_eq!(compare(&record, &wrapped, None), RecordMatch::Correct);
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let other = STANDARD.encode(other.subject_public_key_info());
+        let mut extra = key.subject_public_key_info();
+        extra.push(0);
+        for bad in [
+            "v=DKIM1; p=".to_string(),
+            "v=DKIM1; p=!bad".to_string(),
+            format!("p={other}"),
+            format!("p={spki}; p={spki}"),
+            format!("p={spki}; k=ed25519"),
+            format!("v=DKIM2; p={spki}"),
+            format!("v=DKIM1; h=sha1; p={spki}"),
+            format!("s=other; p={spki}"),
+            format!("p={}", STANDARD.encode(extra)),
+            format!(
+                "p={}",
+                STANDARD.encode(
+                    rcgen::KeyPair::generate()
+                        .unwrap()
+                        .subject_public_key_info()
+                )
+            ),
+        ] {
+            assert_eq!(compare(&record, &bad, None), RecordMatch::Different);
+        }
+    }
+
+    #[test]
     fn preserves_stricter_policies_and_checks_exact_signing_keys() {
         let mut r = Record {
             kind: "TXT".into(),
@@ -525,7 +625,7 @@ mod tests {
         ));
         r.name = "default._domainkey.example.test".into();
         r.content = "v=DKIM1; k=rsa; p=ABCdef".into();
-        assert!(matches(&r, "p=ABCdef; v=DKIM1; k=rsa", None));
+        assert!(!matches(&r, "v=DKIM1; k=rsa; p=ABCdef", None));
         assert!(!matches(&r, "p=abcdef", None));
         r.name = "example.test".into();
         r.content = "v=spf1 mx ~all".into();

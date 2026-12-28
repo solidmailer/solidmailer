@@ -137,7 +137,7 @@ impl App {
     pub async fn domains(&self, actor: &User) -> Result<Vec<DomainInfo>> {
         let mut tx = self.pool.begin().await?;
         let scope = Scope::load(&mut tx, actor, false).await?;
-        let result=sqlx::query_as(
+        let mut result: Vec<DomainInfo>=sqlx::query_as(
             "SELECT d.name,d.active,d.dkim_selector,d.dkim_public_key,d.plus_addressing,d.catch_all,
                 COALESCE(d.dns_passed_at>now()-interval '1 day',false) AS dns_verified,
                 (EXISTS(SELECT 1 FROM sm_recipient('postmaster@'||d.name) WHERE kind IN ('alias','mailbox'))
@@ -150,6 +150,9 @@ impl App {
              WHERE $1 OR d.name=ANY($2) ORDER BY d.name",
         ).bind(scope.global).bind(scope.domains).fetch_all(&mut *tx).await?;
         tx.commit().await?;
+        for domain in &mut result {
+            domain.dkim_public_key = crate::dkim::export(&domain.dkim_public_key);
+        }
         Ok(result)
     }
     pub async fn add_alias(&self, actor: &User, address: &str, owner: Uuid) -> Result<()> {

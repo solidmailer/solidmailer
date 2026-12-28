@@ -2,6 +2,7 @@
 import base64
 import json
 import sys
+import subprocess
 
 import dkim
 
@@ -15,6 +16,14 @@ def dns(name, timeout=5):
     return ("v=DKIM1; k=rsa; p=" + fixture["public_key"]).encode()
 
 
+# dkimpy also accepts bare PKCS#1. Independently require the published DER
+# to already be the X.509 SubjectPublicKeyInfo that strict readers expect.
+public = base64.b64decode(fixture["public_key"], validate=True)
+spki = subprocess.run(
+    ["openssl", "pkey", "-pubin", "-inform", "DER", "-pubout", "-outform", "DER"],
+    input=public, capture_output=True, check=True,
+).stdout
+assert spki == public, "DKIM DNS value is not SPKI"
 assert dkim.verify(raw, dnsfunc=dns)
 assert not dkim.verify(raw.replace(b"Integrity test", b"Tampered subject"), dnsfunc=dns)
 assert not dkim.verify(raw.replace(b"Signed body.", b"Tampered body."), dnsfunc=dns)

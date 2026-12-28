@@ -157,6 +157,30 @@ async fn cloudflare_preserves_other_txt_records_and_detects_conflicts_and_proxie
             .iter()
             .any(|e| e["id"] == issued)
     );
+    // Existing legacy keys need manual replacement, never a second TXT.
+    {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let raw = STANDARD.encode(pair.public_key_raw());
+        let dkim = dns::dkim_record("example.test", "sm1", &raw);
+        let old = format!("v=DKIM1; k=rsa; p={raw}");
+        let (zone, id) = client.create_txt(&dkim.name, &old, "legacy").await.unwrap();
+        let item = client.inspect(&dkim).await.unwrap().0;
+        assert_eq!(item.status, "conflict");
+        assert_eq!(item.detail, dns::LEGACY_DKIM);
+        assert_ne!(item.record.content, old);
+        client.delete_txt(&zone, &id).await.unwrap();
+        client
+            .create_txt(&dkim.name, &dkim.content, "spki")
+            .await
+            .unwrap();
+        assert_eq!(client.inspect(&dkim).await.unwrap().0.status, "correct");
+        client
+            .create_txt(&dkim.name, &old, "duplicate")
+            .await
+            .unwrap();
+        assert_eq!(client.inspect(&dkim).await.unwrap().0.status, "conflict");
+    }
     let rejected = Cloudflare {
         client: client.client.clone(),
         base,

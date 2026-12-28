@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.5 · 2026-12-28
+
+- Export [DKIM public keys](docs/ADMINISTRATION.md#dkim-public-keys) in
+  SubjectPublicKeyInfo (SPKI) format for new, existing and staged selectors.
+  Existing signing keys and selectors stay unchanged.
+- Compare the public key in DNS with the server key. Warn about matching
+  legacy PKCS#1 records that some mail receivers reject. Clear cached DNS
+  successes and require the compatible format before activating a staged key.
+- After upgrading, run **Admin → Domains → Check DNS** for each domain.
+  If warned, replace the existing TXT value at the same selector with the
+  displayed value. The update does not edit public DNS.
+
 ## v0.3.4 · 2026-12-28
 
 - Fix sending and receiving with [ClamAV](docs/ANTIVIRUS.md) when the local

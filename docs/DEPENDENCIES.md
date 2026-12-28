@@ -11,6 +11,8 @@ Hickory dependency to 0.26.4 and Ed25519 to 3.0.0, using curve25519-dalek 5.1.0.
 DKIM signing and RSA key generation use AWS-LC, removing the older RustCrypto RSA
 dependency. Existing PKCS#1 DKIM keys and newly generated PKCS#8 keys remain
 readable. An independent DKIM implementation verifies signatures from both formats.
+Public DKIM records use SPKI. AWS-LC reads both RSA public key encodings and
+OpenSSL independently checks the SPKI export in integration tests.
 TLS PEM parsing uses rustls-pki-types directly, removing the unmaintained wrapper.
 
 The review retains two informational maintenance findings:

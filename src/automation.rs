@@ -92,12 +92,7 @@ impl App {
             self.rotate_dkim(actor, domain, "stage").await?;
         }
         let (selector,key):(String,String)=sqlx::query_as("SELECT selector,public_key FROM dkim_rotation r JOIN domain_automation a USING(domain) WHERE domain=$1 AND retire_at IS NULL AND revision=$2 AND rotation_days>0").bind(domain).bind(revision).fetch_one(&self.pool).await?;
-        let record = crate::dns::Record {
-            kind: "TXT".into(),
-            name: format!("{selector}._domainkey.{domain}"),
-            content: format!("v=DKIM1; k=rsa; p={key}"),
-            priority: None,
-        };
+        let record = crate::dns::dkim_record(domain, &selector, &key);
         self.publish_selector(&record).await?;
         // The same verifier as manual activation requires a unique matching public DNS answer.
         self.rotate_dkim(actor, domain, "activate").await?;

@@ -70,6 +70,73 @@ async fn status(
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn dkim_legacy_exports_keep_active_and_staged_selectors() {
+    fn historical(spki: &str) -> String {
+        let der = STANDARD.decode(spki).unwrap();
+        let key = aws_lc_rs::rsa::PublicKey::from_der(&der).unwrap();
+        let raw = STANDARD.encode(key.as_ref());
+        assert_ne!(raw, spki);
+        raw
+    }
+    let f = Fixture::new().await;
+    f.admin().await;
+    let op = f.operator().await;
+    let admin = f.console_token().await;
+    let r = service(&f).await;
+    configure(&r, &admin, json!([]), 60, Value::Null).await;
+    let reader = call(
+        &r,
+        "POST",
+        KEYS,
+        &admin,
+        json!({"name":"DKIM inventory"}),
+        200,
+    )
+    .await;
+    let key = reader["key"].as_str().unwrap();
+    let domain = "example.test";
+    let active = f.app.domains(&op).await.unwrap().remove(0).dkim_public_key;
+    let rotation = f.app.rotate_dkim(&op, domain, "stage").await.unwrap();
+    let staged = rotation["rotation"]["public_key"].as_str().unwrap();
+    // Simulate an existing server with both a live and a pending PKCS#1 record.
+    sqlx::query("UPDATE domains SET dkim_public_key=$1 WHERE name=$2")
+        .bind(historical(&active))
+        .bind(domain)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dkim_rotation SET public_key=$1 WHERE domain=$2")
+        .bind(historical(staged))
+        .bind(domain)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    let api = read(&r, "/api/v1/domains", key).await;
+    assert_eq!(api["items"][0]["dkim_public_key"], active);
+    assert_eq!(
+        read(&r, "/api/admin/domains", &admin).await[0]["dkim_public_key"],
+        active
+    );
+    assert_eq!(
+        f.app.reputation(&op, domain).await.unwrap()["rotation"],
+        rotation["rotation"]
+    );
+    let records = f.app.desired_dns(&op, domain).await.unwrap();
+    for (selector, value) in [
+        ("sm1", active.as_str()),
+        (rotation["rotation"]["selector"].as_str().unwrap(), staged),
+    ] {
+        let record = records
+            .iter()
+            .find(|r| r.name == format!("{selector}._domainkey.{domain}"))
+            .unwrap();
+        assert_eq!(record.content, format!("v=DKIM1; k=rsa; p={value}"));
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn off_by_default_then_provision_and_revoke() {
     let f = Fixture::new().await;
     let mailbox = f.admin().await;
