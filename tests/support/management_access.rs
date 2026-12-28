@@ -1585,3 +1585,81 @@ async fn panel_disabling_preserves_standalone_webmail_native_and_stale_edits_fai
     assert_eq!(get("mail.example.test", "/healthz").await.status, 200);
     f.close().await;
 }
+
+#[tokio::test]
+#[ignore = "uses isolated PostgreSQL"]
+async fn tab_profile_requires_an_independent_live_mail_session() {
+    let f = Fixture::new().await;
+    let a = f.admin().await;
+    let op = f.operator().await;
+    let b = f
+        .app
+        .create_user(
+            &op,
+            "second@example.test",
+            "Second",
+            "test password for mail".into(),
+            "user",
+            10485760,
+        )
+        .await
+        .unwrap();
+    let first = f.app.create_session(a.id).await.unwrap();
+    let second = f.app.create_session(b.id).await.unwrap();
+    let router = solidmailer::http::router(HttpState {
+        app: f.app.clone(),
+        tls: TlsManager::open(&f.app.config).await.unwrap(),
+    });
+    let primary = format!("solidmailer_session={first}");
+    let both = format!("{primary}; __Host-solidmailer-profile-{}={second}", b.id);
+    let send = |cookies: String, id: uuid::Uuid, path: &'static str, method: &'static str| {
+        let router = router.clone();
+        async move {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "mail.example.test")
+                .header("origin", "https://mail.example.test")
+                .header("cookie", cookies)
+                .header("x-solidmailer-profile", id.to_string())
+                .extension(Transport {
+                    peer: "127.0.0.1:12345".parse().unwrap(),
+                    secure: true,
+                    channel_binding: None,
+                })
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router.oneshot(req).await.unwrap();
+            let code = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (
+                code,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    assert_eq!(send(primary.clone(), b.id, "/api/me", "GET").await.0, 401);
+    let wrong = format!("{primary}; __Host-solidmailer-profile-{}={first}", b.id);
+    assert_eq!(send(wrong, b.id, "/api/me", "GET").await.0, 401);
+    for id in [b.id, a.id] {
+        let (status, profile) = send(both.clone(), id, "/api/me", "GET").await;
+        assert_eq!(status, 200);
+        assert_eq!(profile["id"], json!(id));
+    }
+    let (_, boxes) = send(both.clone(), b.id, "/api/mail/inboxes", "GET").await;
+    assert_eq!(boxes.as_array().unwrap().len(), 2);
+    assert_eq!(
+        send(both.clone(), b.id, "/api/admin/protection", "GET")
+            .await
+            .0,
+        403
+    );
+    let (status, profile) = send(both.clone(), b.id, "/api/mail/signout", "POST").await;
+    assert_eq!(status, 200);
+    assert_eq!(profile["user"]["id"], json!(a.id));
+    assert_eq!(send(both.clone(), b.id, "/api/me", "GET").await.0, 401);
+    assert_eq!(send(both, a.id, "/api/me", "GET").await.0, 200);
+    f.close().await;
+}

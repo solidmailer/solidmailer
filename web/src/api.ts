@@ -103,6 +103,29 @@ export class RequestError extends Error {
     this.retryAfter = retryAfter;
   }
 }
+// Only the account identifier is tab-local. Secrets stay in HttpOnly cookies.
+let profile = '';
+try {
+  if (location.pathname !== '/admin/') {
+    profile =
+      sessionStorage.getItem('solidmailer:profile') ||
+      localStorage.getItem('solidmailer:last-profile') ||
+      '';
+  }
+} catch {}
+export function selectProfile(id: string) {
+  profile = id;
+  try {
+    if (id) sessionStorage.setItem('solidmailer:profile', id);
+    else sessionStorage.removeItem('solidmailer:profile');
+  } catch {}
+}
+export function currentProfile() {
+  return profile;
+}
+export function profileHeader(id = profile): Record<string, string> {
+  return id ? { 'X-solidMailer-Profile': id } : {};
+}
 let session = 0;
 let authentication: number | undefined;
 const sessionRequests = new Set<AbortController>();
@@ -160,7 +183,12 @@ export function fault(value?: Fault): string {
     (value.properties?.length ? ` (${value.properties.join(', ')}).` : '')
   );
 }
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T>(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  asProfile?: string,
+): Promise<T> {
   // Cookie changes have a beginning and an end. Do not let an old queued call
   // acquire the new cookie, or start another call while that cookie changes.
   const boundary =
@@ -170,6 +198,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
         '/api/login',
         '/api/setup',
         '/api/logout',
+        '/api/mail/signout',
         '/api/password',
         '/api/admin/login',
         '/api/admin/logout',
@@ -187,20 +216,26 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
       credentials: 'same-origin',
       redirect: 'error',
       signal: controller.signal,
-      headers:
-        body === undefined
-          ? undefined
+      headers: {
+        ...profileHeader(asProfile),
+        ...(body === undefined
+          ? {}
           : {
               'Content-Type':
                 body instanceof Blob ? body.type || 'application/octet-stream' : 'application/json',
-            },
+            }),
+      },
       body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
     });
     ensureResponseSession(version, response);
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       ensureSession(version);
-      if (response.status === 401 && !(path === '/api/login' && (body as { add?: boolean })?.add))
+      if (
+        response.status === 401 &&
+        !asProfile &&
+        !(path === '/api/login' && (body as { add?: boolean })?.add)
+      )
         window.dispatchEvent(new CustomEvent('solidmailer:unauthorized', { detail: version }));
       if (data.error === 'webmail_access_required')
         window.dispatchEvent(new CustomEvent('solidmailer:webmail-required', { detail: version }));
@@ -310,7 +345,7 @@ async function requestWork<T>(
     drainBatches();
   }
 }
-async function requestBatch(calls: Call[], version: number): Promise<Call[]> {
+async function requestBatch(calls: Call[], version: number, asProfile?: string): Promise<Call[]> {
   // Result references and mutations stay exclusive. FIFO prevents background
   // reads, including file preparation, from starving a pending mutation.
   const exclusive = calls.some(
@@ -318,20 +353,25 @@ async function requestBatch(calls: Call[], version: number): Promise<Call[]> {
       !readMethods.has(name) || Object.keys(args).some((key) => key.startsWith('#')),
   );
   return requestWork(exclusive, version, async () => {
-    const response = await api<{ methodResponses: Call[] }>('/jmap', 'POST', {
-      using: [CORE, MAIL, SUBMISSION],
-      methodCalls: calls,
-    });
+    const response = await api<{ methodResponses: Call[] }>(
+      '/jmap',
+      'POST',
+      {
+        using: [CORE, MAIL, SUBMISSION],
+        methodCalls: calls,
+      },
+      asProfile,
+    );
     return response.methodResponses;
   });
 }
-export async function batch(calls: Call[]): Promise<Call[]> {
+export async function batch(calls: Call[], asProfile?: string): Promise<Call[]> {
   const version = sessionVersion();
   const attempts = calls.every(([name]) => readMethods.has(name)) ? 3 : 1;
   for (let attempt = 0; attempt < attempts; attempt++) {
     let delay = 250 * (attempt + 1);
     try {
-      const responses = await requestBatch(calls, version);
+      const responses = await requestBatch(calls, version, asProfile);
       ensureSession(version);
       if (
         attempt + 1 === attempts ||
@@ -476,6 +516,7 @@ export async function downloadFile(
       try {
         const response = await requestWork(false, version, async () => {
           const response = await fetch(download(owner, blob, name, type), {
+            headers: profileHeader(),
             credentials: 'same-origin',
             redirect: 'error',
             signal: controller.signal,
@@ -537,6 +578,7 @@ export async function resourceBlob(path: string, name?: string) {
   sessionRequests.add(controller);
   try {
     const response = await fetch(path, {
+      headers: profileHeader(),
       credentials: 'same-origin',
       redirect: 'error',
       signal: controller.signal,
@@ -563,7 +605,7 @@ export async function upload(owner: string, file: File): Promise<{ blobId: strin
       credentials: 'same-origin',
       redirect: 'error',
       signal: controller.signal,
-      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      headers: { ...profileHeader(), 'Content-Type': file.type || 'application/octet-stream' },
       body: file,
     });
     ensureResponseSession(version, response);

@@ -1,6 +1,6 @@
 # Firewall and network ports
 
-This guide covers the default service ports in solidMailer v0.3.2. Apply the
+This guide covers the default service ports in solidMailer v0.3.3. Apply the
 rules in both the VPS firewall and your provider firewall.
 
 For receiving Internet mail and using the built-in Let's Encrypt integration,
@@ -35,7 +35,7 @@ to connect from the allowed addresses.
 Both 443 and 8443 serve the administration panel by default. To keep public
 webmail, DAV and JMAP on 443 while restricting management, first test access
 to `https://YOUR_VPS_IP:8443/admin/` from a trusted IP. Then open **Admin →
-Server settings → Web interfaces** and select **Management port only**.
+Settings → Web interfaces** and select **Management port only**.
 [Local only](ADMINISTRATION.md#check-or-recover-panel-access) supports an SSH tunnel.
 Restrict 8443 to your
 trusted addresses. Keep PostgreSQL, the local HTTP metrics listener and scanner

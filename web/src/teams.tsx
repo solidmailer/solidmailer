@@ -1,5 +1,6 @@
+import { useDomain } from './admin-shell';
 import { Fragment, useState } from 'react';
-import { api } from './api';
+import { currentProfile, api } from './api';
 import { ActionForm, Field, Loading, Modal, Notice, text, textLabel, useLoad } from './ui';
 
 interface Member {
@@ -28,6 +29,7 @@ export function Teams({
   const [epoch, refresh] = useState(0);
   const [enabling, enable] = useState(false);
   const [editing, edit] = useState<{ team: Team; member?: Member }>();
+  const scope = useDomain();
   const url = admin ? '/api/admin/teams' : '/api/mail/teams';
   const teams = useLoad(() => api<Team[]>(url), [epoch]);
   async function save(change: object) {
@@ -57,7 +59,7 @@ export function Teams({
         </section>
       ) : (
         teams.data
-          ?.filter((t) => t.members)
+          ?.filter((t) => t.members && (!scope || t.email.endsWith('@' + scope)))
           .map((t) => (
             <section className="card" key={t.owner}>
               <div className="card-heading">
@@ -208,7 +210,11 @@ export function Devices() {
           : 'Use your email address and the settings below.'}
       </p>
       {ports.imaps && ports.submissions && (
-        <a href="/api/mail/device/apple.mobileconfig" className="button" download>
+        <a
+          href={'/api/mail/device/apple.mobileconfig?profile=' + currentProfile()}
+          className="button"
+          download
+        >
           Download Apple Mail profile
         </a>
       )}

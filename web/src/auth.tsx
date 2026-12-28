@@ -100,7 +100,7 @@ export function Login({
   const recovery = portal && reset !== 'off';
   return (
     <>
-      <h2>{recovery ? 'Recover access' : portal ? 'Administration' : 'Welcome back.'}</h2>
+      <h2>{recovery ? 'Recover access' : portal ? 'Administration' : 'Welcome back'}</h2>
       <p className="muted">
         {recovery
           ? 'Use your server administrator username and verified recovery email.'
@@ -228,11 +228,6 @@ export function Login({
           >
             {recovery ? 'Back to sign in' : 'Forgot password?'}
           </button>
-        )}
-        {!webmailOnly && (!portal || webmailEnabled) && (
-          <a className="text-button" href={portal ? '/' : '/admin/'}>
-            {portal ? 'Open webmail' : 'Administration'} <Icon name="chevron" size={14} />
-          </a>
         )}
       </div>
       {recovery && (
@@ -539,13 +534,17 @@ export function Authentication({
       >
         <Brand site={brand} />
         <div>
-          <span className="eyebrow">YOUR MAIL. YOUR SERVER.</span>
-          <h1>
-            A solid home
-            <br />
-            for every message.
-          </h1>
-          <p>Private mail and collaboration, with everything you need to run it in one place.</p>
+          {portal ? (
+            <>
+              <span className="eyebrow">SERVER MANAGEMENT</span>
+              <h1>solidMailer Admin</h1>
+            </>
+          ) : (
+            <>
+              <span className="eyebrow">WEBMAIL</span>
+              <h1>{brand?.title || 'solidMailer Webmail'}</h1>
+            </>
+          )}
         </div>
         <footer>Open source · Built with Rust · solidmailer.dev</footer>
       </section>

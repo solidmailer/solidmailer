@@ -1,20 +1,25 @@
+import { currentProfile } from './api';
+function preferenceKey(key: string) {
+  const prefix = location.pathname === '/admin/' ? 'admin:' : currentProfile() + ':';
+  return 'solidmailer:' + prefix + key;
+}
 export function preference(key: string, fallback = '') {
   try {
-    return localStorage.getItem('solidmailer:' + key) ?? fallback;
+    return localStorage.getItem(preferenceKey(key)) ?? fallback;
   } catch {
     return fallback;
   }
 }
 export function storePreference(key: string, value: string) {
   try {
-    localStorage.setItem('solidmailer:' + key, value);
+    localStorage.setItem(preferenceKey(key), value);
   } catch {
     return false;
   }
   if (key === 'theme') applyTheme();
   return true;
 }
-function applyTheme() {
+export function applyTheme() {
   const mode = preference('theme', 'system');
   document.documentElement.dataset.theme =
     mode === 'system'

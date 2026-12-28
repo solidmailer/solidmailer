@@ -1,3 +1,4 @@
+import { useDomain } from './admin-shell';
 import { textLabel } from './ui';
 import { useState } from 'react';
 import { api, date } from './api';
@@ -29,13 +30,14 @@ const levels: Record<number, string> = {
 };
 export function AdminLogs({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [epoch, setEpoch] = useState(0);
+  const domain = useDomain();
   const [category, setCategory] = useState('');
   const [before, setBefore] = useState<number>();
   const [settings, setSettings] = useState(false);
   const logs = useLoad(
     () =>
       api<Entry[]>(
-        `/api/admin/logs?${new URLSearchParams({ ...(category ? { category } : {}), ...(before ? { before: String(before) } : {}) })}`,
+        `/api/admin/logs?${new URLSearchParams({ domain, ...(category ? { category } : {}), ...(before ? { before: String(before) } : {}) })}`,
       ),
     [category, before, epoch],
   );

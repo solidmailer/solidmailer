@@ -118,5 +118,30 @@ class Updates(unittest.TestCase):
             self.assertIsNone(host.pending())
 
 
+    def test_scanner_restart_rollback_and_boundaries(self):
+        for malformed in ("tune-rspamd-0-0", "tune-rspamd-1-public", "tune-clamav-17-0-3-12"):
+            self.assertNotIn(malformed, host.TUNING)
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("clamd.conf", "freshclam.conf")]
+            old = ["MaxThreads 3\nUser clamav\n", "Checks 12\n"]
+            for path, text in zip(paths, old):
+                path.write_text(text)
+            state = {"managed": ["clamav"]}
+            with patch.object(host, "scanner_files", return_value=paths), \
+                 patch.object(host, "original", side_effect=lambda p: (p.read_text(), 0o644, os.getgid())), \
+                 patch.object(host.os, "chown"), patch.object(host, "restart") as restart, \
+                 patch.object(host, "wait_healthy", side_effect=[None,host.Failure("health_failed"),None,None,None]):
+                with self.assertRaisesRegex(host.Failure, "scanner_restored"):
+                    host.tune(state, "tune-clamav-8-200-2-8", "apt", True)
+                self.assertEqual([p.read_text() for p in paths], old)
+                self.assertEqual(restart.call_count, 2)
+                host.tune(state, "tune-clamav-8-200-2-8", "apt", True)
+                self.assertIn("MaxRecursion 8", paths[0].read_text())
+                self.assertIn("User clamav", paths[0].read_text())
+                self.assertEqual(paths[1].read_text(), "Checks 8\n")
+                with self.assertRaisesRegex(host.Failure, "manual_only"):
+                    host.tune(state, "tune-rspamd-1-0", "apt", True)
+
+
 if __name__ == "__main__":
     unittest.main()

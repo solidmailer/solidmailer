@@ -17,7 +17,7 @@
   --accent: #126b5c;
   --accent-soft: #e6f2ec;
   --line: #e2e8e3;
-  --muted: #75817b;
+  --muted: #52645d;
   --surface: #fff;
   --text: #263b35;
 }
@@ -124,7 +124,8 @@ input[type='checkbox'] {
 }
 input::placeholder,
 textarea::placeholder {
-  color: #97a39b;
+  color: var(--muted);
+  opacity: 1;
 }
 .muted,
 .hint {

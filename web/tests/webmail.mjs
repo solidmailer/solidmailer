@@ -43,7 +43,8 @@ export async function standaloneWebmail(browser, page, base, fixture, artifacts)
   await expect(page.getByRole('heading', { name: 'Setup checklist' })).toBeVisible({
     timeout: 30000,
   });
-  await page.getByRole('link', { name: 'Webmail', exact: true }).click();
+  await press('Toggle navigation');
+  await page.getByRole('link', { name: 'Webmail settings', exact: true }).click();
   await expect(gate).toBeChecked();
   await expect(page.getByRole('link', { name: origin + '/' })).toHaveAttribute(
     'href',
@@ -62,7 +63,7 @@ export async function standaloneWebmail(browser, page, base, fixture, artifacts)
   mail.on('pageerror', (err) => errors.push(err.message));
   await mail.goto(base + '/');
   await expect(mail).toHaveURL(origin + '/');
-  await expect(mail).toHaveTitle('Webmail · solidMailer');
+  await expect(mail).toHaveTitle('solidMailer Webmail');
   await expect(mail.getByRole('link', { name: 'Administration' })).toHaveCount(0);
   await mail.getByLabel('Email address', { exact: true }).fill('member@example.test');
   await mail.getByLabel('Password', { exact: true }).fill(fixture.userPassword);
@@ -93,5 +94,6 @@ export async function standaloneWebmail(browser, page, base, fixture, artifacts)
   await press('Save webmail settings');
   assert.equal((await saved).status(), 200);
   await page.goto(base + '/');
-  await expect(page.getByRole('link', { name: 'Administration', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Administration', exact: true })).toHaveCount(0);
+  await expect(button(page, 'Sign in')).toBeVisible();
 }

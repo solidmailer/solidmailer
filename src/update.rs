@@ -494,6 +494,14 @@ pub async fn rollback(config: &Config) -> Result<()> {
     let service = Service::detect()?;
     service.run("stop").await?;
     if let Err(error) = async {
+        if Version::parse(previous)? < Version::new(0,3,3) {
+            let mut connection=crate::db::maintenance(config).await?;
+            let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM protection_rules)
+                OR EXISTS(SELECT FROM screening WHERE lock_scores OR cardinality(trusted_ips)>0 OR cardinality(denied_ips)>0 OR cardinality(disabled_groups)>0)
+                OR EXISTS(SELECT FROM antivirus_policy WHERE active_pdf OR cardinality(extensions)>0 OR cardinality(mime_types)>0)")
+                .fetch_one(&mut connection).await?;
+            ensure!(!active,"Review and clear v0.3.3 protection overrides before rolling back to a release that cannot enforce them");
+        }
         if Version::parse(previous)? < Version::new(0,3,0) {
             crate::components::check_rollback(config)?;
         }

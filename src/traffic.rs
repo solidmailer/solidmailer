@@ -77,6 +77,7 @@ pub struct Limit {
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Search {
+    pub domain: String,
     pub sender: String,
     pub recipient: String,
     pub message_id: String,
@@ -95,6 +96,7 @@ impl Search {
             &self.message_id,
             &self.status,
             &self.query,
+            &self.domain,
         ] {
             ensure!(
                 value.len() <= 512 && !value.contains('\0'),
@@ -309,10 +311,11 @@ impl App {
              AND ($7::bigint IS NULL OR id<$7)
              AND ($8::uuid IS NULL OR trace_id=$8)
              AND ($9='' OR strpos(lower(concat_ws(' ',sender,recipient,message_ref,trace_id::text,job::text)),lower($9))>0)
+             AND ($10='' OR lower(split_part(sender,'@',2))=$10 OR lower(split_part(recipient,'@',2))=$10)
              AND happened_at>=now()-make_interval(days=>(SELECT tracking_days FROM traffic_policy))
              ORDER BY id DESC LIMIT 100")
             .bind(input.sender.trim()).bind(input.recipient.trim()).bind(input.message_id.trim().trim_matches(['<','>']))
-            .bind(&input.status).bind(input.start).bind(input.end).bind(input.before).bind(input.trace).bind(input.query.trim())
+            .bind(&input.status).bind(input.start).bind(input.end).bind(input.before).bind(input.trace).bind(input.query.trim()).bind(&input.domain)
             .fetch_all(&self.pool).await?)
     }
 
@@ -323,16 +326,20 @@ impl App {
             "SELECT to_jsonb(a) || jsonb_build_object('actor',COALESCE(s.username,u.email,a.actor_id::text,'System'))
               FROM audit_log a LEFT JOIN users u ON u.id=a.actor_id LEFT JOIN server_admins s ON s.id=a.actor_id
               WHERE ($1='' OR strpos(lower(concat_ws(' ',action,target,s.username,u.email,a.actor_id::text)),lower($1))>0)
+              AND ($5='' OR lower(target)=$5 OR lower(split_part(target,'@',2))=$5 OR lower(split_part(u.email,'@',2))=$5)
               AND ($2::timestamptz IS NULL OR a.created_at>=$2)
               AND ($3::timestamptz IS NULL OR a.created_at<$3)
               AND ($4::bigint IS NULL OR a.id<$4) ORDER BY a.id DESC LIMIT 100")
-            .bind(input.query.trim()).bind(input.start).bind(input.end).bind(input.before)
+            .bind(input.query.trim()).bind(input.start).bind(input.end).bind(input.before).bind(&input.domain)
             .fetch_all(&self.pool).await?)
     }
 
     /// Bucket by UTC hour, including quiet hours. Count recipients at admission
     /// once and report delivery failures separately from enqueue volume.
     pub async fn mail_stats(&self, actor: &User) -> Result<Value> {
+        self.scoped_stats(actor, "").await
+    }
+    pub(crate) async fn scoped_stats(&self, actor: &User, domain: &str) -> Result<Value> {
         self.require_admin(actor).await?;
         let hours:Vec<Value>=sqlx::query_scalar(
             "WITH boundary AS (SELECT date_trunc('hour',now(),'UTC') AS last_hour),
@@ -344,10 +351,10 @@ impl App {
                 count(*) FILTER(WHERE status='deferred') AS deferred,
                 count(*) FILTER(WHERE status IN ('junk','quarantined','reported')) AS spam,
                 count(*) FILTER(WHERE status='failed') AS failed
-              FROM mail_events WHERE happened_at>=(SELECT last_hour FROM boundary)-interval '23 hours' GROUP BY 1)
+              FROM mail_events WHERE happened_at>=(SELECT last_hour FROM boundary)-interval '23 hours' AND ($1='' OR lower(split_part(sender,'@',2))=$1 OR lower(split_part(recipient,'@',2))=$1) GROUP BY 1)
             SELECT jsonb_build_object('hour',h.hour,'incoming',COALESCE(c.incoming,0),'outgoing',COALESCE(c.outgoing,0),
                 'rejected',COALESCE(c.rejected,0),'deferred',COALESCE(c.deferred,0),'spam',COALESCE(c.spam,0),'failed',COALESCE(c.failed,0))
-              FROM hours h LEFT JOIN counts c USING(hour) ORDER BY h.hour")
+              FROM hours h LEFT JOIN counts c USING(hour) ORDER BY h.hour").bind(domain)
             .fetch_all(&self.pool).await?;
         let destinations:Vec<Value>=sqlx::query_scalar(
             "SELECT to_jsonb(d) FROM (SELECT split_part(recipient,'@',2) AS domain,
@@ -355,12 +362,12 @@ impl App {
                count(*) FILTER(WHERE status='deferred') AS deferred,
                count(*) FILTER(WHERE status='failed') AS failed
               FROM mail_events WHERE direction='outgoing' AND status IN ('failed','delivered','deferred')
-              AND happened_at>now()-interval '7 days' GROUP BY 1
-              ORDER BY count(*) FILTER(WHERE status IN ('failed','deferred')) DESC,count(*) DESC LIMIT 50) d")
+              AND happened_at>now()-interval '7 days' AND ($1='' OR lower(split_part(sender,'@',2))=$1) GROUP BY 1
+              ORDER BY count(*) FILTER(WHERE status IN ('failed','deferred')) DESC,count(*) DESC LIMIT 50) d").bind(domain)
             .fetch_all(&self.pool).await?;
         let queue:Value=sqlx::query_scalar("SELECT jsonb_build_object('pending',count(*) FILTER(WHERE status IN ('pending','local')),
           'held',count(*) FILTER(WHERE recovery_hold),'oldest',min(created_at) FILTER(WHERE status IN ('pending','local')),
-          'due',count(*) FILTER(WHERE status IN ('pending','local') AND next_attempt<=now() AND NOT recovery_hold)) FROM queue")
+          'due',count(*) FILTER(WHERE status IN ('pending','local') AND next_attempt<=now() AND NOT recovery_hold)) FROM queue WHERE ($1='' OR lower(split_part(envelope_from,'@',2))=$1 OR lower(split_part(recipient,'@',2))=$1)").bind(domain)
             .fetch_one(&self.pool).await?;
         Ok(json!({"hours":hours,"destinations":destinations,"queue":queue}))
     }

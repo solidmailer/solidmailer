@@ -19,7 +19,7 @@ use tokio::{
 };
 
 pub(crate) struct Scanner {
-    slots: Semaphore,
+    slots: [Semaphore; 6],
     pub(super) events: Arc<Semaphore>,
     clean: Mutex<HashMap<[u8; 32], Instant>>,
     pub(super) hits: AtomicU64,
@@ -28,7 +28,7 @@ pub(crate) struct Scanner {
 impl Default for Scanner {
     fn default() -> Self {
         Self {
-            slots: Semaphore::new(3),
+            slots: std::array::from_fn(|_| Semaphore::new(1)),
             events: Arc::new(Semaphore::new(16)),
             clean: Mutex::default(),
             hits: AtomicU64::default(),
@@ -85,7 +85,7 @@ pub(super) fn age_hours(version: &str) -> Option<i64> {
     Some((Utc::now() - dt.and_utc()).num_hours().max(0))
 }
 
-fn verdict(reply: &str, p: &Policy) -> Result<Option<&'static str>> {
+fn verdict(reply: &str) -> Result<Option<&'static str>> {
     if reply == "stream: OK" {
         return Ok(None);
     }
@@ -95,10 +95,10 @@ fn verdict(reply: &str, p: &Policy) -> Result<Option<&'static str>> {
         .filter(|s| !s.trim().is_empty())
         .context("ClamAV scan incomplete")?;
     if signature.starts_with("Heuristics.Encrypted.") {
-        return Ok(p.encrypted.then_some("Encrypted attachment"));
+        return Ok(Some("Encrypted attachment"));
     }
     if signature.starts_with("Heuristics.OLE2.ContainsMacros") {
-        return Ok(p.macros.then_some("Office macros"));
+        return Ok(Some("Office macros"));
     }
     // Never log a daemon-supplied filename or sample bytes.
     Ok(Some(if signature.starts_with("Heuristics.Limits.") {
@@ -115,12 +115,24 @@ impl Scanner {
         bytes: &[u8],
         p: &Policy,
     ) -> Result<Option<&'static str>> {
-        timeout(Duration::from_secs(25), async {
-            let _slot = self.slots.acquire().await?;
+        timeout(Duration::from_secs(p.scan_seconds as u64), async {
+            let permits = &self.slots[..p.concurrency.clamp(1, 6) as usize];
+            let _slot = futures::future::select_all(permits.iter().map(|s| Box::pin(s.acquire())))
+                .await
+                .0?;
             // Even a hit needs a live daemon and the same signature generation.
             let generation = version(path).await?;
             let digest: [u8; 32] = Sha256::new()
                 .chain_update(generation.as_bytes())
+                .chain_update(
+                    std::fs::metadata(path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or_default()
+                        .to_le_bytes(),
+                )
                 .chain_update([0])
                 .chain_update(bytes)
                 .finalize()
@@ -138,7 +150,7 @@ impl Scanner {
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
             let reply = command(path, Some(bytes)).await?;
-            let result = verdict(&reply, p)?;
+            let result = verdict(&reply)?;
             if reply == "stream: OK" {
                 let mut clean = self.clean.lock().await;
                 if clean.len() >= 1024 {

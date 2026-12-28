@@ -12,6 +12,7 @@ export function Reader({
   email,
   folders,
   reply,
+  replyAs,
   suggest,
   open,
   notify,
@@ -22,6 +23,7 @@ export function Reader({
 }: {
   user: User;
   email: Email;
+  replyAs?: React.ReactNode;
   folders: Mailbox[];
   suggest: (text: string) => void;
   reply: (kind: ComposeKind) => void;
@@ -124,6 +126,7 @@ export function Reader({
             Reply
           </button>
         )}
+        {!email.keywords.$draft && replyAs}
         <select
           aria-label="More message actions"
           className="reader-more"

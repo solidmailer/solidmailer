@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.3 · 2026-12-28
+
+- [Admin](docs/ADMINISTRATION.md) and [Webmail](docs/WEBMAIL.md) have distinct
+  themes, navigation and sign-ins. Open Webmail from the Admin profile menu.
+- Search Admin with Ctrl+K or ⌘K and select a domain once across management pages.
+- Switch mailboxes independently in each tab, search all inboxes and sign out
+  of one account or all accounts. Shared access still requires a mailbox grant.
+- Review [protection](docs/PROTECTION.md) trends and scanner health. Test mail
+  and files, tune managed Rspamd and ClamAV and adjust FreshClam frequency.
+- Inherit server, domain and mailbox rules. Mixed deliveries isolate held
+  recipients, and release rechecks ownership and attachment restrictions.
+- Back up before updating. Rollback to older versions checks for active
+  protection overrides that the older binary cannot enforce.
+
 ## v0.3.2 · 2026-12-23
 
 - Control [web interfaces](docs/ADMINISTRATION.md#web-interfaces) under **Admin → Server settings**.

@@ -26,7 +26,7 @@ impl App {
         let age = version.as_deref().and_then(clamd::age_hours);
         let stats:Value=sqlx::query_scalar("SELECT jsonb_build_object('blocked',count(*) FILTER(WHERE outcome='blocked'),'held',count(*) FILTER(WHERE outcome='held'),'deferred',count(*) FILTER(WHERE outcome='deferred'),'flagged',count(*) FILTER(WHERE outcome='flagged')) FROM antivirus_events WHERE created_at>now()-interval '24 hours'").fetch_one(&self.pool).await?;
         let events: Vec<Value> = sqlx::query_scalar(
-            "SELECT to_jsonb(e) FROM antivirus_events e ORDER BY created_at DESC LIMIT 50",
+            "SELECT to_jsonb(e)||jsonb_build_object('recipients',ARRAY(SELECT DISTINCT recipient FROM mail_events m WHERE m.trace_id=e.reference LIMIT 100)) FROM antivirus_events e ORDER BY created_at DESC LIMIT 50",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -44,6 +44,13 @@ impl App {
     }
 
     pub async fn set_antivirus(&self, actor: &User, p: Policy) -> Result<()> {
+        super::validate_types(&p.extensions, &p.mime_types)?;
+        ensure!(
+            (5..=90).contains(&p.scan_seconds)
+                && (1..=6).contains(&p.concurrency)
+                && (12..=168).contains(&p.warn_hours),
+            invalid("Check timeout, concurrency and signature age")
+        );
         ensure!(
             (1..=100).contains(&p.max_mib),
             invalid("Choose a scan limit from 1 to 100 MiB")
@@ -54,8 +61,8 @@ impl App {
             .bind(p.inbound)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE antivirus_policy SET outbound=$1,internal=$2,webdav=$3,quarantine=$4,max_mib=$5,encrypted=$6,dangerous=$7,mismatch=$8,macros=$9")
-            .bind(p.outbound).bind(p.internal).bind(p.webdav).bind(p.quarantine).bind(p.max_mib).bind(p.encrypted).bind(p.dangerous).bind(p.mismatch).bind(p.macros)
+        sqlx::query("UPDATE antivirus_policy SET outbound=$1,internal=$2,webdav=$3,quarantine=$4,max_mib=$5,encrypted=$6,dangerous=$7,mismatch=$8,macros=$9,extensions=$10,mime_types=$11,active_pdf=$12,scan_seconds=$13,concurrency=$14,warn_hours=$15")
+            .bind(p.outbound).bind(p.internal).bind(p.webdav).bind(p.quarantine).bind(p.max_mib).bind(p.encrypted).bind(p.dangerous).bind(p.mismatch).bind(p.macros).bind(p.extensions).bind(p.mime_types).bind(p.active_pdf).bind(p.scan_seconds).bind(p.concurrency).bind(p.warn_hours)
             .execute(&mut *tx).await?;
         crate::directory::audit(&mut tx, actor, "antivirus.policy", "server").await?;
         tx.commit().await?;

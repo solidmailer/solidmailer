@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { download, downloadFile, RequestError } from './api';
+import { currentProfile, download, downloadFile, RequestError } from './api';
 
 export function DownloadLink({
   owner,
@@ -23,7 +23,7 @@ export function DownloadLink({
   return (
     <span className="download-control">
       <a
-        href={download(owner, blob, name, type)}
+        href={download(owner, blob, name, type) + '&profile=' + currentProfile()}
         download={name}
         className={className}
         aria-busy={busy}

@@ -1,4 +1,4 @@
-# Operating solidMailer 0.3.2
+# Operating solidMailer 0.3.3
 
 See [mail operations](MAIL-OPERATIONS.md) for shared access, message recovery,
 client setup, delivery pacing and automated DNS and certificate maintenance.
@@ -36,7 +36,7 @@ reputation lists and any provider-specific access in Rspamd. These checks
 depend on the scanner's DNS resolver and enabled modules.
 
 [ClamAV](ANTIVIRUS.md) is enabled separately by default on fresh installations.
-Use `--without-clamav` to skip it. Open **Security → Antivirus** to check
+Use `--without-clamav` to skip it. Open **Protection → ClamAV** to check
 signatures, test detection and control incoming, internal, outgoing and WebDAV
 scans. No scanner needs a public port. Scanner outages defer protected mail.
 
@@ -174,7 +174,7 @@ unchanged when you upgrade.
 
 ## Administration and monitoring
 
-Use [Server settings → Web interfaces](ADMINISTRATION.md#web-interfaces)
+Use [Settings → Web interfaces](ADMINISTRATION.md#web-interfaces)
 to configure a dedicated admin name or restrict the panel to the management
 port, local access or CLI-only administration. First verify
 access through `https://YOUR_VPS_IP:8443/admin/`. Configure the hostname's
@@ -213,7 +213,7 @@ Use [the browser migration wizard](PROTECTION-AND-MIGRATION.md#copy-from-another
 to copy multiple IMAP mailboxes and DAV collections before a DNS change.
 The following commands cover the separate file and single-folder jobs.
 
-Versions 0.2.0 through 0.3.2 share database generation 6. For a migration from
+Versions 0.2.0 through 0.3.3 share database generation 6. For a migration from
 v0.1.0, create a fresh generation 6 database. Keep the source
 installation intact. Configure domains on the destination, create users,
 import data, verify counts and delivery, then plan the DNS switch. A

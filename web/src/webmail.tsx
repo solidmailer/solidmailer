@@ -160,7 +160,7 @@ export function WebmailSettings({
     <>
       <div className="section-heading">
         <div>
-          <h1>Webmail</h1>
+          <h1>Webmail settings</h1>
           <p>Choose where everyone signs in to their mailbox.</p>
         </div>
       </div>

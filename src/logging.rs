@@ -187,7 +187,7 @@ impl tracing::field::Visit for Visitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         match field.name() {
             "message" => self.message = bounded(value),
-            "protocol" | "address" | "peer" | "queue_id" => {
+            "domain" | "protocol" | "address" | "peer" | "queue_id" => {
                 self.fields
                     .insert(field.name().into(), json!(bounded(value)));
             }
@@ -309,13 +309,22 @@ impl App {
         category: Option<&str>,
         before: Option<i64>,
     ) -> Result<Vec<Entry>> {
+        self.logs_scoped(actor, category, before, "").await
+    }
+    pub(crate) async fn logs_scoped(
+        &self,
+        actor: &User,
+        category: Option<&str>,
+        before: Option<i64>,
+        domain: &str,
+    ) -> Result<Vec<Entry>> {
         self.require_admin(actor).await?;
         ensure!(
             category.is_none_or(|v| CATEGORIES.contains(&v)),
             CoreError::Invalid("Unknown log category".into())
         );
-        Ok(sqlx::query_as("SELECT e.id,e.category,e.level,e.message,e.fields,e.created_at FROM server_events e JOIN log_policy p ON e.category=p.category WHERE ($1::text IS NULL OR e.category=$1) AND ($2::bigint IS NULL OR e.id<$2) AND e.created_at>now()-make_interval(days=>p.retention_days) ORDER BY e.id DESC LIMIT 200")
-            .bind(category).bind(before).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT e.id,e.category,e.level,e.message,e.fields,e.created_at FROM server_events e JOIN log_policy p ON e.category=p.category WHERE ($1::text IS NULL OR e.category=$1) AND ($2::bigint IS NULL OR e.id<$2) AND ($3='' OR lower(e.fields->>'domain')=$3 OR EXISTS (SELECT FROM jsonb_each_text(e.fields) f WHERE lower(split_part(f.value,'@',2))=$3)) AND e.created_at>now()-make_interval(days=>p.retention_days) ORDER BY e.id DESC LIMIT 200")
+            .bind(category).bind(before).bind(domain).fetch_all(&self.pool).await?)
     }
     pub(crate) async fn persist_logs(&self, events: Vec<Event>) -> Result<()> {
         let mut tx = self.pool.begin().await?;

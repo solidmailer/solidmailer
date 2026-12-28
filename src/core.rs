@@ -663,7 +663,7 @@ impl App {
         );
         let flags = mail::normalize_flags(&flags).map_err(invalid)?;
         let parsed = mail::metadata(&raw).map_err(invalid)?;
-        let av = crate::antivirus::policy(&self.pool).await?;
+        let av = crate::antivirus::scoped(&self.pool, Some(owner)).await?;
         if av.internal {
             self.av_check(&av, crate::antivirus::Source::Internal, None, &raw, None)
                 .await?;
@@ -845,7 +845,17 @@ impl App {
                 tx.commit().await?;
                 return Ok(Vec::new());
             }
-            plan.filter(&mut tx, &parsed, v).await?;
+            for (held, decision) in plan
+                .filter(&mut tx, &parsed, v, &raw, envelope_from)
+                .await?
+            {
+                self.quarantine_message(&mut tx, &held, envelope_from, &raw, &parsed, &decision)
+                    .await?;
+            }
+            if plan.local.is_empty() && plan.remote.is_empty() {
+                tx.commit().await?;
+                return Ok(Vec::new());
+            }
         }
         crate::delivery_store::lock(&mut tx, &[&plan], sender.map(|user| user.id)).await?;
         let outcome = crate::delivery_store::persist(

@@ -10,7 +10,11 @@ use mail_auth::{
     headers::HeaderWriter,
     spf::verify::SpfParameters,
 };
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use tokio::{sync::OnceCell, time::timeout};
 
 /// Reuse DNS caches and scanner connections. CLI invocations and servers
@@ -19,6 +23,8 @@ use tokio::{sync::OnceCell, time::timeout};
 pub(crate) struct Clients {
     auth: OnceCell<MessageAuthenticator>,
     scanner: OnceCell<reqwest::Client>,
+    checked: AtomicU64,
+    flagged: AtomicU64,
 }
 
 pub(crate) struct Connection<'a> {
@@ -29,11 +35,16 @@ pub(crate) struct Connection<'a> {
     pub recipients: &'a [String],
     pub trace: Uuid,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Decision {
+    pub policy: Option<Settings>,
+    pub scanned: bool,
+    pub internal: bool,
+    pub locked: bool,
     pub score: f32,
     pub threshold: f32,
     pub antivirus_hold: bool,
+    pub heuristic: Option<&'static str>,
     pub hold: Option<&'static str>,
     pub junk: bool,
     pub allowed: bool,
@@ -45,7 +56,7 @@ pub(crate) struct Decision {
 #[error("{0}")]
 pub(crate) struct Rejection(pub &'static str);
 const RETRY: &str = "451 4.7.1 Message checks unavailable, try again later\r\n";
-const SPAM: &str = "550 5.7.1 Rejected by spam policy\r\n";
+pub(super) const SPAM: &str = "550 5.7.1 Rejected by spam policy\r\n";
 
 impl App {
     /// Recompute against the original wire image and current DNS. No filing,
@@ -155,13 +166,17 @@ impl App {
         crate::mail::parsed(raw).map_err(invalid)?;
         let policy = self.screening_policy().await?;
         let mut v = Decision {
+            policy: Some(policy.clone()),
             threshold: policy.junk_score,
             ..Default::default()
         };
         let msg =
             AuthenticatedMessage::parse(raw).ok_or_else(|| invalid("Invalid mail headers"))?;
         let visible = msg.first_from_address();
-        if listed(&policy.block_list, c.sender) || listed(&policy.block_list, visible) {
+        if policy.denied_ips.contains(&c.ip.to_string())
+            || listed(&policy.block_list, c.sender)
+            || listed(&policy.block_list, visible)
+        {
             bail!(Rejection("550 5.7.1 Sender blocked by local policy\r\n"))
         }
         if !c.ip.is_loopback() {
@@ -174,19 +189,21 @@ impl App {
         } else {
             v.headers = format!("Authentication-Results: {}; none\r\n", c.hostname);
         }
-        v.allowed = v.aligned && listed(&policy.allow_list, visible);
+        v.allowed = policy.trusted_ips.contains(&c.ip.to_string())
+            || (v.aligned && listed(&policy.allow_list, visible));
         if policy.antivirus {
             let av = crate::antivirus::policy(&self.pool).await?;
-            if self
-                .av_check(
+            let (hold, heuristic) = self
+                .av_inspect(
                     &av,
                     crate::antivirus::Source::Inbound,
                     Some(c.trace),
                     raw,
                     None,
                 )
-                .await?
-            {
+                .await?;
+            v.heuristic = heuristic;
+            if hold {
                 v.hold = Some("Antivirus policy");
                 v.antivirus_hold = true;
                 return Ok(v);
@@ -194,7 +211,18 @@ impl App {
         }
         if policy.rspamd {
             match self.screening.rspamd(&policy, c, raw, None).await {
-                Ok(scan) => apply_score(&policy, scan, &mut v)?,
+                Ok(scan) => {
+                    self.screening.checked.fetch_add(1, Ordering::Relaxed);
+                    if scan.action != "no action"
+                        || scan.score >= policy.junk_score
+                        || scan.symbols.keys().any(|key| {
+                            matches!(key.as_str(), "CLAM_VIRUS" | "VIRUS" | "SOPHOS_VIRUS")
+                        })
+                    {
+                        self.screening.flagged.fetch_add(1, Ordering::Relaxed);
+                    }
+                    apply_score(&policy, scan, &mut v)?
+                }
                 Err(_) => {
                     tracing::warn!("Local Rspamd scan failed");
                     if policy.defer_on_error {
@@ -333,7 +361,7 @@ struct Scan {
     #[serde(default)]
     symbols: serde_json::Map<String, Value>,
 }
-fn apply_score(p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
+fn apply_score(_p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
     if scan
         .symbols
         .keys()
@@ -343,6 +371,7 @@ fn apply_score(p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
     }
     ensure!(scan.score.is_finite(), Rejection(RETRY));
     v.score = scan.score;
+    v.scanned = true;
     if matches!(scan.action.as_str(), "soft reject" | "greylist") {
         bail!(Rejection(
             "451 4.7.1 Temporarily deferred by spam policy\r\n"
@@ -354,18 +383,16 @@ fn apply_score(p: &Settings, scan: Scan, v: &mut Decision) -> Result<()> {
     if scan.action == "quarantine" {
         v.hold = Some("Rspamd quarantine")
     }
-    if !v.allowed {
-        if scan.score >= p.reject_score {
-            bail!(Rejection(SPAM))
-        }
-        if scan.score >= p.hold_score {
-            v.hold = Some("High spam score")
-        }
-        v.junk = matches!(scan.action.as_str(), "add header" | "rewrite subject");
-    }
+    v.junk = matches!(scan.action.as_str(), "add header" | "rewrite subject");
     Ok(())
 }
 impl Clients {
+    pub(crate) fn counters(&self) -> [u64; 2] {
+        [
+            self.checked.load(Ordering::Relaxed),
+            self.flagged.load(Ordering::Relaxed),
+        ]
+    }
     async fn rspamd(
         &self,
         p: &Settings,
@@ -391,6 +418,12 @@ impl Clients {
             .header("Helo", c.helo)
             .header("From", if c.sender.is_empty() { "<>" } else { c.sender })
             .header("Queue-Id", c.trace.to_string());
+        if !p.disabled_groups.is_empty() {
+            request = request.header(
+                "Settings",
+                json!({"groups_disabled":p.disabled_groups}).to_string(),
+            );
+        }
         if let Some(user) = user {
             request = request.header("User", user);
         }
@@ -423,5 +456,109 @@ impl Clients {
             "Invalid scanner action"
         );
         Ok(scan)
+    }
+}
+
+impl App {
+    pub(crate) async fn try_scanner(
+        &self,
+        actor: &User,
+        engine: &str,
+        raw: &[u8],
+        name: &str,
+        mime: &str,
+        target: super::policies::Target,
+    ) -> Result<Value> {
+        self.require_admin(actor).await?;
+        ensure!(
+            !raw.is_empty()
+                && raw.len() <= 2 * 1024 * 1024
+                && name.len() <= 512
+                && mime.len() <= 256,
+            invalid("Use a nonempty sample up to 2 MiB")
+        );
+        let _slot = self
+            .dns_check_slots
+            .try_acquire()
+            .map_err(|_| CoreError::RateLimited)?;
+        let selection = self.protection_rule(actor, target).await?;
+        let effective = &selection["effective"];
+        if engine == "clamav" {
+            let av: crate::antivirus::Policy = serde_json::from_value(effective["av"].clone())?;
+            let server = crate::antivirus::policy(&self.pool).await?;
+            let global = if raw.len() > server.max_mib as usize * 1024 * 1024 {
+                Some("Scan size limit")
+            } else {
+                self.simulate_av(&server, raw, name, mime).await?
+            };
+            let (reason, reject) = if global.is_some() {
+                (global, !server.quarantine)
+            } else {
+                let reason = if raw.len() > av.max_mib as usize * 1024 * 1024 {
+                    Some("Recipient scan size limit")
+                } else {
+                    self.simulate_av(&av, raw, name, mime).await?
+                };
+                (reason, effective["reject_files"] == true)
+            };
+            return Ok(
+                json!({"action":if reason.is_none(){"clean"}else if reject{"reject"}else{"quarantine"},"reason":reason}),
+            );
+        }
+        ensure!(engine == "rspamd", invalid("Unknown scanner"));
+        let s = self.screening_policy().await?;
+        let hostname = self.settings().await?.hostname;
+        let email = mail_parser::MessageParser::default()
+            .parse(raw)
+            .and_then(|m| m.from()?.first()?.address().map(String::from))
+            .and_then(|v| config::email(&v).ok())
+            .ok_or_else(|| invalid("Select a message with a From address"))?;
+        let c = Connection {
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            helo: &hostname,
+            hostname: &hostname,
+            sender: &email,
+            recipients: &[],
+            trace: Uuid::new_v4(),
+        };
+        let scan = self
+            .screening
+            .rspamd(&s, &c, raw, None)
+            .await
+            .map_err(|_| invalid("Rspamd unavailable"))?;
+        let [junk, hold, reject]: [f32; 3] = serde_json::from_value(effective["scores"].clone())?;
+        let mut symbols: Vec<_> = scan
+            .symbols
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.chars().take(80).collect::<String>(),
+                    value["score"].as_f64().unwrap_or_default(),
+                )
+            })
+            .collect();
+        symbols.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+        symbols.truncate(12);
+        let action = if scan
+            .symbols
+            .keys()
+            .any(|s| matches!(s.as_str(), "CLAM_VIRUS" | "VIRUS" | "SOPHOS_VIRUS"))
+        {
+            "reject"
+        } else if matches!(
+            scan.action.as_str(),
+            "reject" | "discard" | "soft reject" | "greylist" | "quarantine"
+        ) {
+            scan.action.as_str()
+        } else if scan.score >= reject {
+            "reject"
+        } else if scan.score >= hold {
+            "quarantine"
+        } else if scan.score >= junk || scan.action != "no action" {
+            "junk"
+        } else {
+            "inbox"
+        };
+        Ok(json!({"engine":scan.action,"action":action,"score":scan.score,"symbols":symbols}))
     }
 }

@@ -6,7 +6,8 @@ import { ActionForm, Empty, Field, Icon, Loading, Modal, Notice, text, useLoad }
 import type { ComposeKind, Scheduled } from './compose';
 import { preference, storePreference } from './preferences';
 import { Compose } from './compose';
-import type { Team } from './teams';
+import { currentProfile, sessionVersion, isCurrentSession } from './api';
+import { Login } from './auth';
 import { Reader } from './reader';
 
 const icons: Record<string, string> = {
@@ -40,64 +41,363 @@ const summary = [
   'hasAttachment',
   'size',
 ];
+interface Inbox {
+  principal: string;
+  owner: string;
+  email: string;
+  rights?: string;
+  unread: number;
+  inbox: string;
+}
+export type Target = { owner: string; message?: string; reply?: Email };
+type Select = (box: Inbox, message?: string, reply?: Email) => void;
+function Avatar({ box }: { box: Inbox }) {
+  const hue = Number.parseInt(box.owner.slice(0, 4), 16) % 360;
+  return (
+    <span aria-hidden className="mail-avatar" style={{ background: 'hsl(' + hue + ' 48% 32%)' }}>
+      {box.email.charAt(0).toUpperCase()}
+    </span>
+  );
+}
+const emptyInboxes: Inbox[] = [];
+function Combined({
+  boxes,
+  picker,
+  select,
+}: {
+  boxes: Inbox[];
+  picker: React.ReactNode;
+  select: Select;
+}) {
+  const [query, search] = useState('');
+  const [page, show] = useState(0);
+  const [epoch, refresh] = useState(0);
+  const results = useLoad(async () => {
+    const generation = sessionVersion();
+    const list: { box: Inbox; email: Email }[] = [];
+    const failed: string[] = [];
+    let more = false;
+    for (const box of boxes) {
+      if (!isCurrentSession(generation)) break;
+      try {
+        const calls = await batch(
+          [
+            [
+              'Email/query',
+              {
+                accountId: box.owner,
+                filter: { inMailbox: box.inbox, ...(query ? { text: query } : {}) },
+                sort: [{ property: 'receivedAt', isAscending: false }],
+                position: page * 25,
+                limit: 25,
+              },
+              'ids',
+            ],
+            [
+              'Email/get',
+              {
+                accountId: box.owner,
+                '#ids': { resultOf: 'ids', name: 'Email/query', path: '/ids' },
+                properties: summary,
+              },
+              'get',
+            ],
+          ],
+          box.principal,
+        );
+        if (calls[1]?.[0] !== 'Email/get') throw new Error();
+        const emails = (calls[1][1] as unknown as Get<Email>).list;
+        if (emails.length === 25) more = true;
+        list.push(...emails.map((email) => ({ box, email })));
+      } catch {
+        failed.push(box.email);
+      }
+    }
+    list.sort((a, b) => Date.parse(b.email.receivedAt) - Date.parse(a.email.receivedAt));
+    return { list, failed, more };
+  }, [boxes, query, page, epoch]);
+  return (
+    <section className="combined">
+      <div className="inline-actions">
+        {picker}
+        <h1>All inboxes</h1>
+        <button
+          className="icon-button"
+          aria-label="Refresh inboxes"
+          onClick={() => refresh(epoch + 1)}
+        >
+          <Icon name="refresh" />
+        </button>
+      </div>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          search(text(new FormData(e.currentTarget), 'q'));
+          show(0);
+        }}
+      >
+        <input
+          name="q"
+          type="search"
+          maxLength={256}
+          placeholder="Search all inboxes"
+          aria-label="Search all inboxes"
+        />
+      </form>
+      {results.loading && <Loading />}
+      {results.data?.failed.map((name) => (
+        <Notice error key={name}>
+          {name} · Inbox unavailable
+        </Notice>
+      ))}
+      {results.data?.list.map(({ box, email }) => (
+        <button
+          key={box.owner + email.id}
+          className="combined-row"
+          onClick={() => select(box, email.id)}
+        >
+          <Avatar box={box} />
+          <span>
+            <small>
+              {box.email} · {email.from?.[0]?.name || email.from?.[0]?.email}
+            </small>
+            <span className={email.keywords.$seen ? '' : 'strong'}>
+              {email.subject || 'No subject'}
+            </span>
+            <small>{email.preview}</small>
+          </span>
+          <time>{date(email.receivedAt)}</time>
+        </button>
+      ))}
+      {results.data?.list.length === 0 && <Empty title="No messages" />}
+      {(page > 0 || results.data?.more) && (
+        <div className="inline-actions">
+          <button className="button" disabled={!page} onClick={() => show(page - 1)}>
+            Newer
+          </button>
+          <button className="button" disabled={!results.data?.more} onClick={() => show(page + 1)}>
+            Older per inbox
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
 export function Mail({
   user,
   notify,
+  switched,
+  target,
+  consumed,
 }: {
   user: User;
   notify: (message: string, error?: boolean) => void;
+  switched: (user: User | null, target?: Target) => void;
+  target?: Target;
+  consumed: () => void;
 }) {
-  const [id, choose] = useState('');
-  const teams = useLoad(() => api<Team[]>('/api/mail/teams'), [user.id]);
-  const available = teams.data?.filter((t) => t.owner !== user.id) || [];
-  const team = available.find((t) => t.owner === id);
-  const picker = available.length ? (
-    <select
-      className="team-picker"
-      aria-label="Mailbox"
-      value={team?.owner || ''}
-      onChange={(e) => choose(e.target.value)}
-    >
-      <option value="">{user.email}</option>
-      {available.map((t) => (
-        <option key={t.owner} value={t.owner}>
-          {t.email}
-        </option>
-      ))}
-    </select>
-  ) : null;
-  const account = team
+  const [epoch, refresh] = useState(0);
+  const [open, menu] = useState(false);
+  const [adding, add] = useState(false);
+  const [filter, search] = useState('');
+  const [start, jump] = useState(target);
+  const [id, choose] = useState(() => {
+    try {
+      return (
+        target?.owner || sessionStorage.getItem('inbox:' + user.id) || preference('inbox', user.id)
+      );
+    } catch {
+      return user.id;
+    }
+  });
+  const boxes = useLoad(() => api<Inbox[]>('/api/mail/inboxes'), [user.id, epoch], [user.id]);
+  useEffect(() => {
+    consumed();
+    const update = () => refresh((n) => n + 1);
+    window.addEventListener('solidmailer:inboxes', update);
+    const timer = setInterval(update, 60000);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('solidmailer:inboxes', update);
+    };
+  }, []);
+  const all = boxes.data ?? emptyInboxes;
+  const active = all.find((b) => b.owner === id && b.principal === user.id);
+  const shared = active?.rights ? active : undefined;
+  const combined = id === 'all';
+  function remember(principal: string, owner: string) {
+    try {
+      sessionStorage.setItem('inbox:' + principal, owner);
+    } catch {}
+    if (principal === user.id) storePreference('inbox', owner);
+  }
+  async function select(box: Inbox, message?: string, reply?: Email) {
+    const next = { owner: box.owner, message, reply };
+    try {
+      if (box.principal !== user.id) {
+        const result = await api<{ user: User }>('/api/mail/accounts/' + box.principal, 'POST');
+        remember(box.principal, box.owner);
+        switched(result.user, next);
+      } else {
+        remember(user.id, box.owner);
+        choose(box.owner);
+        jump(next);
+        menu(false);
+      }
+    } catch (e) {
+      notify((e as Error).message, true);
+      refresh(epoch + 1);
+    }
+  }
+  const picker = (
+    <>
+      <button
+        className="inbox-button"
+        aria-label="Switch mailbox"
+        onClick={() => {
+          search('');
+          menu(true);
+          refresh(epoch + 1);
+        }}
+      >
+        {active ? <Avatar box={active} /> : <Icon name="inbox" />}
+        <span>{combined ? 'All inboxes' : active?.email || user.email}</span>
+        <Icon name="chevron" size={14} />
+      </button>
+      {open && (
+        <Modal title="Switch mailbox" close={() => menu(false)}>
+          <input
+            type="search"
+            aria-label="Find a mailbox"
+            placeholder="Find a mailbox"
+            value={filter}
+            onChange={(e) => search(e.target.value)}
+          />
+          {boxes.error && <Notice error>{boxes.error}</Notice>}
+          <button
+            className="profile-row"
+            onClick={() => {
+              choose('all');
+              remember(user.id, 'all');
+              jump(undefined);
+              menu(false);
+            }}
+          >
+            <Icon name="inbox" />
+            All inboxes <b>{all.reduce((n, b) => n + b.unread, 0)}</b>
+          </button>
+          {all
+            .filter((b) => b.email.includes(filter.toLowerCase()))
+            .map((b) => (
+              <button key={b.owner} className="profile-row" onClick={() => void select(b)}>
+                <Avatar box={b} />
+                <span>
+                  {b.email}
+                  {b.rights && <small>Shared mailbox</small>}
+                </span>
+                <b>{b.unread}</b>
+              </button>
+            ))}
+          <div className="inline-actions">
+            <button
+              className="button"
+              onClick={() => {
+                menu(false);
+                add(true);
+              }}
+            >
+              Add mailbox
+            </button>
+            <button
+              className="button"
+              onClick={async () => {
+                try {
+                  switched((await api<{ user: User | null }>('/api/mail/signout', 'POST')).user);
+                } catch (e) {
+                  notify((e as Error).message, true);
+                }
+              }}
+            >
+              Sign out of {user.email}
+            </button>
+            <button
+              className="button"
+              onClick={async () => {
+                try {
+                  await api('/api/logout', 'POST');
+                  switched(null);
+                } catch (e) {
+                  notify((e as Error).message, true);
+                }
+              }}
+            >
+              Sign out of all
+            </button>
+          </div>
+        </Modal>
+      )}
+      {adding && (
+        <Modal title="Add mailbox" close={() => add(false)}>
+          <Login portal={false} add ready={(next) => switched(next)} />
+        </Modal>
+      )}
+    </>
+  );
+  const account = shared
     ? {
         ...user,
-        id: team.owner,
-        email: team.email,
-        display_name: team.email,
-        default_sender: team.email,
-        teamRights: team.rights,
+        id: shared.owner,
+        email: shared.email,
+        display_name: shared.email,
+        default_sender: shared.email,
+        teamRights: shared.rights,
       }
     : user;
-  return <Workspace key={account.id} user={account} picker={picker} notify={notify} />;
+  if (id !== user.id && !boxes.data && !boxes.error) return <Loading />;
+  // Render the picker once so modal focus and Escape work on mobile too.
+  return combined ? (
+    <Combined boxes={all} picker={picker} select={select} />
+  ) : (
+    <Workspace
+      key={account.id + ':' + (start?.message || '')}
+      user={account}
+      picker={picker}
+      notify={notify}
+      start={start?.owner === account.id ? start : undefined}
+      senders={all.filter((b) => b.owner !== account.id && (!b.rights || b.rights.includes('p')))}
+      select={select}
+    />
+  );
 }
 function Workspace({
   user,
   picker,
   notify,
+  start,
+  senders,
+  select,
 }: {
   user: User;
   picker: React.ReactNode;
   notify: (message: string, error?: boolean) => void;
+  start?: Target;
+  senders: Inbox[];
+  select: Select;
 }) {
   const allowed = (r: string) => !user.teamRights || user.teamRights.includes(r);
   const [epoch, setEpoch] = useState(0);
   const [draftRevision, setDraftRevision] = useState(0);
   const refresh = () => setEpoch((value) => value + 1);
   const [folder, setFolder] = useState('');
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(start?.message || '');
+  const [externalReply, setExternalReply] = useState(start?.reply);
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
   const [suggestion, suggest] = useState<string>();
-  const [compose, setCompose] = useState<ComposeKind>();
+  const [compose, setCompose] = useState<ComposeKind | undefined>(
+    start?.reply ? 'reply' : undefined,
+  );
   const [checked, check] = useState<string[]>([]);
   const [advanced, searchOptions] = useState(false);
   const [filters, filterBy] = useState<Record<string, string | boolean>>({});
@@ -194,7 +494,8 @@ function Workspace({
   );
   useEffect(() => {
     const events = new EventSource(
-      '/jmap/events?types=Email,Mailbox,EmailSubmission&ping=60' +
+      '/jmap/events?types=Email,Mailbox,EmailSubmission&ping=60&profile=' +
+        currentProfile() +
         (user.teamRights ? '&accountId=' + user.id : ''),
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -353,11 +654,9 @@ function Workspace({
   const title = cross ? 'All folders' : active ? names[active.role || ''] || active.name : 'Mail';
   return (
     <section className={`mail-layout ${selected ? 'mail-open' : ''}`}>
+      <div className="mail-switch">{picker}</div>
       <aside className="folder-pane">
         <div className="folder-header">
-          <span className="eyebrow">WORKSPACE</span>
-          <h2>Mail</h2>
-          {picker}
           <button
             disabled={!allowed('p')}
             className="button primary compose-button"
@@ -461,7 +760,7 @@ function Workspace({
             </button>
           </div>
         </header>
-        {picker && <div className="mobile-only">{picker}</div>}
+
         <div className="mobile-only mobile-mail-controls">
           <select
             aria-label="Folder"
@@ -698,6 +997,30 @@ function Workspace({
             email={message.data}
             folders={ordered}
             reply={setCompose}
+            replyAs={
+              senders.length > 0 && allowed('p') ? (
+                <select
+                  aria-label="Reply from another mailbox"
+                  className="reader-more"
+                  value=""
+                  onChange={(e) => {
+                    const box = senders.find((b) => b.owner === e.target.value);
+                    if (
+                      box &&
+                      window.confirm('Start a reply with quoted text in ' + box.email + '?')
+                    )
+                      void select(box, undefined, message.data);
+                  }}
+                >
+                  <option value="">Reply as…</option>
+                  {senders.map((b) => (
+                    <option key={b.owner} value={b.owner}>
+                      {b.email}
+                    </option>
+                  ))}
+                </select>
+              ) : null
+            }
             suggest={(body) => {
               suggest(body);
               setCompose('reply');
@@ -735,9 +1058,12 @@ function Workspace({
           kind={compose}
           prefill={compose === 'reply' && suggestion ? { to: '', body: suggestion } : undefined}
           scheduled={undo}
-          reply={compose !== 'new' && compose !== 'edit' ? message.data : undefined}
+          reply={
+            compose !== 'new' && compose !== 'edit' ? externalReply || message.data : undefined
+          }
           initial={compose === 'edit' ? message.data : undefined}
           close={(draftChanged) => {
+            setExternalReply(undefined);
             suggest(undefined);
             setCompose(undefined);
             if (!draftChanged) return;

@@ -2,6 +2,7 @@
 //! verdict controls routing. Never use a sender's X-Spam or Authentication-Results.
 mod checks;
 pub(crate) mod learning;
+pub(crate) mod policies;
 mod quarantine;
 use crate::{
     config,
@@ -26,6 +27,14 @@ pub struct Settings {
     pub reject_spf: bool,
     pub reject_dkim: bool,
     pub rspamd: bool,
+    #[serde(default)]
+    pub disabled_groups: Vec<String>,
+    #[serde(default)]
+    pub trusted_ips: Vec<String>,
+    #[serde(default)]
+    pub denied_ips: Vec<String>,
+    #[serde(default)]
+    pub lock_scores: bool,
     pub rspamd_port: i32,
     #[serde(default)]
     pub antivirus: bool,
@@ -94,14 +103,39 @@ impl App {
                 && s.reject_score <= 1000.,
             invalid("Check thresholds, port and retention")
         );
+        ensure!(
+            s.disabled_groups.len() <= 4
+                && s.disabled_groups
+                    .iter()
+                    .all(|g| matches!(g.as_str(), "bayes" | "fuzzy" | "rbl" | "surbl")),
+            invalid("Invalid Rspamd group")
+        );
+        for ips in [&mut s.trusted_ips, &mut s.denied_ips] {
+            ensure!(
+                ips.len() <= 500,
+                invalid("Use at most 500 IP addresses per list")
+            );
+            for ip in ips.iter_mut() {
+                *ip = ip
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| invalid("Enter one IP address per line"))?
+                    .to_string();
+            }
+            ips.sort();
+            ips.dedup()
+        }
+        ensure!(
+            !s.trusted_ips.iter().any(|i| s.denied_ips.contains(i)),
+            invalid("Conflicting IP entries")
+        );
         normalize(&mut s.allow_list, &mut s.block_list)?;
         let mut tx = self.pool.begin().await?;
         lock_admin(&mut tx, actor).await?;
         sqlx::query("UPDATE screening SET dmarc=$1,reject_spf=$2,reject_dkim=$3,rspamd=$4,rspamd_port=$5,
-        defer_on_error=$6,junk_score=$7,hold_score=$8,reject_score=$9,retention_days=$10,allow_list=$11,block_list=$12")
+        defer_on_error=$6,junk_score=$7,hold_score=$8,reject_score=$9,retention_days=$10,allow_list=$11,block_list=$12,disabled_groups=$13,trusted_ips=$14,denied_ips=$15,lock_scores=$16")
         .bind(s.dmarc).bind(s.reject_spf).bind(s.reject_dkim).bind(s.rspamd).bind(s.rspamd_port)
         .bind(s.defer_on_error).bind(s.junk_score).bind(s.hold_score).bind(s.reject_score)
-        .bind(s.retention_days).bind(s.allow_list).bind(s.block_list).execute(&mut *tx).await?;
+        .bind(s.retention_days).bind(s.allow_list).bind(s.block_list).bind(s.disabled_groups).bind(s.trusted_ips).bind(s.denied_ips).bind(s.lock_scores).execute(&mut *tx).await?;
         directory::audit(&mut tx, actor, "spam.updated", "").await?;
         tx.commit().await?;
         Ok(())
@@ -186,6 +220,12 @@ pub(crate) async fn filing(
     if listed(&p.block_list, &msg.from) {
         return Ok((true, "Personal block list"));
     }
+    if decision.junk {
+        return Ok((true, "Rspamd junk verdict"));
+    }
+    if decision.locked && !decision.allowed && decision.score >= decision.threshold {
+        return Ok((true, "Required spam threshold"));
+    }
     if decision.aligned && listed(&p.allow_list, &msg.from) {
         return Ok((false, "Authenticated personal allow list"));
     }
@@ -195,10 +235,15 @@ pub(crate) async fn filing(
     if decision.allowed {
         return Ok((false, "Authenticated server allow list"));
     }
-    if decision.junk {
-        return Ok((true, "Rspamd junk verdict"));
-    }
-    if decision.score >= p.junk_score.unwrap_or(decision.threshold) {
+    if decision.score
+        >= p.junk_score.map_or(decision.threshold, |n| {
+            if decision.locked {
+                n.min(decision.threshold)
+            } else {
+                n
+            }
+        })
+    {
         return Ok((true, "Spam score reached the mailbox threshold"));
     }
     Ok((false, "Below the spam threshold"))

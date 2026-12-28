@@ -1,3 +1,4 @@
+import { useDomain } from './admin-shell';
 import { textLabel } from './ui';
 import { useState } from 'react';
 import { api, bytes, date } from './api';
@@ -68,7 +69,8 @@ async function load(): Promise<DirectoryData> {
 export function AdminDirectory({ server, domainName, section, notify }: Props) {
   const [epoch, refresh] = useState(0);
   const [search, query] = useState('');
-  const [filter, choose] = useState(domainName || '');
+  const scope = useDomain();
+  const filter = domainName || scope;
   const [id, select] = useState<string>();
   const [editor, edit] = useState<Editor | undefined>(
     section === 'add' ? { type: 'mailbox' } : undefined,
@@ -118,6 +120,7 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
     if (editor?.type === 'forwarder' && section === 'add') location.hash = base + '/forwarders';
     else close();
     refresh(epoch + 1);
+    window.dispatchEvent(new Event('solidmailer:domains'));
     notify('Changes saved.');
   }
   const addType = tab === 'aliases' ? 'alias' : tab === 'forwarders' ? 'forwarder' : 'mailbox';
@@ -151,7 +154,13 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
         removeRoute: textLabel('Remove forwarding'),
       }[editor.type]
     : '';
-  const props = { data, domain, user, server, done: saved };
+  const props = {
+    data,
+    domain: domain || data.domains.find((d) => d.name === filter),
+    user,
+    server,
+    done: saved,
+  };
   const aliasList = (
     <div className="table-wrap">
       {aliases.length ? (
@@ -418,18 +427,6 @@ export function AdminDirectory({ server, domainName, section, notify }: Props) {
                 onChange={(event) => query(event.target.value)}
                 placeholder="Search by name or address"
               />
-              {!domain && (
-                <select
-                  aria-label="Filter by domain"
-                  value={filter}
-                  onChange={(event) => choose(event.target.value)}
-                >
-                  <option value="">All domains</option>
-                  {data.domains.map((d) => (
-                    <option key={d.name}>{d.name}</option>
-                  ))}
-                </select>
-              )}
             </div>
           )}
           {tab === 'users' ? (

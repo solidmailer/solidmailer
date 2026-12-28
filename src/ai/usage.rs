@@ -18,6 +18,7 @@ impl Charge {
         task: Task,
         r: &Route,
         p: &provider::Prompt,
+        automatic: bool,
     ) -> Result<Self> {
         let mut tx = app.pool.begin().await?;
         // Serialize admission only. Never hold a database lock during inference.
@@ -25,6 +26,12 @@ impl Charge {
         ensure!(current == revision, CoreError::Conflict);
         if let Some(id) = owner {
             permitted(&mut tx, &s, id).await?;
+            // Recheck the latest privacy setting immediately before reserving
+            // a call, even when the delivery was admitted before a policy change.
+            if automatic {
+                let denied:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM protection_rules r JOIN users u ON u.domain=r.domain OR u.id=r.owner_id WHERE u.id=$1 AND r.rules @> '{\"no_ai\":true}')").bind(id).fetch_one(&mut *tx).await?;
+                ensure!(s.automatic && !denied, CoreError::Forbidden)
+            }
         }
         let (today,month):(NaiveDate,NaiveDate)=sqlx::query_as("SELECT (now() AT TIME ZONE 'UTC')::date,date_trunc('month',now() AT TIME ZONE 'UTC')::date")
             .fetch_one(&mut *tx).await?;

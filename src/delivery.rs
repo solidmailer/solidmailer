@@ -243,7 +243,7 @@ async fn attempt_unless_stopping(
         .fetch_one(&app.pool)
         .await?;
     // Also covers forwards, automated messages, and jobs accepted under an older policy.
-    let av = crate::antivirus::policy(&app.pool).await?;
+    let av = crate::antivirus::scoped(&app.pool, owner).await?;
     if av.outbound
         && let Err(error) = app
             .av_check(

@@ -7,7 +7,7 @@ Administrators have a separate sign-in with
 management password remains an independent option for the whole portal.
 
 A dedicated [webmail hostname](WEBMAIL.md) has a separate, optional password
-in **Admin → Webmail**. Changing either password leaves the other portal's
+in **Admin → Webmail settings**. Changing either password leaves the other portal's
 settings and browser unlocks in place.
 
 The optional management gate adds a separate browser Basic Auth username and
@@ -23,7 +23,7 @@ dots, underscores or hyphens. Passwords require 12 to 1024 bytes.
 The gate covers `/admin/` and `/api/admin/` on every HTTPS listener, including
 both 443 and 8443. Protecting only port 8443 with a firewall does not restrict
 administration through port 443. Choose the [panel mode](ADMINISTRATION.md#web-interfaces)
-under **Server settings → Web interfaces**. The root webmail page, first-run setup, JMAP,
+under **Settings → Web interfaces**. The root webmail page, first-run setup, JMAP,
 DAV, SMTP, IMAP and POP3 retain their existing account authentication.
 
 The browser receives an additional Secure, HttpOnly cookie valid for up to 12 hours.

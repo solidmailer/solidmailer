@@ -51,8 +51,8 @@ Start with a [supported distribution](docs/INSTALL.md), a public IP address and 
 Check [network requirements](docs/FIREWALL.md), [disk space](https://www.solidmailer.dev/requirements/) and [idle memory measurements](docs/BENCHMARKS.md) first.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.2/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.2
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.3/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.3
 ```
 
 1. Open `https://YOUR_VPS_IP:8443/setup`. Match the certificate fingerprint to the installer output before entering the one-time token.
@@ -64,7 +64,7 @@ Plan for 4 GiB RAM and 5 GiB free under `/var` before installation.
 Add `--without-clamav` or `--without-rspamd` to skip either scanner. You can combine both flags.
 Use `https://YOUR_VPS_IP:8443/admin/` for management and `https://YOUR_VPS_IP:8443/` for webmail.
 
-Choose [web interfaces](docs/ADMINISTRATION.md#web-interfaces) under **Admin → Server settings**.
+Choose [web interfaces](docs/ADMINISTRATION.md#web-interfaces) under **Admin → Settings → Web interfaces**.
 Administration and webmail start on. The REST API starts off.
 Run `sudo solidmailer doctor --panel` to check admin access.
 
@@ -75,16 +75,17 @@ Version 0.1.0 requires a [separate migration](docs/OPERATIONS.md#move-data).
 
 ## What you can run
 
-| Area | Included in v0.3.2 |
+| Area | Included in v0.3.3 |
 | --- | --- |
 | [Email](https://www.solidmailer.dev/email-clients/) | Native SMTP, IMAP, POP3 and JMAP with authenticated submission and shared mailboxes |
-| [Webmail](docs/WEBMAIL.md) | Browser inbox, contacts, calendars and files, with an optional separate hostname |
+| [Webmail](docs/WEBMAIL.md) | All inboxes, per-tab mailbox selection, contacts, calendars and files, with an optional separate hostname |
 | [Client access](docs/CLIENT-ACCESS.md) | App passwords per device, expiry and server or mailbox protocol controls |
 | [Sync](https://www.solidmailer.dev/docs/#protocols) | CalDAV, CardDAV and WebDAV |
 | [Mailboxes](docs/MAILBOXES.md) | Multiple domains, aliases, forwarding, Sieve filters, vacation replies and delegation |
 | [Administration](docs/ADMINISTRATION.md) | Separate admin accounts, optional two-factor authentication, TLS, Cloudflare DNS checks and log retention |
 | [Delivery](docs/MAIL-OPERATIONS.md) | DKIM signing, SPF and DMARC checks, local Rspamd, relay rules and a persistent queue |
 | [Optional AI](docs/AI.md) | Phishing explanations, summaries, translations and reply suggestions with per-task models |
+| [Protection](docs/PROTECTION.md) | Rspamd and ClamAV, inherited domain and mailbox rules, scanner tests and quarantine trends |
 | [Antivirus](docs/ANTIVIRUS.md) | Local ClamAV scans, attachment rules, optional quarantine and stored mail rescans |
 | [Server protection](docs/PROTECTION-AND-MIGRATION.md) | Outgoing holds, mailbox spam learning and domain diagnostics |
 | [Migration](docs/PROTECTION-AND-MIGRATION.md#copy-from-another-provider) | Resumable IMAP, CalDAV and CardDAV copies in the admin panel |

@@ -50,7 +50,7 @@ export async function verifySessionRaces(browser, base, fixture, artifacts) {
       });
     });
     async function signIn(email, password) {
-      await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
       await page.getByLabel('Email address', { exact: true }).fill(email);
       await page.getByLabel('Password', { exact: true }).fill(password);
       await page.getByRole('button', { name: 'Sign in', exact: true }).click();
@@ -84,9 +84,9 @@ export async function verifySessionRaces(browser, base, fixture, artifacts) {
       // an incorrect password while the login form stays mounted.
       expire = true;
       await page.clock.fastForward(60000);
-      await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
       await page.clock.fastForward(60000);
-      await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
       await page.getByLabel('Email address', { exact: true }).fill('bob@example.test');
       await page.getByLabel('Password', { exact: true }).fill(fixture.userPassword + '-incorrect');
       await page.getByRole('button', { name: 'Sign in', exact: true }).click();

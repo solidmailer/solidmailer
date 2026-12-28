@@ -306,3 +306,86 @@ async fn one_junk_verdict_cannot_discard_another_recipients_forward() {
     assert_eq!(owners, vec![second.id, second.id]);
     assert_eq!(jobs, 3);
 }
+
+#[tokio::test]
+#[ignore = "uses an isolated PostgreSQL server"]
+async fn mixed_recipient_policies_keep_hold_release_and_forwards_separate() {
+    let f = Fixture::new().await;
+    let a = f.admin().await;
+    let op = f.operator().await;
+    let other = f
+        .app
+        .create_user(
+            &op,
+            "other@example.test",
+            "Other",
+            "long recipient password".into(),
+            "user",
+            10485760,
+        )
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut s = f.app.spam_settings(&op).await.unwrap();
+    s.rspamd = true;
+    s.rspamd_port = listener.local_addr().unwrap().port() as i32;
+    f.app.set_spam_settings(&op, s.clone()).await.unwrap();
+    let worker = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/checkv2",
+                post(|| async { Json(json!({"score":16,"action":"no action"})) }),
+            ),
+        )
+        .await
+        .unwrap()
+    });
+    // One mailbox rejects, the domain accepts. No bounce or duplicate copy.
+    sqlx::query("INSERT INTO protection_rules (domain,rules) VALUES('example.test',$1)")
+        .bind(json!({"scores":[18,19,25]}))
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO protection_rules (owner_id,rules) VALUES($1,$2)")
+        .bind(a.id)
+        .bind(json!({"scores":[4,8,15]}))
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    let mixed = [a.email.as_str(), other.email.as_str()];
+    assert!(inbound_to(&f, "mixed", &mixed).await.starts_with("250"));
+    assert_eq!(f.app.mailbox_named(a.id, "INBOX").await.unwrap().total, 0);
+    assert_eq!(
+        f.app.mailbox_named(other.id, "INBOX").await.unwrap().total,
+        1
+    );
+    let held = f.app.quarantine(&op, "mixed").await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["recipients"], json!([a.email]));
+    let id = Uuid::parse_str(held[0]["id"].as_str().unwrap()).unwrap();
+    f.app.review_spam(&op, id, true).await.unwrap();
+    assert_eq!(f.app.mailbox_named(a.id, "INBOX").await.unwrap().total, 1);
+    assert_eq!(
+        f.app.mailbox_named(other.id, "INBOX").await.unwrap().total,
+        1
+    );
+    assert!(inbound(&f, "single").await.starts_with("550"));
+    assert!(f.app.quarantine(&op, "").await.unwrap().is_empty());
+    s.lock_scores = true;
+    f.app.set_spam_settings(&op, s).await.unwrap();
+    assert!(inbound_to(&f, "locked", &mixed).await.starts_with("250"));
+    assert_eq!(
+        f.app.quarantine(&op, "locked").await.unwrap()[0]["recipients"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        f.app.mailbox_named(other.id, "INBOX").await.unwrap().total,
+        1
+    );
+    worker.abort();
+    f.close().await;
+}

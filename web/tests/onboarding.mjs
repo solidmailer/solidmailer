@@ -64,6 +64,7 @@ export async function domainless(page, base, fixture, artifacts) {
   await page.screenshot({ path: path.join(artifacts, 'overview-mobile.png'), fullPage: true });
   assert.deepEqual(await page.evaluate(async () => (await fetch('/api/admin/domains')).json()), []);
   assert.deepEqual(await page.evaluate(async () => (await fetch('/api/admin/users')).json()), []);
+  await button('Toggle navigation').click();
   await link('API').click();
   await expect(apiToggle).toBeChecked();
   await expect(basicToggle).toBeChecked();
@@ -113,6 +114,7 @@ export async function domainless(page, base, fixture, artifacts) {
   await button('Revoke key').click();
   await expect(page.getByText('Mobile inventory')).toHaveCount(0);
   assert.equal((await page.request.get(v1, { headers })).status(), 401);
+  await button('Toggle navigation').click();
   await link('Server admins').click();
   await button('Add administrator').click();
   const dialog = page.getByRole('dialog');
@@ -124,6 +126,7 @@ export async function domainless(page, base, fixture, artifacts) {
   await button('Suspend').click();
   await button('Suspend administrator').click();
   await expect(button('Enable')).toBeVisible();
+  await button('Toggle navigation').click();
   await link('My profile').click();
   await expect(page.getByRole('heading', { name: 'Two-factor authentication' })).toBeVisible();
   await fits();
@@ -154,6 +157,7 @@ export async function domainless(page, base, fixture, artifacts) {
   await expect(page.getByRole('heading', { name: 'Setup checklist' })).toBeVisible({
     timeout: 15000,
   });
+  await button('Toggle navigation').click();
   await link('Domains').click();
   await button('Add domain').click();
   await page.getByLabel('Domain name', { exact: true }).fill('unrelated.test');
@@ -163,6 +167,7 @@ export async function domainless(page, base, fixture, artifacts) {
   await dialog.getByLabel('Type unrelated.test to confirm').fill('unrelated.test');
   await button('Remove domain').click();
   await expect(dialog).not.toBeVisible();
+  await button('Toggle navigation').click();
   await link('Overview').click();
   await expect(page.getByRole('heading', { name: 'Setup checklist' })).toBeVisible();
 }

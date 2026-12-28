@@ -48,6 +48,7 @@ pub fn run(config: &Path, action: &str, managed: &[String]) -> Result<()> {
         let now = Utc::now().timestamp();
         // Idle timer ticks shouldn't start an interpreter or connect to the database.
         if pending(data).is_none()
+            && !tuning_pending(data)
             && s["running"].is_null()
             && s["sampled"]
                 .as_i64()
@@ -199,7 +200,10 @@ impl App {
     pub async fn components(&self, actor: &User) -> Result<Value> {
         self.require_admin(actor).await?;
         let mut state = status(&self.config.data_dir)?;
-        state["pending"] = json!(pending(&self.config.data_dir));
+        state["pending"] = json!(
+            pending(&self.config.data_dir)
+                .or_else(|| tuning_pending(&self.config.data_dir).then_some("tune"))
+        );
         state["installed"] = json!(crate::VERSION);
         let pg: String = sqlx::query_scalar("SHOW server_version")
             .fetch_one(&self.pool)
@@ -240,7 +244,7 @@ impl App {
         lock_admin(&mut tx, actor).await?;
         validate(&status(data)?, action, Utc::now().timestamp())?;
         ensure!(
-            pending(data).is_none(),
+            pending(data).is_none() && !tuning_pending(data),
             invalid("Another request is pending")
         );
         // Commit the authorization and audit record before signalling the
@@ -325,5 +329,90 @@ mod tests {
         s["running"] = json!("daily");
         assert!(validate(&s, "clamav", 1500).is_err());
         assert!(validate(&json!({}), "check", 1500).is_err());
+    }
+}
+
+/// A closed set of empty marker names. The privileged adapter independently
+/// enumerates the same values. It never parses a service-owned file.
+#[derive(Deserialize)]
+#[serde(tag = "engine", deny_unknown_fields)]
+pub(crate) enum Tuning {
+    #[serde(rename = "clamav")]
+    Clam {
+        recursion: u8,
+        expanded: u16,
+        threads: u8,
+        checks: u8,
+    },
+    #[serde(rename = "rspamd")]
+    Spam { workers: u8, resolver: u8 },
+}
+impl Tuning {
+    fn marker(self) -> Result<(&'static str, String)> {
+        match self {
+            Self::Clam {
+                recursion,
+                expanded,
+                threads,
+                checks,
+            } if [8, 12, 17, 24].contains(&recursion)
+                && [100, 200, 300, 400].contains(&expanded)
+                && [1, 2, 3, 4].contains(&threads)
+                && [4, 8, 12, 24].contains(&checks) =>
+            {
+                Ok((
+                    "clamav",
+                    format!("clamav-{recursion}-{expanded}-{threads}-{checks}"),
+                ))
+            }
+            Self::Spam { workers, resolver } if (1..=4).contains(&workers) && resolver <= 2 => {
+                Ok(("rspamd", format!("rspamd-{workers}-{resolver}")))
+            }
+            _ => Err(invalid("Unsupported scanner configuration")),
+        }
+    }
+}
+fn tuning_pending(data: &Path) -> bool {
+    fs::read_dir(data).is_ok_and(|mut list| {
+        list.any(|e| {
+            e.is_ok_and(|f| {
+                f.file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".component-tune-")
+            })
+        })
+    })
+}
+impl App {
+    pub(crate) async fn tune_scanner(&self, actor: &User, options: Tuning) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_admin(&mut tx, actor).await?;
+        let (label, key) = options.marker()?;
+        let data = &self.config.data_dir;
+        let state = status(data)?;
+        ensure!(
+            state["managed"]
+                .as_array()
+                .is_some_and(|v| v.contains(&json!(label))),
+            invalid("Only installer-managed scanners can be changed")
+        );
+        ensure!(
+            state["running"].is_null() && pending(data).is_none() && !tuning_pending(data),
+            invalid("Finish pending maintenance first")
+        );
+        ensure!(
+            state["requests"]["tune"]
+                .as_i64()
+                .is_none_or(|t| t <= Utc::now().timestamp() - 900),
+            invalid("Wait 15 minutes between scanner changes")
+        );
+        crate::directory::audit(&mut tx, actor, "protection.tune", &key).await?;
+        tx.commit().await?;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(data.join(format!(".component-tune-{key}")))
+            .map_err(|_| invalid("Could not request scanner configuration"))?;
+        Ok(())
     }
 }

@@ -10,13 +10,14 @@ use sqlx::{Acquire, Postgres, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+#[derive(Clone)]
 struct Forward {
     owner: Uuid,
     domain: String,
     standalone: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Plan {
     pub trace: Uuid,
     pub independent: bool,
@@ -27,6 +28,9 @@ pub(crate) struct Plan {
     inboxes: BTreeMap<Uuid, Vec<String>>,
     direct: BTreeMap<Uuid, Vec<String>>,
     fallback: BTreeMap<Uuid, Vec<String>>,
+    // Track provenance until each source mailbox has passed its own policy.
+    local_routes: Vec<(Uuid, Uuid, String)>,
+    direct_inboxes: BTreeMap<Uuid, Vec<String>>,
     // The same target may have several consenting sources. Keep each until
     // personal spam rules have run, then enqueue once per destination.
     forwards: BTreeMap<String, Vec<Forward>>,
@@ -53,33 +57,124 @@ impl Plan {
         tx: &mut Transaction<'_, Postgres>,
         parsed: &mail::Metadata,
         v: crate::screening::Decision,
-    ) -> Result<()> {
-        for owner in self
-            .inboxes
+        raw: &[u8],
+        from: &str,
+    ) -> Result<Vec<(Plan, crate::screening::Decision)>> {
+        use crate::screening::{Decision, Rejection, policies::Policies};
+        let owners = self
+            .local
             .keys()
-            .chain(self.local.keys())
+            .chain(self.inboxes.keys())
             .copied()
-            .collect::<BTreeSet<_>>()
-        {
-            let (junk, reason) = crate::screening::filing(tx, owner, parsed, &v).await?;
-            self.verdicts.insert(
-                owner,
-                serde_json::json!({"reason":reason,"score":v.score,"junk":junk}),
-            );
-            if junk {
-                self.junk.insert(owner);
-                self.direct.remove(&owner);
-                if let Some(addresses) = self.local.get(&owner) {
-                    self.inboxes.insert(owner, addresses.clone());
+            .collect::<Vec<_>>();
+        let addresses = self
+            .local
+            .values()
+            .chain(self.inboxes.values())
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        let rules = Policies::read(
+            tx,
+            &owners,
+            &addresses,
+            v.policy.as_ref().context("missing spam policy")?,
+            raw,
+        )
+        .await?;
+        let mut holds: BTreeMap<&'static str, (Plan, Decision)> = BTreeMap::new();
+        let mut rejected = BTreeSet::new();
+        let mut blocked = BTreeSet::new();
+        let original = self.local.len();
+        self.inboxes = std::mem::take(&mut self.direct_inboxes);
+        for pass in 0..2 {
+            let targets = if pass == 0 {
+                self.local.clone()
+            } else {
+                for (source, owner, address) in &self.local_routes {
+                    if !blocked.contains(source)
+                        && !blocked.contains(owner)
+                        && !self.junk.contains(source)
+                    {
+                        self.inboxes
+                            .entry(*owner)
+                            .or_default()
+                            .push(address.clone());
+                    }
+                }
+                self.inboxes
+                    .iter()
+                    .filter(|(id, _)| !self.local.contains_key(id))
+                    .map(|(id, a)| (*id, a.clone()))
+                    .collect()
+            };
+            for (owner, addresses) in targets {
+                let (d, reject, no_ai) =
+                    rules.classify(owner, &addresses, parsed, from, &v, raw)?;
+                if let Some(reason) = d.hold {
+                    blocked.insert(owner);
+                    if pass == 0 && reject {
+                        rejected.insert(owner);
+                    }
+                    holds
+                        .entry(reason)
+                        .or_insert_with(|| {
+                            (
+                                Plan {
+                                    trace: Uuid::new_v4(),
+                                    ..Default::default()
+                                },
+                                d,
+                            )
+                        })
+                        .0
+                        .local
+                        .insert(owner, addresses);
+                    self.local.remove(&owner);
+                    self.inboxes.remove(&owner);
+                    self.direct.remove(&owner);
+                    self.fallback.remove(&owner);
+                    continue;
+                }
+                if v.internal {
+                    continue;
+                }
+                let (junk, reason) = crate::screening::filing(tx, owner, parsed, &d).await?;
+                self.verdicts.insert(
+                    owner,
+                    serde_json::json!({"reason":reason,"score":v.score,"junk":junk,"no_ai":no_ai}),
+                );
+                if junk {
+                    self.junk.insert(owner);
+                    self.direct.remove(&owner);
+                    if let Some(addresses) = self.local.get(&owner) {
+                        self.inboxes.insert(owner, addresses.clone());
+                    }
                 }
             }
         }
+        if original > 0 && rejected.len() == original && self.remote.is_empty() {
+            if v.internal {
+                return Err(core::invalid("Blocked by recipient attachment policy")
+                    .context(crate::antivirus::Blocked)
+                    .context(Rejection("550 5.7.1 Blocked by antivirus policy\r\n")));
+            }
+            return Err(Rejection(if holds.values().any(|(_, d)| d.antivirus_hold) {
+                "550 5.7.1 Blocked by antivirus policy\r\n"
+            } else {
+                "550 5.7.1 Rejected by spam policy\r\n"
+            })
+            .into());
+        }
         self.forwards.retain(|_, routes| {
-            routes.retain(|route| !self.junk.contains(&route.owner));
+            routes.retain(|r| !self.junk.contains(&r.owner) && !blocked.contains(&r.owner));
             !routes.is_empty()
         });
+        if holds.len() == 1 && self.local.is_empty() && self.remote.is_empty() {
+            holds.values_mut().next().unwrap().0.trace = self.trace
+        }
         self.arc = v.arc;
-        Ok(())
+        Ok(holds.into_values().collect())
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +202,10 @@ pub(crate) async fn resolve(
         if let Some((owner, kind, matched)) = hit {
             plan.local.entry(owner).or_default().push(address.clone());
             if kind == "receipt" {
+                plan.direct_inboxes
+                    .entry(owner)
+                    .or_default()
+                    .push(address.clone());
                 plan.inboxes.entry(owner).or_default().push(address);
                 continue;
             }
@@ -120,10 +219,15 @@ pub(crate) async fn resolve(
                  AND (u.active OR (t.local_id IS NULL AND NOT EXISTS(SELECT 1 FROM domains WHERE name=split_part(t.destination,'@',2))))"
             ).bind(owner).bind(standalone).bind(&matched).fetch_all(&mut **tx).await?;
             if !standalone && targets.first().is_none_or(|t| t.0) {
+                plan.direct_inboxes
+                    .entry(owner)
+                    .or_default()
+                    .push(address.clone());
                 plan.inboxes.entry(owner).or_default().push(address.clone());
             }
             for (_, to, local, source) in targets {
                 if let Some(id) = local {
+                    plan.local_routes.push((owner, id, to.clone()));
                     plan.inboxes.entry(id).or_default().push(to);
                 } else {
                     if !standalone {
@@ -252,8 +356,9 @@ pub(crate) async fn persist(
     submission: Option<Uuid>,
 ) -> Result<Outcome> {
     let local: Vec<_> = plan.local.values().flatten().cloned().collect();
+    let mut filtered = None;
     if let Some(owner) = sender {
-        let av = crate::antivirus::policy(&mut **tx).await?;
+        let av = crate::antivirus::scoped(&mut **tx, Some(owner)).await?;
         let source = if av.outbound && (!plan.remote.is_empty() || !plan.forwards.is_empty()) {
             Some(crate::antivirus::Source::Outbound)
         } else if av.internal && (!plan.local.is_empty() || !plan.inboxes.is_empty()) {
@@ -262,8 +367,35 @@ pub(crate) async fn persist(
             None
         };
         if let Some(source) = source {
-            app.av_check(&av, source, Some(plan.trace), raw, None)
+            let (_, heuristic) = app
+                .av_inspect(&av, source, Some(plan.trace), raw, None)
                 .await?;
+            // Authenticated mail still observes each local destination's file
+            // policy. Keep sender checks atomic and skip inbound spam learning.
+            if av.internal
+                && !plan.local.is_empty()
+                && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM protection_rules)")
+                    .fetch_one(&mut **tx)
+                    .await?
+            {
+                let mut policy: crate::screening::Settings =
+                    sqlx::query_as("SELECT * FROM screening")
+                        .fetch_one(&mut **tx)
+                        .await?;
+                policy.antivirus = true;
+                let verdict = crate::screening::Decision {
+                    policy: Some(policy),
+                    internal: true,
+                    heuristic,
+                    ..Default::default()
+                };
+                let copy = filtered.insert(plan.clone());
+                for (held, decision) in copy.filter(tx, parsed, verdict, raw, envelope_from).await?
+                {
+                    app.quarantine_message(tx, &held, envelope_from, raw, parsed, &decision)
+                        .await?;
+                }
+            }
         }
         crate::guard::admit(tx, owner, plan.remote.len()).await?;
         crate::traffic::reserve(
@@ -275,6 +407,7 @@ pub(crate) async fn persist(
         )
         .await?;
     }
+    let plan = filtered.as_ref().unwrap_or(plan);
     if !plan.released {
         for (junk, status) in [(false, "accepted"), (true, "junk")] {
             let addresses: Vec<_> = plan
@@ -705,7 +838,7 @@ async fn file_local(
         if let Some(verdict) = verdict {
             sqlx::query("INSERT INTO junk_verdicts(message,reason,score,junk,ai_revision,ai_queued)
               VALUES($1,$2::jsonb->>'reason',($2::jsonb->>'score')::real,$3,
-                (SELECT revision FROM ai_policy WHERE NOT $3 AND settings @> '{\"enabled\":true,\"automatic\":true}'
+                (SELECT revision FROM ai_policy WHERE NOT $3 AND NOT coalesce(($2::jsonb->>'no_ai')::boolean,false) AND settings @> '{\"enabled\":true,\"automatic\":true}'
                  AND ($2::jsonb->>'score')::real >= (settings->>'min_score')::real
                  AND NOT EXISTS(SELECT 1 FROM ai_opt_out WHERE owner_id=$4)
                  AND NOT EXISTS(SELECT 1 FROM teams WHERE owner_id=$4)),now())")

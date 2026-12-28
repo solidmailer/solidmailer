@@ -1,3 +1,4 @@
+import { useDomain } from './admin-shell';
 import { useState } from 'react';
 import { api, type User } from './api';
 import { bytes } from './api';
@@ -30,7 +31,12 @@ export function AdminDomains({
 }) {
   const [automation, automate] = useState('');
   const [epoch, setEpoch] = useState(0);
-  const [adding, setAdding] = useState(false);
+  const scope = useDomain();
+  const [adding, setAdding] = useState(location.hash === '#admin/domains//new');
+  function closeAdd() {
+    setAdding(false);
+    if (location.hash === '#admin/domains//new') location.hash = 'admin/domains';
+  }
   const [removing, setRemoving] = useState<Domain>();
   const targets = useLoad(async () => (adding ? api<User[]>('/api/admin/users') : []), [adding]);
   const [dns, setDns] = useState<Domain>();
@@ -70,83 +76,85 @@ export function AdminDomains({
         </section>
       ) : (
         <div className="domain-grid">
-          {domains.data?.map((domain) => (
-            <section className="card domain-card" key={domain.name}>
-              <div className="domain-icon">
-                <Icon name="globe" size={25} />
-              </div>
-              <h2>{domain.name}</h2>
-              <span className={`pill ${domain.active ? 'positive' : ''}`}>
-                {domain.active ? 'Active' : 'Inactive'}
-              </span>
-              <div className="domain-summary">
-                <strong>
-                  {domain.mailboxes} {domain.mailboxes === 1 ? 'mailbox' : 'mailboxes'} ·{' '}
-                  {domain.aliases} {domain.aliases === 1 ? 'alias' : 'aliases'} ·{' '}
-                  {domain.forwarders} {domain.forwarders === 1 ? 'forwarder' : 'forwarders'}
-                </strong>
-                <span>
-                  {bytes(domain.used_bytes)} of {bytes(domain.quota_bytes)} used
+          {domains.data
+            ?.filter((d) => !scope || d.name === scope)
+            .map((domain) => (
+              <section className="card domain-card" key={domain.name}>
+                <div className="domain-icon">
+                  <Icon name="globe" size={25} />
+                </div>
+                <h2>{domain.name}</h2>
+                <span className={`pill ${domain.active ? 'positive' : ''}`}>
+                  {domain.active ? 'Active' : 'Inactive'}
                 </span>
-                <progress
-                  aria-label="Domain storage"
-                  value={domain.used_bytes}
-                  max={Math.max(domain.quota_bytes, 1)}
-                />
-                <span>
-                  Catch-all {domain.catch_all ? 'on' : 'off'} · Plus addressing{' '}
-                  {domain.plus_addressing ? 'on' : 'off'}
-                </span>
-              </div>
-              {!domain.service_addresses && (
-                <p className="hint">
-                  {domain.mailboxes
-                    ? 'Review postmaster and abuse routing in Aliases.'
-                    : 'The first mailbox will receive unassigned postmaster and abuse mail.'}
-                </p>
-              )}
-              <div className="domain-buttons">
-                <a className="button primary" href={'#admin/domains/' + domain.name}>
-                  Manage domain
-                </a>
-                <a className="button" href={'#admin/domains/' + domain.name + '/add'}>
-                  <Icon name="plus" size={15} />
-                  Add email
-                </a>
-              </div>
-              <div className="domain-buttons">
-                <button className="button" onClick={() => setDns(domain)}>
-                  View DNS records
-                  <Icon name="chevron" size={16} />
-                </button>
-                {server && (
-                  <>
-                    {' '}
-                    <button
-                      className="button"
-                      onClick={() => setCheck({ domain: domain.name, cloudflare: false })}
-                    >
-                      Check DNS
-                    </button>
-                    <button
-                      className="button"
-                      onClick={() => setCheck({ domain: domain.name, cloudflare: true })}
-                    >
-                      Check Cloudflare
-                    </button>
-                    <button className="button" onClick={() => automate(domain.name)}>
-                      Automation
-                    </button>
-                    {!domain.mailboxes && !domain.aliases && !domain.forwarders && (
-                      <button className="text-button" onClick={() => setRemoving(domain)}>
-                        Remove empty domain
+                <div className="domain-summary">
+                  <strong>
+                    {domain.mailboxes} {domain.mailboxes === 1 ? 'mailbox' : 'mailboxes'} ·{' '}
+                    {domain.aliases} {domain.aliases === 1 ? 'alias' : 'aliases'} ·{' '}
+                    {domain.forwarders} {domain.forwarders === 1 ? 'forwarder' : 'forwarders'}
+                  </strong>
+                  <span>
+                    {bytes(domain.used_bytes)} of {bytes(domain.quota_bytes)} used
+                  </span>
+                  <progress
+                    aria-label="Domain storage"
+                    value={domain.used_bytes}
+                    max={Math.max(domain.quota_bytes, 1)}
+                  />
+                  <span>
+                    Catch-all {domain.catch_all ? 'on' : 'off'} · Plus addressing{' '}
+                    {domain.plus_addressing ? 'on' : 'off'}
+                  </span>
+                </div>
+                {!domain.service_addresses && (
+                  <p className="hint">
+                    {domain.mailboxes
+                      ? 'Review postmaster and abuse routing in Aliases.'
+                      : 'The first mailbox will receive unassigned postmaster and abuse mail.'}
+                  </p>
+                )}
+                <div className="domain-buttons">
+                  <a className="button primary" href={'#admin/domains/' + domain.name}>
+                    Manage domain
+                  </a>
+                  <a className="button" href={'#admin/domains/' + domain.name + '/add'}>
+                    <Icon name="plus" size={15} />
+                    Add email
+                  </a>
+                </div>
+                <div className="domain-buttons">
+                  <button className="button" onClick={() => setDns(domain)}>
+                    View DNS records
+                    <Icon name="chevron" size={16} />
+                  </button>
+                  {server && (
+                    <>
+                      {' '}
+                      <button
+                        className="button"
+                        onClick={() => setCheck({ domain: domain.name, cloudflare: false })}
+                      >
+                        Check DNS
                       </button>
-                    )}
-                  </>
-                )}{' '}
-              </div>
-            </section>
-          ))}
+                      <button
+                        className="button"
+                        onClick={() => setCheck({ domain: domain.name, cloudflare: true })}
+                      >
+                        Check Cloudflare
+                      </button>
+                      <button className="button" onClick={() => automate(domain.name)}>
+                        Automation
+                      </button>
+                      {!domain.mailboxes && !domain.aliases && !domain.forwarders && (
+                        <button className="text-button" onClick={() => setRemoving(domain)}>
+                          Remove empty domain
+                        </button>
+                      )}
+                    </>
+                  )}{' '}
+                </div>
+              </section>
+            ))}
         </div>
       )}
       {removing && (
@@ -164,6 +172,7 @@ export function AdminDomains({
             }}
             done={() => {
               setRemoving(undefined);
+              window.dispatchEvent(new Event('solidmailer:domains'));
               setEpoch(epoch + 1);
               notify('Domain removed.');
             }}
@@ -205,7 +214,7 @@ export function AdminDomains({
         </Modal>
       )}
       {adding && (
-        <Modal title="Add mail domain" close={() => setAdding(false)}>
+        <Modal title="Add mail domain" close={closeAdd}>
           <p className="muted">solidMailer will generate a DKIM signing key for this domain.</p>
           <ActionForm
             action={async (data) => {
@@ -216,7 +225,8 @@ export function AdminDomains({
             }}
             done={() => {
               notify('Domain added. Publish its DNS records before using it for public mail.');
-              setAdding(false);
+              closeAdd();
+              window.dispatchEvent(new Event('solidmailer:domains'));
               setEpoch(epoch + 1);
             }}
           >

@@ -17,6 +17,15 @@ pub fn routes() -> Router<HttpState> {
         .route("/setup", get(index))
         .route("/admin", get(|| async { Redirect::permanent("/admin/") }))
         .route("/admin/", get(index))
+        .route(
+            "/assets/admin.svg",
+            get(|| async {
+                asset(
+                    "image/svg+xml",
+                    include_bytes!("../web/public/assets/admin.svg"),
+                )
+            }),
+        )
         .route("/app.js", get(script))
         .route("/app.css", get(styles))
         .route(

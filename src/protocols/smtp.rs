@@ -399,7 +399,14 @@ pub async fn connection(
                 .await;
                 match result {
                     Ok(_) => {
-                        tracing::info!("SMTP message accepted into durable storage");
+                        for domain in recipients
+                            .iter()
+                            .filter(|_| sender.is_none())
+                            .map(|r| crate::directory::host(r))
+                            .collect::<std::collections::BTreeSet<_>>()
+                        {
+                            tracing::info!(domain=%domain,"SMTP message accepted into durable storage");
+                        }
                         wire.write(format!("250 2.0.0 Message accepted as {identifier}\r\n"))
                             .await?
                     }

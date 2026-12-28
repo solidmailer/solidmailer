@@ -3,7 +3,7 @@
 The webmail client is embedded in the Rust server. It shares PostgreSQL and
 the mailbox, calendar, contacts and file collections used by native clients.
 
-Webmail starts enabled. Use [Server settings → Web interfaces](ADMINISTRATION.md#web-interfaces)
+Webmail starts enabled. Use [Settings → Web interfaces](ADMINISTRATION.md#web-interfaces)
 or `sudo solidmailer webmail disable` to close all webmail sites and end
 active webmail sessions. Use `sudo solidmailer webmail enable` to reopen
 the saved sites. In `webmail status`, `enabled` describes webmail and
@@ -29,7 +29,7 @@ For example, use the following addresses for a server named `mail.example.com`.
 1. Create a DNS-only A record for `webmail.example.com` pointing to the VPS.
    Add AAAA only if the VPS also serves IPv6. Keep the existing MX target.
    Use a single fully qualified hostname, without a scheme, port or wildcard.
-2. Open **Identity** in the setup wizard or **Admin → Webmail** on an existing
+2. Open **Identity** in the setup wizard or **Admin → Webmail settings** on an existing
    installation. Select **Use a separate webmail hostname** and
    enter the full name. It must differ from the server hostname.
 3. Optionally require the extra browser password described below. Finish setup
@@ -64,7 +64,7 @@ added any mail domains yet, create the webmail record at your DNS provider.
 
 ## Optional shared browser password
 
-Basic Auth starts disabled. In **Admin → Webmail**, select **Require an extra
+Basic Auth starts disabled. In **Admin → Webmail settings**, select **Require an extra
 webmail password (Basic Auth)** and provide a shared username and a password
 of at least 12 characters. Choose credentials distinct from administrator and
 mailbox passwords. Everyone who uses the webmail site will need this shared
@@ -172,9 +172,25 @@ mail tab. On browsers supporting installation, use the browser's Install or
 Add to Home Screen command. Mail stays on the server. Offline navigation
 shows a reconnect link.
 
-Use **Add mailbox** to sign in to another account. Return to Settings to
-switch among up to eight accounts in this browser. Sign out clears the
-saved mailbox sessions. Sign in to administration separately.
+### Switch mailboxes
+
+Use the address above the folders to select a mailbox or **Add mailbox** to
+sign in to another account. You can have up to eight signed-in accounts on
+this Webmail site. A shared mailbox appears when you have read access.
+Aliases remain sender identities. An administrator account grants no inbox access.
+
+- Choose **All inboxes** to search together. Each page merges up to 25 messages
+  per inbox. A result opens in its own mailbox. A failed inbox is identified.
+- Keep a different mailbox open in each tab. The selected account must have a
+  live session. A signed-out tab cannot silently switch to another account.
+- Save your draft before switching. Reopen it from Drafts in the source mailbox.
+  When replying from a different account, confirm the destination account and
+  check the quoted content. Each account keeps its own identities and signatures.
+- In the switcher, sign out of one account or all accounts on this site.
+  **Sign out** in the main navigation ends all these Webmail sessions.
+  Administration has a separate sign-in, session and appearance setting.
+
+### Account security and preferences
 
 Under **Devices & two-factor authentication**, confirm your password, scan
 the QR code with an authenticator and verify a six-digit code. Mailbox
@@ -193,7 +209,7 @@ administrative feedback summary.
 
 ## Additional sites
 
-Under **Admin → Webmail → Add hostname**, enter another DNS name and
+Under **Admin → Webmail settings → Add hostname**, enter another DNS name and
 optionally associate it with a mail domain. A site may use a title, a logo
 up to 128 KiB and a background up to 1 MiB in PNG, JPEG or WebP format.
 Publish DNS and set up its certificate in **Certificates**. The domain

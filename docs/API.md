@@ -344,6 +344,7 @@ inventory endpoints above.
 | Aliases and forwarding | `GET/POST /aliases`, `PUT/DELETE /aliases/{address}`, `GET/PUT /forwarders`, `POST /forwarders/verify`, `POST /forwarders/test` |
 | Delivery | `GET /queue`, `POST /queue/{id}/retry`, `POST /queue/{id}/restore`, `GET /tracking`, `POST /delivery-test`, `GET/PUT /transport`, `PUT /transport/{domain}` |
 | Reputation | `GET /reputation/{domain}`, `POST /reputation/{domain}/dkim/{action}`, `POST /reputation/{domain}/report` |
+| Protection | `GET /protection?domain=`, `GET/PUT /protection/rules`, `POST /protection/test`, `POST /protection/scanners` |
 | Spam | `GET/PUT /spam`, `GET /spam/reports`, `GET /quarantine`, `POST /quarantine/{id}` with `release` |
 | [Antivirus](ANTIVIRUS.md) | `GET/PUT/POST /antivirus` |
 | Outbound protection | `GET/PUT /guard`, `POST /guard/{mailbox-id}`, `GET /learning`, `DELETE /learning/{mailbox-id}` |
@@ -379,6 +380,26 @@ list blocks native clients. Omitting the mailbox changes the whole server.
 single app password. Both IDs are UUIDs. Use `all` as the last component
 to revoke every app password for that mailbox. Creation stays in webmail.
 See [client access](CLIENT-ACCESS.md) for defaults and scope definitions.
+
+### Recipient protection
+
+Use [Protection](PROTECTION.md) to interpret the effective values.
+Under `/api/v1/admin`, GET `/protection/rules` takes an optional `domain`
+or `owner` mailbox UUID. PUT replaces one override using a `target` object
+with these fields and a `rule` object. Use `rule: null` to restore inheritance.
+A server administrator can send the following request body for a domain.
+
+```json
+{"target":{"domain":"example.com"},"rule":{"scores":[4,8,15],"macros":true}}
+```
+
+POST `/protection/test` accepts `target`, `engine` (`rspamd` or `clamav`),
+`content` (standard Base64, at most 2 MiB decoded), `name` (empty for EML)
+and `mime`. POST `/protection/scanners` requests a managed scanner restart.
+Supply `engine` and all settings for that engine. Rspamd uses `workers`
+and `resolver` (0 system, 1 loopback, 2 local stub). ClamAV uses
+`recursion`, `expanded` in MiB, `threads` and `checks` per day. Inspect
+component status after the worker runs.
 
 ### Protection and migration
 

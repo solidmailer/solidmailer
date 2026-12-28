@@ -3,7 +3,7 @@
 use super::Policy;
 use memchr::memmem;
 
-pub(super) fn mail(raw: &[u8], p: &Policy) -> Option<&'static str> {
+pub(crate) fn mail(raw: &[u8], p: &Policy) -> Option<&'static str> {
     let Ok(message) = crate::mail::parsed(raw) else {
         return Some("Invalid mail structure");
     };
@@ -63,6 +63,23 @@ pub(super) fn file(name: &str, mime: &str, data: &[u8], p: &Policy) -> Option<&'
     } else {
         ""
     };
+    if p.extensions.contains(&suffix) || p.mime_types.contains(&mime) {
+        return Some("Blocked attachment type");
+    }
+    if p.active_pdf
+        && (magic == "pdf" || mime == "application/pdf" || ext == "pdf")
+        && [
+            b"/JavaScript".as_slice(),
+            b"/JS",
+            b"/Launch",
+            b"/OpenAction",
+            b"/EmbeddedFile",
+        ]
+        .iter()
+        .any(|needle| memmem::find(data, needle).is_some())
+    {
+        return Some("Active PDF content");
+    }
     if p.dangerous
         && (magic == "exe"
             || matches!(
@@ -136,4 +153,73 @@ pub(super) fn file(name: &str, mime: &str, data: &[u8], p: &Policy) -> Option<&'
         }
     }
     None
+}
+
+// Decode MIME once for all recipients, including large mailing lists.
+#[derive(Default)]
+pub(crate) struct Evidence {
+    types: std::collections::BTreeSet<String>,
+    extensions: std::collections::BTreeSet<String>,
+    encrypted: bool,
+    macros: bool,
+    pdf: bool,
+}
+impl Evidence {
+    pub fn collect(&mut self, raw: &[u8], base: &Policy) -> anyhow::Result<()> {
+        let message = crate::mail::parsed(raw).map_err(crate::core::invalid)?;
+        let mut probe = base.clone();
+        probe.dangerous = false;
+        probe.mismatch = false;
+        probe.extensions.clear();
+        probe.mime_types.clear();
+        for part in message.parts() {
+            if part.is_multipart() {
+                continue;
+            }
+            let mime = part
+                .content_type()
+                .map(|t| {
+                    format!("{}/{}", t.ctype(), t.subtype().unwrap_or("")).to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            if part.attachment_name().is_none()
+                && !part.is_attachment()
+                && (mime.starts_with("text/") || mime.is_empty())
+            {
+                continue;
+            }
+            let name = part.attachment_name().unwrap_or("");
+            if let Some((_, ext)) = name.trim_end_matches([' ', '.', '\t']).rsplit_once('.') {
+                self.extensions.insert(ext.to_ascii_lowercase());
+            }
+            let bytes = part.decoded();
+            probe.encrypted = true;
+            probe.macros = false;
+            probe.active_pdf = false;
+            self.encrypted |= file(name, &mime, &bytes, &probe).is_some();
+            probe.encrypted = false;
+            probe.macros = true;
+            self.macros |= file(name, &mime, &bytes, &probe).is_some();
+            probe.macros = false;
+            probe.active_pdf = true;
+            self.pdf |= file(name, &mime, &bytes, &probe).is_some();
+            self.types.insert(mime);
+        }
+        Ok(())
+    }
+    pub fn blocked(&self, p: &Policy) -> Option<&'static str> {
+        if p.encrypted && self.encrypted {
+            Some("Encrypted attachment")
+        } else if p.macros && self.macros {
+            Some("Office macros")
+        } else if p.active_pdf && self.pdf {
+            Some("Active PDF content")
+        } else if p.mime_types.iter().any(|m| self.types.contains(m))
+            || p.extensions.iter().any(|e| self.extensions.contains(e))
+        {
+            Some("Blocked attachment type")
+        } else {
+            None
+        }
+    }
 }

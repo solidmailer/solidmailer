@@ -80,7 +80,7 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     assert(!(await response.text()).includes('<div id="root">'));
     await blocked.page.goto(base);
     await expect(
-      blocked.page.getByRole('heading', { name: 'Welcome back.', exact: true }),
+      blocked.page.getByRole('heading', { name: 'Welcome back', exact: true }),
     ).toBeVisible();
     const unlocked = await open({
       username: 'operator',
@@ -100,7 +100,7 @@ export async function verifyManagementAccess(browser, base, fixture, artifacts) 
     );
     await login(unlocked.page);
     await expect(
-      unlocked.page.getByRole('heading', { name: 'A clear view of your mail.', exact: true }),
+      unlocked.page.getByRole('heading', { name: 'Server overview', exact: true }),
     ).toBeVisible();
     assert.equal(
       await unlocked.page.evaluate(async () => (await fetch('/api/admin/users')).status),

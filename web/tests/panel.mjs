@@ -45,12 +45,14 @@ if (fixture.scenario === 'domainless') {
 }
 async function importMail(raw) {
   await page.evaluate(async (raw) => {
-    const owner = (await (await fetch('/api/me')).json()).id;
+    const profile = sessionStorage.getItem('solidmailer:profile');
+    const headers = profile ? { 'X-solidMailer-Profile': profile } : {};
+    const owner = (await (await fetch('/api/me', { headers })).json()).id;
     const request = async (name, args) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const wire = await fetch('/jmap', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
             methodCalls: [[name, { accountId: owner, ...args }, 'seed']],
@@ -78,7 +80,7 @@ async function importMail(raw) {
     const blob = await (
       await fetch(`/jmap/upload/${owner}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'message/rfc822' },
+        headers: { ...headers, 'Content-Type': 'message/rfc822' },
         body: raw,
       })
     ).json();
@@ -245,7 +247,7 @@ try {
   );
   assert.equal(await page.evaluate(() => document.cookie), '');
   await page.getByRole('link', { name: 'Admin', exact: true }).click();
-  await page.getByRole('link', { name: 'Antivirus', exact: true }).click();
+  await page.getByRole('link', { name: 'ClamAV', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'ClamAV' })).toBeVisible();
   await expect(page.getByLabel('Incoming mail', { exact: true })).not.toBeChecked();
   await page.getByText('Attachment rules', { exact: true }).click();
@@ -298,6 +300,29 @@ try {
   await page.getByRole('button', { name: 'Automation', exact: true }).click();
   await expect(page.getByLabel('Automatic certificates')).toHaveValue('off');
   await page.getByRole('button', { name: 'Close dialog' }).click();
+  await page.keyboard.press('Control+k');
+  await page.getByLabel('Find pages or domains').fill('Protection overview');
+  await page
+    .getByRole('dialog')
+    .getByRole('link', { name: /Protection overview/ })
+    .click();
+  await expect(page.getByRole('heading', { name: 'Scanner health' })).toBeVisible();
+  await page.screenshot({ path: path.join(artifacts, 'protection.png') });
+  await page.getByRole('button', { name: 'Switch domain' }).click();
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /example.test/ })
+    .click();
+  await page.getByRole('link', { name: 'Policies', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Strict', exact: true }).click();
+  await page.getByRole('button', { name: 'Save override' }).click();
+  await expect(page.getByText('Protection policy saved.')).toBeVisible();
+  await expect(page.getByText(/Domain · 4 .* 8 .* 15/)).toBeVisible();
+  await page.getByRole('button', { name: 'Switch domain' }).click();
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /All domains/ })
+    .click();
   await serverTools(page, artifacts);
   await aiSettings(page, artifacts);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
@@ -314,11 +339,22 @@ try {
     assert.equal((await signedIn).status(), 200);
   }
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
-  const chooser = page.getByRole('combobox', { name: 'Mailbox', exact: true });
-  await chooser.selectOption({ label: 'bob@example.test' });
+  const chooser = page.getByRole('button', { name: 'Switch mailbox', exact: true });
+  await chooser.click();
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /bob@example.test/ })
+    .click();
   await expect(page.getByRole('button', { name: 'New message', exact: true })).toBeDisabled();
-  await chooser.selectOption({ label: 'admin@example.test' });
+  await chooser.click();
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /^admin@example.test/ })
+    .click();
   await expect(page.getByRole('button', { name: 'New message', exact: true })).toBeEnabled();
+  await importMail(
+    'From: inbox@remote.example\r\nTo: admin@example.test\r\nSubject: Unified inbox probe\r\n\r\nTest\r\n',
+  );
   await personalTools(page, fixture, artifacts);
   await page.getByRole('button', { name: 'New message', exact: true }).click();
   let compose = page.getByRole('dialog', { name: 'New message', exact: true });
@@ -388,7 +424,7 @@ try {
   await mailAssistant(page, artifacts);
   assert.equal(submissionAttempts, 2);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Welcome back.', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
   await page.getByLabel('Email address', { exact: true }).fill('bob@example.test');
   await page.getByLabel('Password', { exact: true }).fill(fixture.userPassword);
   {

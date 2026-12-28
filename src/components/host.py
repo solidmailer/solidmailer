@@ -487,6 +487,111 @@ def apply(state, manager, systemd, label, changes, automatic):
     save(state)
 
 
+# All paths and marker names are determined here, independent of the web process.
+def tuning_options():
+    for depth in (8, 12, 17, 24):
+        for size in (100, 200, 300, 400):
+            for threads in (1, 2, 3, 4):
+                for checks in (4, 8, 12, 24):
+                    yield f"tune-clamav-{depth}-{size}-{threads}-{checks}", ("clamav", depth, size, threads, checks)
+    for count in range(1, 5):
+        for dns in range(3):
+            yield f"tune-rspamd-{count}-{dns}", ("rspamd", count, dns)
+
+
+TUNING = dict(tuning_options())
+
+
+def scanner_files(label, manager, systemd):
+    if label == "clamav":
+        base = Path("/etc/clamav" if manager == "apt" and systemd else "/etc/solidmailer-clamav")
+        return [base / "clamd.conf", base / "freshclam.conf"]
+    base = Path("/etc/rspamd/override.d")
+    return [base / "worker-normal.inc", base / "options.inc"]
+
+
+def original(path):
+    for directory in path.parents:
+        meta = directory.lstat()
+        if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+            raise Failure("unsafe_state")
+    try:
+        meta = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022 or meta.st_size > 131072:
+        raise Failure("unsafe_state")
+    return (path.read_text(), stat.S_IMODE(meta.st_mode), meta.st_gid)
+
+
+def replace_options(previous, pairs):
+    if previous is None:
+        raise Failure("missing_configuration")
+    keys = {key.lower() for key in pairs}
+    lines = [line for line in previous[0].splitlines()
+             if not line.split() or line.split()[0].lower() not in keys]
+    return '\n'.join(lines + [key + ' ' + str(value) for key, value in pairs.items()]) + '\n'
+
+
+def config_file(path, content, previous):
+    if content is None:
+        path.unlink(missing_ok=True)
+    else:
+        private_file(path, content, previous[1] if previous else 0o644)
+        if previous:
+            os.chown(path, 0, previous[2])
+
+
+def tune(state, action, manager, systemd):
+    label, *values = TUNING[action]
+    if label not in state["managed"]:
+        raise Failure("manual_only")
+    paths = scanner_files(label, manager, systemd)
+    old = [original(path) for path in paths]
+    if label == "clamav":
+        depth, size, threads, checks = values
+        edits = [replace_options(old[0], {"MaxRecursion": depth, "MaxScanSize": str(size) + "M", "MaxThreads": threads}),
+                 replace_options(old[1], {"Checks": checks})]
+    else:
+        count, dns = values
+        # Preserve distribution settings and refuse to replace local customizations.
+        if old[0] is None or not re.fullmatch(r'bind_socket = "127\.0\.0\.1:11333";\nenabled = true;\ncount = [1-4];\n', old[0][0]):
+            raise Failure("manual_only")
+        if old[1] and not old[1][0].startswith("# solidmailer managed DNS\n"):
+            if dns or "rspamd" in state.get("tuning", {}):
+                raise Failure("manual_only")
+            paths, old = paths[:1], old[:1]
+        edits = [re.sub(r'count = [1-4];', f'count = {count};', old[0][0])]
+        if len(paths) == 2:
+            resolver = ("", "127.0.0.1", "127.0.0.53")[dns]
+            if dns:
+                # Reject an absent local resolver before applying changes.
+                with socket.socket() as sock:
+                    sock.settimeout(3)
+                    sock.connect((resolver, 53))
+            edits.append('# solidmailer managed DNS\ndns { nameserver = ["' + resolver + '"]; }\n' if dns else None)
+    if label == "rspamd" and state.get("rspamd_port", 11333) != 11333:
+        raise Failure("manual_only")
+    wait_healthy(label, 0)
+    try:
+        for path, content, previous in zip(paths, edits, old):
+            config_file(path, content, previous)
+        if label == "rspamd":
+            command("rspamadm", "configtest")
+        restart(label, manager, systemd)
+        wait_healthy(label, 300 if label == "clamav" else 45)
+    except Exception:
+        for path, previous in zip(paths, old):
+            config_file(path, previous[0] if previous else None, previous)
+        try:
+            restart(label, manager, systemd)
+            wait_healthy(label, 300 if label == "clamav" else 45)
+        except Exception as exc:
+            raise Failure("restore_failed") from exc
+        raise Failure("scanner_restored")
+    state.setdefault("tuning", {})[label] = values
+
+
 def pending():
     # Consume names only, through a directory fd. Do not follow links or
     # read any bytes from the service's data directory as root.
@@ -498,7 +603,7 @@ def pending():
     try:
         if os.fstat(folder).st_uid != who:
             raise Failure("unsafe_state")
-        for action in ACTIONS:
+        for action in (*ACTIONS, *TUNING):
             name = ".component-" + action
             try:
                 meta = os.stat(name, dir_fd=folder, follow_symlinks=False)
@@ -516,6 +621,10 @@ def pending():
 
 
 def process(state, action, manager, systemd, now):
+    if action in TUNING:
+        with lock(".update.lock"):
+            tune(state, action, manager, systemd)
+        return
     if action in ("enable", "disable"):
         if action == "enable" and not state["security_supported"]:
             raise Failure("unclassified")
@@ -612,9 +721,10 @@ def main(action, managed):
         try:
             if scheduled and action not in ("disable", "enable", "daily"):
                 requests = state.setdefault("requests", {})
-                if now - requests.get(action, 0) < 900:
+                limit = "tune" if action in TUNING else action
+                if now - requests.get(limit, 0) < 900:
                     raise Failure("rate_limit")
-                requests[action] = now
+                requests[limit] = now
                 save(state)
             process(state, action, manager, systemd, now)
         except Exception as exc:

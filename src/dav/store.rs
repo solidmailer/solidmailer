@@ -230,7 +230,7 @@ impl App {
         );
 
         if path.starts_with("files/") {
-            let av = crate::antivirus::policy(&mut **tx).await?;
+            let av = crate::antivirus::scoped(&mut **tx, Some(owner)).await?;
             if av.webdav {
                 self.av_check(
                     &av,

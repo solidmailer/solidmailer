@@ -66,6 +66,13 @@ pub(super) fn panel_actions() -> Router<HttpState> {
         .route("/admin/traffic/stats", get(stats))
         .route("/admin/tracking", get(tracking))
         .route("/admin/audit", get(audit))
+        .route("/admin/protection/scanners", post(tune))
+        .route("/admin/protection", get(protection))
+        .route("/admin/protection/rules", get(rule).put(rule_set))
+        .route(
+            "/admin/protection/test",
+            post(simulate).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route("/admin/spam", get(spam).put(set_spam))
         .route("/admin/spam/reports", get(reports))
         .route("/admin/quarantine", get(quarantine))
@@ -95,8 +102,12 @@ async fn limit(
     s.app.set_send_limit(&actor.user, input).await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn stats(State(s): State<HttpState>, actor: Actor) -> Result<Json<Value>, ApiError> {
-    Ok(Json(s.app.mail_stats(&actor.user).await?))
+async fn stats(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Query(q): Query<Search>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.scoped_stats(&actor.user, &q.domain).await?))
 }
 async fn tracking(
     State(s): State<HttpState>,
@@ -178,7 +189,11 @@ async fn quarantine(
     actor: Actor,
     Query(input): Query<Search>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
-    Ok(Json(s.app.quarantine(&actor.user, &input.query).await?))
+    Ok(Json(
+        s.app
+            .quarantine_scoped(&actor.user, &input.query, &input.domain)
+            .await?,
+    ))
 }
 #[derive(Deserialize)]
 struct Review {
@@ -536,4 +551,62 @@ async fn certificate_action(
         .certificate_action(&s.app, &actor.user, &name, input)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+use crate::screening::policies::{Change as RuleChange, Target};
+async fn protection(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Query(q): Query<Search>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        s.app.protection_summary(&actor.user, &q.domain).await?,
+    ))
+}
+async fn rule(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Query(q): Query<Target>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(s.app.protection_rule(&actor.user, q).await?))
+}
+async fn rule_set(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(q): Json<RuleChange>,
+) -> Result<StatusCode, ApiError> {
+    s.app.set_protection_rule(&actor.user, q).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sample {
+    target: Target,
+    engine: String,
+    content: String,
+    name: String,
+    mime: String,
+}
+async fn simulate(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(q): Json<Sample>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = STANDARD
+        .decode(q.content)
+        .map_err(|_| CoreError::Invalid("Invalid sample".into()))?;
+    Ok(Json(
+        s.app
+            .try_scanner(&actor.user, &q.engine, &raw, &q.name, &q.mime, q.target)
+            .await?,
+    ))
+}
+
+async fn tune(
+    State(s): State<HttpState>,
+    actor: Actor,
+    Json(q): Json<crate::components::Tuning>,
+) -> Result<StatusCode, ApiError> {
+    s.app.tune_scanner(&actor.user, q).await?;
+    Ok(StatusCode::ACCEPTED)
 }

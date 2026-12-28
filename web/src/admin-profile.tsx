@@ -263,9 +263,6 @@ export function Profile({
             <h2>Domain access</h2>
             <p>{user.managed_domains.join(', ')}</p>
             <p>Your mailbox password also signs you in to the administration panel.</p>
-            <a className="text-button" href="/#settings">
-              Open mailbox settings
-            </a>
           </section>
         )}
         <section className="card">

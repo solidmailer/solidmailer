@@ -9,9 +9,26 @@ See [operations](OPERATIONS.md) for traffic tracking, site certificates,
 the optional admin hostname, alerts, spam quarantine, updates and migration.
 Use [Backups](BACKUPS.md) to create and verify an encrypted snapshot.
 
+## Navigate Admin
+
+Open `/admin/` or the dedicated admin hostname. Use **Ctrl+K** or **⌘K**
+to find a page. Collapse the sidebar on desktop or open the menu on mobile.
+Use **Open Webmail** in your profile menu to open the configured mailbox
+site in another tab. **Settings → Webmail settings** controls the site itself.
+
+Choose a domain in the header to narrow address management, DNS, protection,
+tracking and logs. Select **All domains** to clear the filter. The browser
+remembers the last choice for this administrator. Some records, including
+older logs, may have no domain. Use the unfiltered view to find them.
+Server-wide controls are marked separately. The header does not grant
+access beyond the administrator’s assigned domains.
+
+Use [Protection](PROTECTION.md) for inherited filtering, scanner health,
+test messages, quarantine and managed scanner configuration.
+
 ## Web interfaces
 
-Open **Admin → Server settings → Web interfaces** as a server administrator.
+Open **Admin → Settings → Web interfaces** as a server administrator.
 New servers enable administration on 443 and 8443, enable webmail and leave
 the REST API off. First-run setup stays available until you finish it.
 
@@ -113,7 +130,7 @@ domain → Administrators**. Removing a grant ends delegated panel sessions.
 
 ### Webmail address and browser password
 
-**Admin → Webmail** is available to server administrators. Assign a hostname,
+**Admin → Webmail settings** is available to server administrators. Assign a hostname,
 set or rotate the optional shared browser password, or return to the server
 address. This controls the web client for all domains. Mail clients still
 connect to the server hostname. See [standalone webmail](WEBMAIL.md) for the

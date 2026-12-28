@@ -1,3 +1,4 @@
+import { useDomain } from './admin-shell';
 import { textLabel } from './ui';
 import { useState } from 'react';
 import { api, bytes, date } from './api';
@@ -52,7 +53,11 @@ function health(ok: boolean | null) {
 }
 export function Monitoring({ notify, compact = false }: { notify: Notify; compact?: boolean }) {
   const monitor = usePanel<MonitorData>('monitor', notify, compact ? 30000 : 8000);
-  const stats = usePanel<Stats>('traffic/stats', notify, 30000);
+  const stats = usePanel<Stats>(
+    'traffic/stats?domain=' + encodeURIComponent(useDomain()),
+    notify,
+    30000,
+  );
   const m = monitor.data,
     s = stats.data;
   if (!m || !s) return <Pending error={monitor.error || stats.error} />;
@@ -309,12 +314,15 @@ interface EventRow {
   detail: string;
 }
 export function History({ notify, audit = false }: { notify: Notify; audit?: boolean }) {
+  const domain = useDomain();
   const [query, apply] = useState('');
   const [before, paginate] = useState<number[]>([]);
   const [trace, inspect] = useState('');
   const panel = usePanel<EventRow[]>(
     (audit ? 'audit' : 'tracking') +
-      '?' +
+      '?domain=' +
+      encodeURIComponent(domain) +
+      '&' +
       (trace ? 'trace=' + trace : query) +
       (before.length ? '&before=' + before.at(-1) : ''),
     notify,

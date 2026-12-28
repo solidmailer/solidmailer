@@ -160,6 +160,20 @@ impl FromRequestParts<HttpState> for Actor {
             } else {
                 ""
             };
+        if (matches!(path, "/jmap/events" | "/api/mail/device/apple.mobileconfig")
+            || path.starts_with("/jmap/download/"))
+            && let Some(value) = parts
+                .uri
+                .query()
+                .unwrap_or("")
+                .split('&')
+                .find_map(|s| s.strip_prefix("profile="))
+        {
+            parts.headers.insert(
+                "x-solidmailer-profile",
+                HeaderValue::from_str(value).map_err(|_| CoreError::Unauthorized)?,
+            );
+        }
         let actor = authenticate_protocol(state, &parts.headers, peer, protocol).await?;
         if actor.app_password && path.starts_with("/api/") {
             return Err(CoreError::Forbidden.into());
@@ -232,11 +246,29 @@ async fn authenticate_protocol(
         }
         return Err(CoreError::Unauthorized.into());
     }
-    let token = cookie_token(headers).ok_or(CoreError::Unauthorized)?;
+    let selected = headers
+        .get("x-solidmailer-profile")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or(CoreError::Unauthorized)
+        })
+        .transpose()?;
+    let token = selected
+        .and_then(|id| {
+            mail_security::saved(headers)
+                .into_iter()
+                .find(|(owner, _)| *owner == id)
+                .map(|(_, token)| token)
+        })
+        .or_else(|| cookie_token(headers))
+        .ok_or(CoreError::Unauthorized)?;
     let user = state
         .app
         .session(&token)
         .await?
+        .filter(|u| selected.is_none_or(|id| id == u.id))
         .ok_or(CoreError::Unauthorized)?;
     Ok(Actor {
         user,
@@ -474,7 +506,10 @@ async fn request_budget(State(state): State<HttpState>, request: Request, next: 
     let path = request.uri().path();
     let maximum = if v1::matches_path(path) {
         v1::body_limit(path, &state.app)
-    } else if path == "/api/admin/diagnostics/analyze" {
+    } else if matches!(
+        path,
+        "/api/admin/diagnostics/analyze" | "/api/admin/protection/test"
+    ) {
         3 * 1024 * 1024
     } else if path.starts_with("/api/admin/api-access")
         || path.starts_with("/api/admin/integrations/")
@@ -625,7 +660,7 @@ async fn health(State(state): State<HttpState>) -> Result<StatusCode, ApiError> 
 async fn status(State(state): State<HttpState>) -> Result<Json<Value>, ApiError> {
     let settings = state.app.settings().await?;
     Ok(Json(
-        json!({"configured":settings.configured,"hostname":settings.hostname,"webmail_hostname":settings.webmail_hostname,"webmail_enabled":settings.webmail_enabled,"version":crate::VERSION,"source":crate::SOURCE_URL}),
+        json!({"configured":settings.configured,"hostname":settings.hostname,"webmail_hostname":settings.webmail_hostname,"webmail_url":state.app.config.webmail_url(if settings.webmail_hostname.is_empty(){&settings.hostname}else{&settings.webmail_hostname}),"webmail_enabled":settings.webmail_enabled,"version":crate::VERSION,"source":crate::SOURCE_URL}),
     ))
 }
 
@@ -906,6 +941,7 @@ async fn remove_alias(
 }
 #[derive(Deserialize)]
 struct QueueView {
+    domain: Option<String>,
     view: Option<String>,
     offset: Option<u32>,
 }
@@ -925,8 +961,9 @@ async fn queue(
     Ok(Json(json!(
         state
             .app
-            .queue_page(
+            .queue_scoped(
                 &actor.user,
+                page.domain.as_deref().unwrap_or_default(),
                 page.view.as_deref().unwrap_or("all"),
                 page.offset.unwrap_or_default()
             )

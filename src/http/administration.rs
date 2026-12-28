@@ -70,6 +70,7 @@ pub(super) async fn apply_cloudflare(
 }
 #[derive(Deserialize)]
 pub(super) struct LogQuery {
+    domain: Option<String>,
     category: Option<String>,
     before: Option<i64>,
 }
@@ -80,7 +81,12 @@ pub(super) async fn logs(
 ) -> Result<Json<Vec<logging::Entry>>, ApiError> {
     Ok(Json(
         s.app
-            .logs(&actor.user, input.category.as_deref(), input.before)
+            .logs_scoped(
+                &actor.user,
+                input.category.as_deref(),
+                input.before,
+                input.domain.as_deref().unwrap_or_default(),
+            )
             .await?,
     ))
 }

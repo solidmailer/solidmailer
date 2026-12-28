@@ -65,7 +65,7 @@ configuration and signatures to trusted system accounts.
 ## Daily checks
 
 [System → Updates](UPDATES.md) shows engine packages and local refresh times.
-Open **Admin → Security → Antivirus**. Check the loaded signature version and
+Open **Admin → Protection → ClamAV**. Check the loaded signature version and
 approximate age. The test scans the harmless EICAR test string directly in
 memory and expects a detection. It never mails the sample. FreshClam checks
 automatically. On installer-managed hosts **Check for updates** requests an
@@ -74,10 +74,13 @@ requests each minute. OpenRC uses the periodic scheduler. A request does not
 guarantee a new database. Check the loaded version after the daemon reloads.
 
 Service alerts cover an unavailable scanner, signature age of at least
-72 hours and recent policy detections. Review alert destinations in monitoring.
+72 hours by default and recent policy detections. Review alert destinations in monitoring.
 The panel shows the last 50 events and counts over the retained events in
 the last 24 hours. Cleanup keeps up to 10,000 events for up to 30 days.
-Only time, source, outcome, reason and a reference are logged here.
+Events store time, source, outcome, reason and a reference. When matching
+mail tracking data is available, the panel also shows affected addresses.
+See [Protection](PROTECTION.md) for per-domain and mailbox restrictions,
+sample tests, resource limits and managed FreshClam settings.
 
 | Control | Default behavior on a fresh install |
 | --- | --- |

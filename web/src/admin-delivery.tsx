@@ -1,3 +1,5 @@
+import { useDomain } from './admin-shell';
+import { Managed, Presets, TestScanner, Entries, lines } from './protection';
 import { Protection } from './admin-safety';
 import { useState } from 'react';
 import { api, date } from './api';
@@ -20,6 +22,10 @@ import { DomainDnsCheck } from './admin-domain-check';
 import type { Domain } from './admin-domains';
 import { Reputation } from './admin-monitor';
 interface Screening extends Lists {
+  lock_scores: boolean;
+  disabled_groups: string[];
+  trusted_ips: string[];
+  denied_ips: string[];
   rspamd: boolean;
   rspamd_port: number;
   dmarc: string;
@@ -37,12 +43,19 @@ export function Spam({ notify }: { notify: Notify }) {
   if (!data) return <Pending error={panel.error} />;
   return (
     <>
-      <Title>Spam protection</Title>
+      <Title action={<a href="#admin/rules">Domain and mailbox policies</a>}>Rspamd</Title>
+      <section className="card">
+        <a href="#admin/protection">Scanner health and activity</a>
+      </section>
       <Protection notify={notify} />
       <section className="card">
         <ActionForm
           action={async (f) => {
             await api(root + 'spam', 'PUT', {
+              lock_scores: f.has('lock'),
+              trusted_ips: lines(f, 'trusted_ips'),
+              denied_ips: lines(f, 'denied_ips'),
+              disabled_groups: ['bayes', 'fuzzy', 'rbl', 'surbl'].filter((g) => !f.has(g)),
               dmarc: text(f, 'dmarc'),
               rspamd: f.has('rspamd'),
               defer_on_error: f.has('defer'),
@@ -95,7 +108,22 @@ export function Spam({ notify }: { notify: Notify }) {
                 max={90}
               />
             </div>
+            <Presets />
+            <small>Junk / quarantine / reject. Explicit engine rejections take priority.</small>
             <ListFields data={data} />
+            <Check
+              name="lock"
+              label="Lock spam thresholds for all recipients"
+              on={data.lock_scores}
+            />
+            <div className="pair">
+              <Entries
+                name="trusted_ips"
+                label="Trust IPs for spam scores"
+                values={data.trusted_ips}
+              />
+              <Entries name="denied_ips" label="Block IPs" values={data.denied_ips} />
+            </div>
             <div className="pair">
               <NumberField
                 name="hold"
@@ -111,8 +139,28 @@ export function Spam({ notify }: { notify: Notify }) {
               />
             </div>
           </details>
+          <details>
+            <summary>Rspamd groups</summary>
+            <p className="hint">
+              Use the enabled groups available in your local Rspamd installation.
+            </p>
+            {['bayes', 'fuzzy', 'rbl', 'surbl'].map((g, i) => (
+              <Check
+                key={g}
+                name={g}
+                label={
+                  ['Bayesian classification', 'Fuzzy matching', 'DNS reputation', 'URL reputation'][
+                    i
+                  ]
+                }
+                on={!data.disabled_groups?.includes(g)}
+              />
+            ))}
+          </details>
         </ActionForm>
       </section>
+      <Managed engine="rspamd" notify={notify} />
+      <TestScanner engine="rspamd" target={{ domain: '' }} />
       <section className="card">
         <h2>Mailbox feedback</h2>
         {reports.data ? (
@@ -135,7 +183,10 @@ interface Held {
 }
 export function Quarantine({ notify }: { notify: Notify }) {
   const [query, apply] = useState('');
-  const panel = usePanel<Held[]>('quarantine?query=' + encodeURIComponent(query), notify);
+  const panel = usePanel<Held[]>(
+    'quarantine?domain=' + encodeURIComponent(useDomain()) + '&query=' + encodeURIComponent(query),
+    notify,
+  );
   function review(r: Held, release: boolean) {
     if (
       !confirm(
@@ -428,9 +479,12 @@ function DomainPolicy({
 }
 export function Deliverability({ notify }: { notify: Notify }) {
   const transport = usePanel<Transport>('transport', notify);
-  const stats = usePanel<{ destinations: Row[] }>('traffic/stats', notify);
+  const stats = usePanel<{ destinations: Row[] }>(
+    'traffic/stats?domain=' + encodeURIComponent(useDomain()),
+    notify,
+  );
   const domains = useLoad(() => api<Domain[]>(root + 'domains'), []);
-  const [name, pick] = useState('');
+  const [name, pick] = useState(useDomain());
   const domain = name || domains.data?.[0]?.name;
   const t = transport.data;
   if (!t || !domains.data) return <Pending error={transport.error || domains.error} />;

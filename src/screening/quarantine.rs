@@ -43,6 +43,14 @@ impl App {
     }
 
     pub async fn quarantine(&self, actor: &User, query: &str) -> Result<Vec<Value>> {
+        self.quarantine_scoped(actor, query, "").await
+    }
+    pub(crate) async fn quarantine_scoped(
+        &self,
+        actor: &User,
+        query: &str,
+        domain: &str,
+    ) -> Result<Vec<Value>> {
         self.require_admin(actor).await?;
         ensure!(
             query.len() <= 512 && !query.contains('\0'),
@@ -50,8 +58,8 @@ impl App {
         );
         Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',id,'created_at',created_at,'recipients',recipients,'sender',sender,
             'subject',subject,'message_id',message_ref,'size',size,'score',score,'reason',reason,'antivirus_hold',antivirus_hold)
-            FROM quarantine WHERE $1='' OR strpos(lower(concat_ws(' ',sender,array_to_string(recipients,' '),subject,message_ref,id)),lower($1))>0
-            ORDER BY created_at DESC LIMIT 200").bind(query.trim()).fetch_all(&self.pool).await?)
+            FROM quarantine WHERE ($2='' OR EXISTS(SELECT FROM unnest(recipients) r WHERE lower(split_part(r,'@',2))=$2)) AND ($1='' OR strpos(lower(concat_ws(' ',sender,array_to_string(recipients,' '),subject,message_ref,id)),lower($1))>0)
+            ORDER BY created_at DESC LIMIT 200").bind(query.trim()).bind(domain).fetch_all(&self.pool).await?)
     }
 
     pub async fn review_spam(&self, actor: &User, id: Uuid, release: bool) -> Result<()> {
@@ -68,17 +76,38 @@ impl App {
         let mut notices = Vec::new();
         if release {
             let raw: Vec<u8> = row.get("raw");
-            let av = crate::antivirus::policy(&mut *tx).await?;
-            if av.inbound || row.get::<bool, _>("antivirus_hold") {
-                self.av_check(&av, crate::antivirus::Source::Review, Some(id), &raw, None)
-                    .await?;
-            }
+            let mut av = crate::antivirus::policy(&mut *tx).await?;
             let parsed = mail::metadata(&raw).map_err(invalid)?;
             let mut plan = delivery_store::resolve(&mut tx, &recipients, false, &from).await?;
             ensure!(
                 json!(plan.local) == row.get::<Value, _>("routing"),
                 invalid("Recipient ownership changed")
             );
+            let mut policy: Settings = sqlx::query_as("SELECT * FROM screening")
+                .fetch_one(&mut *tx)
+                .await?;
+            policy.antivirus |= row.get::<bool, _>("antivirus_hold");
+            if policy.antivirus {
+                let checks = policies::Policies::read(
+                    &mut tx,
+                    &plan.local.keys().copied().collect::<Vec<_>>(),
+                    &recipients,
+                    &policy,
+                    &raw,
+                )
+                .await?;
+                for (owner, addresses) in &plan.local {
+                    let p = checks.effective(*owner, addresses)?;
+                    av.encrypted |= p.av.encrypted;
+                    av.macros |= p.av.macros;
+                    ensure!(
+                        checks.file_reason(&p, &raw).is_none(),
+                        invalid("Recipient attachment policy still blocks this message")
+                    );
+                }
+                self.av_check(&av, crate::antivirus::Source::Review, Some(id), &raw, None)
+                    .await?;
+            }
             plan.trace = id;
             plan.release_locally();
             delivery_store::lock(&mut tx, &[&plan], None).await?;

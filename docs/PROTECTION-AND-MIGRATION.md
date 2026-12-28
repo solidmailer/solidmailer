@@ -9,7 +9,7 @@ settings. Neither scanner requires a public port.
 
 ## Protect outgoing mail
 
-Open **Spam → Outbound protection → Sending limits and learning**. Review the
+Open **Protection → Rspamd → Outbound protection → Sending limits and learning**. Review the
 defaults before sending newsletters or moving a high-volume account.
 
 | Signal | Default action |
@@ -32,7 +32,7 @@ are on. A temporary scanner failure delays delivery for two minutes before
 retry. The incoming score policy is separate. Enable delivery notifications
 under **Notifications** and check the configured destination.
 
-1. Open **Spam** and review the paused mailbox, reason and pending count.
+1. Open **Protection → Rspamd** and review the paused mailbox, reason and pending count.
 2. Inspect **Queue** and **Tracking**. If the account may be compromised,
    reset the password, revoke access and review forwarding rules.
 3. Choose **Release** to approve flagged items and resume sending, or
@@ -68,7 +68,7 @@ personal feedback separate from shared Rspamd training.
 In the webmail message menu, select **Why was this filed here?** to see
 the recorded spam decision and score for a newly screened message.
 Later moves and filters can change the folder. Review counts and clear an
-account’s history under **Spam** or with
+account’s history under **Protection → Rspamd** or with
 `sudo solidmailer guard --reset-learning alex@example.org`.
 Turning off learning stops new votes and their use. It retains existing
 samples until reset or expiry.

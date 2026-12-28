@@ -147,12 +147,22 @@ impl App {
             output: 256,
         };
         let client = provider::connect(route).await?;
-        let charge = usage::Charge::reserve(self, revision, None, task, route, &prompt).await?;
+        let charge =
+            usage::Charge::reserve(self, revision, None, task, route, &prompt, false).await?;
         let response = provider::call(&client, route, &key, &prompt).await?;
         charge.settle(self, route, response.usage, true).await
     }
 
     pub(crate) async fn ai_run(&self, owner: Uuid, id: Uuid, action: Action) -> Result<Value> {
+        self.run_inference(owner, id, action, false).await
+    }
+    async fn run_inference(
+        &self,
+        owner: Uuid,
+        id: Uuid,
+        action: Action,
+        automatic: bool,
+    ) -> Result<Value> {
         let _slot = self
             .ai_slots
             .try_acquire()
@@ -175,6 +185,7 @@ impl App {
             action.task,
             route,
             &input.prompt,
+            automatic,
         )
         .await?;
         let response = provider::call(&client, route, &key, &input.prompt).await?;
@@ -232,7 +243,7 @@ impl App {
                 notes: String::new(),
                 language: String::new(),
             };
-            let result = self.ai_run(owner, id, action).await;
+            let result = self.run_inference(owner, id, action, true).await;
             sqlx::query("UPDATE junk_verdicts SET ai_running=NULL WHERE message=$1")
                 .bind(id)
                 .execute(&self.pool)

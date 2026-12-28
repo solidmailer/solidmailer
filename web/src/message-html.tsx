@@ -1,3 +1,4 @@
+import { profileHeader } from './api';
 import DOMPurify from 'dompurify';
 import { useEffect, useMemo, useState } from 'react';
 import type { Email, Part } from './api';
@@ -39,7 +40,12 @@ export function MessageHtml({
         try {
           const response = await fetch(
             download(owner, part.blobId, part.name || 'image', part.type),
-            { signal: controller.signal, credentials: 'same-origin', redirect: 'error' },
+            {
+              headers: profileHeader(),
+              signal: controller.signal,
+              credentials: 'same-origin',
+              redirect: 'error',
+            },
           );
           if (!response.ok) continue;
           const data = await response.blob();

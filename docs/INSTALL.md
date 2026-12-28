@@ -21,13 +21,13 @@ For a fresh installation, download `install_solidmailer.sh`. Update any
 automated installation scripts to use this filename starting with v0.2.3.
 
 ```sh
-curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.2/install_solidmailer.sh
-sudo sh install_solidmailer.sh --version 0.3.2
+curl -fLO https://github.com/solidmailer/solidmailer/releases/download/v0.3.3/install_solidmailer.sh
+sudo sh install_solidmailer.sh --version 0.3.3
 ```
 
 Fresh installations include **ClamAV and Rspamd** by default. FreshClam
 downloads verified signatures and checks for updates automatically. Allow
-several minutes on first start. Open **Security → Antivirus** after setup
+several minutes on first start. Open **Protection → ClamAV** after setup
 and run **Test scanner**. See [antivirus settings](ANTIVIRUS.md) for existing
 installations, quarantine and scan limits.
 
@@ -105,7 +105,7 @@ Open `https://YOUR_VPS_IP:8443/admin/` for administration. A certificate for
 the server hostname causes a name warning when accessed by IP. Use
 `https://mx.infrastructure.net:8443/admin/` with the matching hostname for a
 trusted connection. Webmail uses a separate mailbox sign-in. If you choose a
-dedicated name, the server root redirects there. Use **Admin → Webmail** to
+dedicated name, the server root redirects there. Use **Admin → Webmail settings** to
 change the hostname or the optional shared browser password. See the
 [standalone webmail guide](WEBMAIL.md) for DNS, certificates and CLI commands.
 
@@ -143,7 +143,7 @@ identifies that user's calendar, address book and file collections.
 The `management_https_bind` setting defaults to `"0.0.0.0:8443"`. It uses
 the administration application with the same authentication as port 443.
 To restrict administration to the dedicated listener while retaining other
-HTTPS services on 443, choose **Server settings → Web interfaces → Management port only**.
+HTTPS services on 443, choose **Settings → Web interfaces → Management port only**.
 [Panel recovery](ADMINISTRATION.md#check-or-recover-panel-access) uses this separate listener.
 Set `management_https_bind` to another socket address or `false` in
 `/etc/solidmailer/config.toml` to configure the listener, then restart the

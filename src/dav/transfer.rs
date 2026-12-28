@@ -99,7 +99,7 @@ impl App {
         let source_size:i64=sqlx::query_scalar("SELECT COALESCE(sum(octet_length(content)),0)::bigint FROM dav_nodes WHERE owner_id=$1 AND (path=$2 OR ($4 AND left(path,length($3))=$3))").bind(owner).bind(&source).bind(&source_prefix).bind(deep||moving).fetch_one(&mut *tx).await?;
         // A rename can change the attachment policy even for unchanged bytes.
         if !collection && target.starts_with("files/") {
-            let av = crate::antivirus::policy(&mut *tx).await?;
+            let av = crate::antivirus::scoped(&mut *tx, Some(owner)).await?;
             if av.webdav {
                 let content: Vec<u8> = sqlx::query_scalar(
                     "SELECT content FROM dav_nodes WHERE owner_id=$1 AND path=$2",

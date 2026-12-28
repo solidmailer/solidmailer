@@ -13,13 +13,13 @@ export async function serverTools(page, artifacts) {
     ['Migrations', 'Migrations'],
     ['Diagnostics', 'Diagnostics'],
     ['Tracking', 'Message tracking'],
-    ['Spam', 'Authentication'],
+    ['Rspamd', 'Authentication'],
     ['Deliverability', 'External delivery test'],
     ['Certificates', 'Renewal history'],
     ['Audit history', 'Audit history'],
     ['Quarantine', 'Quarantine'],
     ['Notifications', 'Notifications'],
-    ['Webmail', 'Additional webmail sites'],
+    ['Webmail settings', 'Additional webmail sites'],
     ['Mailing lists', 'Mailing lists'],
     ['Server settings', 'Sending limits'],
   ]) {
@@ -34,7 +34,7 @@ export async function serverTools(page, artifacts) {
       await button(page, 'Save client access').click();
       await expect(page.getByText('Client access saved.')).toBeVisible();
     }
-    if (section === 'Spam') {
+    if (section === 'Rspamd') {
       await expect(page.getByRole('heading', { name: 'Outbound protection' })).toBeVisible();
       await page.getByText('Sending limits and learning', { exact: true }).click();
       await expect(field(page, 'Recipients per minute')).toHaveValue('60');
@@ -89,7 +89,7 @@ export async function serverTools(page, artifacts) {
   await field(page, 'Daily').fill('800');
   await button(page, 'Save limit').click();
   await expect(page.getByRole('cell', { name: 'example.test', exact: true })).toBeVisible();
-  await link(nav, 'Webmail').click();
+  await link(nav, 'Webmail settings').click();
   await button(page, 'Add hostname').click();
   const dlg = page.getByRole('dialog');
   await field(dlg, 'Webmail hostname').fill('team.example.test');
@@ -235,10 +235,27 @@ export async function personalTools(page, fixture, artifacts) {
   await button(dlg, 'Sign in').click();
   assert.equal((await signedIn).status(), 200);
   await expect(page.locator('.account-label')).toHaveText('Bob Browser');
-  await expect(peer.locator('.account-label')).toHaveText('Bob Browser');
+  await peer.reload();
+  await expect(peer.locator('.account-label')).toHaveText('Browser Administrator');
+  await button(peer, 'Switch mailbox').click();
+  await peer
+    .getByRole('dialog')
+    .getByRole('button', { name: /All inboxes/ })
+    .click();
+  await expect(peer.getByRole('heading', { name: 'All inboxes' })).toBeVisible();
+  await expect(peer.getByRole('button', { name: /Unified inbox probe/ }).first()).toBeVisible();
+  await button(peer, 'Switch mailbox').click();
+  await peer
+    .getByRole('dialog')
+    .getByRole('button', { name: /^admin@example.test/ })
+    .click();
   await peer.close();
   await link(page, 'Account settings').click();
   await button(page, 'admin@example.test').click();
   await expect(page.locator('.account-label')).toHaveText('Browser Administrator');
+  const reopened = await page.context().newPage();
+  await reopened.goto(new URL('/#mail', page.url()).href);
+  await expect(reopened.locator('.account-label')).toHaveText('Browser Administrator');
+  await reopened.close();
   await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
 }

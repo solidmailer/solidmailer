@@ -8,7 +8,8 @@ import { Updates } from './admin-updates';
 import { Backups, Certificates, Hosts, Migrations } from './admin-system';
 import { Title } from './admin-tools';
 import { Antivirus } from './admin-antivirus';
-import { Fragment } from 'react';
+import { Shell, useDomain } from './admin-shell';
+import { Dashboard, Policies } from './protection';
 import { useEffect, useState } from 'react';
 import { api, bytes, date } from './api';
 import { ActionForm, Empty, Field, Icon, Loading, Notice, text, useLoad } from './ui';
@@ -68,41 +69,49 @@ interface QueueItem {
   created_at: string;
 }
 const navigation = [
-  ['overview', 'grid', textLabel('Overview'), ''],
-  ['notifications', 'inbox', textLabel('Notifications'), ''],
+  ['overview', 'grid', textLabel('Overview'), textLabel('Overview')],
+  ['notifications', 'inbox', textLabel('Notifications'), textLabel('Overview')],
   ['domains', 'globe', textLabel('Domains'), textLabel('Mail management')],
   ['users', 'users', textLabel('Mailboxes'), textLabel('Mail management')],
-  ['teams', 'users', textLabel('Shared mailboxes'), textLabel('Mail management')],
-  ['recovery', 'archive', textLabel('Recovery'), textLabel('Mail management')],
   ['aliases', 'link', textLabel('Aliases'), textLabel('Mail management')],
   ['forwarders', 'send', textLabel('Forwarders'), textLabel('Mail management')],
   ['lists', 'users', textLabel('Mailing lists'), textLabel('Mail management')],
+  ['teams', 'users', textLabel('Shared mailboxes'), textLabel('Mail management')],
+  ['recovery', 'archive', textLabel('Recovery'), textLabel('Mail management')],
+  ['protection', 'shield', textLabel('Protection overview'), textLabel('Protection')],
+  ['rules', 'settings', textLabel('Policies'), textLabel('Protection')],
+  ['spam', 'shield', textLabel('Rspamd'), textLabel('Protection')],
+  ['antivirus', 'shield', textLabel('ClamAV'), textLabel('Protection')],
+  ['ai', 'shield', textLabel('AI protection'), textLabel('Protection')],
+  ['quarantine', 'lock', textLabel('Quarantine'), textLabel('Protection')],
+  ['queue', 'send', textLabel('Queue'), textLabel('Delivery')],
   ['routing', 'send', textLabel('Routing'), textLabel('Delivery')],
   ['tracking', 'search', textLabel('Tracking'), textLabel('Delivery')],
-  ['queue', 'send', textLabel('Queue'), textLabel('Delivery')],
   ['diagnostics', 'search', textLabel('Diagnostics'), textLabel('Delivery')],
   ['deliverability', 'check', textLabel('Deliverability'), textLabel('Delivery')],
-  ['spam', 'shield', textLabel('Spam'), textLabel('Security')],
-  ['antivirus', 'shield', textLabel('Antivirus'), textLabel('Security')],
-  ['quarantine', 'lock', textLabel('Quarantine'), textLabel('Security')],
   ['security', 'shield', textLabel('Authentication'), textLabel('Security')],
-  ['certificates', 'lock', textLabel('Certificates'), textLabel('Security')],
   ['administrators', 'users', textLabel('Server admins'), textLabel('Security')],
-  ['webmail', 'mail', textLabel('Webmail'), textLabel('Services')],
-  ['protocols', 'link', textLabel('Protocols'), textLabel('Services')],
-  ['api', 'link', textLabel('API'), textLabel('Services')],
-  ['integrations', 'globe', textLabel('Integrations'), textLabel('Services')],
+  ['certificates', 'lock', textLabel('Certificates'), textLabel('Security')],
+  ['integrations', 'globe', textLabel('Integrations'), textLabel('Integrations')],
+  ['cloudflare', 'globe', textLabel('Cloudflare'), textLabel('Integrations')],
+  ['providers', 'grid', textLabel('AI providers'), textLabel('Integrations')],
+  ['api', 'link', textLabel('API'), textLabel('Integrations')],
   ['monitor', 'grid', textLabel('Monitoring'), textLabel('System')],
-  ['backups', 'archive', textLabel('Backups'), textLabel('System')],
-  ['migrations', 'arrow', textLabel('Migrations'), textLabel('System')],
   ['logs', 'archive', textLabel('Logs'), textLabel('System')],
   ['audit', 'search', textLabel('Audit history'), textLabel('System')],
+  ['backups', 'archive', textLabel('Backups'), textLabel('System')],
+  ['migrations', 'arrow', textLabel('Migrations'), textLabel('System')],
   ['updates', 'refresh', textLabel('Updates'), textLabel('System')],
-  ['settings', 'settings', textLabel('Server settings'), textLabel('System')],
-  ['profile', 'users', textLabel('My profile'), textLabel('Account')],
+  ['settings', 'settings', textLabel('Server settings'), textLabel('Settings')],
+  ['protocols', 'link', textLabel('Protocols'), textLabel('Settings')],
+  ['webmail', 'mail', textLabel('Webmail settings'), textLabel('Settings')],
+  ['interfaces', 'grid', textLabel('Web interfaces'), textLabel('Settings')],
+  ['profile', 'users', textLabel('My profile'), textLabel('Settings')],
 ];
 export function Admin({
   route,
+  url,
+  signout,
   user,
   updated,
   server,
@@ -110,6 +119,8 @@ export function Admin({
   notify,
 }: {
   route: string;
+  url: string;
+  signout: () => void;
   user: User;
   updated: (value: User) => void;
   server: boolean;
@@ -120,7 +131,7 @@ export function Admin({
   const visible = server
     ? navigation
     : navigation.filter(([id]) =>
-        ['domains', 'users', 'aliases', 'forwarders', 'lists', 'profile'].includes(id),
+        ['domains', 'users', 'aliases', 'forwarders', 'lists', 'profile', 'rules'].includes(id),
       );
   const section = visible.some(([id]) => id === rawSection)
     ? rawSection
@@ -139,142 +150,142 @@ export function Admin({
     return () => clearInterval(timer);
   }, [section]);
   return (
-    <section className="section-layout">
-      <aside className="section-nav">
-        <span className="eyebrow">{server ? 'YOUR SERVER' : 'YOUR DOMAINS'}</span>
-        <h2>Administration</h2>
-        <nav aria-label="Administration">
-          {visible.map(([id, icon, name, group], index) => (
-            <Fragment key={id}>
-              {group && visible[index - 1]?.[3] !== group && (
-                <span className="nav-heading">{group}</span>
-              )}
-              <a key={id} href={`#admin/${id}`} className={section === id ? 'active' : ''}>
-                <Icon name={icon} size={18} />
-                {name}
+    <Shell
+      visible={visible}
+      section={section}
+      route={route}
+      user={user}
+      server={server}
+      url={url}
+      signout={signout}
+    >
+      {data.error && <Notice error>{data.error}</Notice>}
+      {section === 'protection' ? (
+        <Dashboard notify={notify} />
+      ) : section === 'rules' ? (
+        <Policies user={user} server={server} notify={notify} />
+      ) : section === 'providers' || section === 'ai' ? (
+        <AdminAI notify={notify} />
+      ) : section === 'cloudflare' ? (
+        <CloudflareConnection notify={notify} />
+      ) : section === 'interfaces' ? (
+        <WebInterfaces notify={notify} />
+      ) : section === 'routing' ? (
+        <OutboundRules notify={notify} />
+      ) : section === 'recovery' ? (
+        <Recovery notify={notify} />
+      ) : section === 'teams' ? (
+        <Teams admin notify={notify} />
+      ) : section === 'notifications' ? (
+        <Notifications notify={notify} />
+      ) : section === 'tracking' || section === 'audit' ? (
+        <History key={section} audit={section === 'audit'} notify={notify} />
+      ) : section === 'diagnostics' ? (
+        <Diagnostics notify={notify} />
+      ) : section === 'deliverability' ? (
+        <Deliverability notify={notify} />
+      ) : section === 'spam' ? (
+        <Spam notify={notify} />
+      ) : section === 'antivirus' ? (
+        <Antivirus notify={notify} />
+      ) : section === 'quarantine' ? (
+        <Quarantine notify={notify} />
+      ) : section === 'certificates' ? (
+        <Certificates notify={notify} />
+      ) : section === 'monitor' ? (
+        <Monitoring notify={notify} />
+      ) : section === 'backups' ? (
+        <Backups notify={notify} />
+      ) : section === 'migrations' ? (
+        <Migrations notify={notify} />
+      ) : section === 'settings' ? (
+        <>
+          <Title>Server settings</Title>
+          <WebInterfaces notify={notify} />
+          <Routing notify={notify} />
+          <TrafficConfig notify={notify} />
+          <a href="#admin/security">Server identity &amp; TLS</a>
+        </>
+      ) : section === 'api' ? (
+        <AdminApi notify={notify} />
+      ) : section === 'integrations' && domain === 'ai' ? (
+        <AdminAI notify={notify} />
+      ) : section === 'integrations' ? (
+        <>
+          <Title>Integrations</Title>
+          <section className="card">
+            <div className="card-heading">
+              <h2>AI</h2>
+              <a className="button secondary" href="#admin/integrations/ai">
+                Configure AI
               </a>
-            </Fragment>
-          ))}
-        </nav>
-      </aside>
-      <div className="section-content" key={section}>
-        {data.error && <Notice error>{data.error}</Notice>}
-        {section === 'routing' ? (
-          <OutboundRules notify={notify} />
-        ) : section === 'recovery' ? (
-          <Recovery notify={notify} />
-        ) : section === 'teams' ? (
-          <Teams admin notify={notify} />
-        ) : section === 'notifications' ? (
-          <Notifications notify={notify} />
-        ) : section === 'tracking' || section === 'audit' ? (
-          <History key={section} audit={section === 'audit'} notify={notify} />
-        ) : section === 'diagnostics' ? (
-          <Diagnostics notify={notify} />
-        ) : section === 'deliverability' ? (
-          <Deliverability notify={notify} />
-        ) : section === 'spam' ? (
-          <Spam notify={notify} />
-        ) : section === 'antivirus' ? (
-          <Antivirus notify={notify} />
-        ) : section === 'quarantine' ? (
-          <Quarantine notify={notify} />
-        ) : section === 'certificates' ? (
-          <Certificates notify={notify} />
-        ) : section === 'monitor' ? (
-          <Monitoring notify={notify} />
-        ) : section === 'backups' ? (
-          <Backups notify={notify} />
-        ) : section === 'migrations' ? (
-          <Migrations notify={notify} />
-        ) : section === 'settings' ? (
+            </div>
+            <p>Phishing checks, summaries, translations and reply drafts</p>
+          </section>
+          <CloudflareConnection notify={notify} />
+          <a href="#admin/notifications">External notifications &amp; monitoring</a>
+        </>
+      ) : section === 'profile' ? (
+        <Profile user={user} updated={updated} notify={notify} />
+      ) : section === 'administrators' ? (
+        <Administrators user={user} notify={notify} />
+      ) : section === 'domains' && !domain ? (
+        <AdminDomains
+          server={server}
+          hostname={data.data?.settings.hostname || hostname}
+          notify={notify}
+        />
+      ) : ['domains', 'aliases', 'forwarders', 'lists', 'users'].includes(section) ? (
+        <AdminDirectory
+          key={route}
+          server={server}
+          domainName={section === 'domains' ? domain : undefined}
+          section={section === 'domains' ? tab || 'users' : section}
+          notify={notify}
+        />
+      ) : section === 'queue' ? (
+        <Queue key={route} notify={notify} review={domain === 'review'} />
+      ) : section === 'logs' ? (
+        <AdminLogs notify={notify} />
+      ) : section === 'protocols' ? (
+        <AdminProtocols />
+      ) : section === 'webmail' ? (
+        data.data && (
           <>
-            <Title>Server settings</Title>
-            <WebInterfaces notify={notify} />
-            <Routing notify={notify} />
-            <TrafficConfig notify={notify} />
-            <a href="#admin/security">Server identity &amp; TLS</a>
-          </>
-        ) : section === 'api' ? (
-          <AdminApi notify={notify} />
-        ) : section === 'integrations' && domain === 'ai' ? (
-          <AdminAI notify={notify} />
-        ) : section === 'integrations' ? (
-          <>
-            <Title>Integrations</Title>
-            <section className="card">
-              <div className="card-heading">
-                <h2>AI</h2>
-                <a className="button secondary" href="#admin/integrations/ai">
-                  Configure AI
-                </a>
-              </div>
-              <p>Phishing checks, summaries, translations and reply drafts</p>
-            </section>
-            <CloudflareConnection notify={notify} />
-            <a href="#admin/notifications">External notifications &amp; monitoring</a>
-          </>
-        ) : section === 'profile' ? (
-          <Profile user={user} updated={updated} notify={notify} />
-        ) : section === 'administrators' ? (
-          <Administrators user={user} notify={notify} />
-        ) : section === 'domains' && !domain ? (
-          <AdminDomains
-            server={server}
-            hostname={data.data?.settings.hostname || hostname}
-            notify={notify}
-          />
-        ) : ['domains', 'aliases', 'forwarders', 'lists', 'users'].includes(section) ? (
-          <AdminDirectory
-            key={route}
-            server={server}
-            domainName={section === 'domains' ? domain : undefined}
-            section={section === 'domains' ? tab || 'users' : section}
-            notify={notify}
-          />
-        ) : section === 'queue' ? (
-          <Queue key={route} notify={notify} review={domain === 'review'} />
-        ) : section === 'logs' ? (
-          <AdminLogs notify={notify} />
-        ) : section === 'protocols' ? (
-          <AdminProtocols />
-        ) : section === 'webmail' ? (
-          data.data && (
-            <>
-              <WebmailSettings
-                server={data.data.settings.hostname}
-                tls={data.data.settings.tls_status}
-                mode={data.data.settings.tls_mode}
-                saved={() => {
-                  setEpoch((value) => value + 1);
-                  notify('Webmail settings saved.');
-                }}
-              />
-              <Hosts notify={notify} />
-            </>
-          )
-        ) : section === 'security' ? (
-          data.data && (
-            <Security
-              key={data.data.settings.tls_mode}
-              settings={data.data.settings}
-              certificate={data.data.certificate}
-              notify={notify}
+            <WebmailSettings
+              server={data.data.settings.hostname}
+              tls={data.data.settings.tls_status}
+              mode={data.data.settings.tls_mode}
               saved={() => {
-                setEpoch(epoch + 1);
-                notify('Security settings saved.');
+                setEpoch((value) => value + 1);
+                window.dispatchEvent(new Event('solidmailer:interfaces'));
+                notify('Webmail settings saved.');
               }}
             />
-          )
-        ) : section === 'updates' ? (
-          <Updates notify={notify} version={data.data?.version} />
-        ) : data.loading && !data.data ? (
-          <Loading />
-        ) : (
-          data.data && <OverviewPanel data={data.data} notify={notify} />
-        )}
-      </div>
-    </section>
+            <Hosts notify={notify} />
+          </>
+        )
+      ) : section === 'security' ? (
+        data.data && (
+          <Security
+            key={data.data.settings.tls_mode}
+            settings={data.data.settings}
+            certificate={data.data.certificate}
+            notify={notify}
+            saved={() => {
+              setEpoch(epoch + 1);
+              notify('Security settings saved.');
+            }}
+          />
+        )
+      ) : section === 'updates' ? (
+        <Updates notify={notify} version={data.data?.version} />
+      ) : data.loading && !data.data ? (
+        <Loading />
+      ) : (
+        data.data && <OverviewPanel data={data.data} notify={notify} />
+      )}
+    </Shell>
   );
 }
 function Checklist({ data }: { data: Overview }) {
@@ -333,8 +344,7 @@ function OverviewPanel({
     <>
       <div className="section-heading">
         <div>
-          <span className="eyebrow">SERVER OVERVIEW</span>
-          <h1>A clear view of your mail.</h1>
+          <h1>Server overview</h1>
           <p>{data.settings.hostname}</p>
         </div>
         <Notifications notify={notify} badge />
@@ -560,10 +570,14 @@ function Queue({
   review: boolean;
 }) {
   const [epoch, setEpoch] = useState(0);
+  const domain = useDomain();
   const [view, setView] = useState(review ? 'review' : 'all');
   const [offset, setOffset] = useState(0);
   const data = useLoad(
-    () => api<QueueItem[]>(`/api/admin/queue?view=${view}&offset=${offset}`),
+    () =>
+      api<QueueItem[]>(
+        `/api/admin/queue?domain=${encodeURIComponent(domain)}&view=${view}&offset=${offset}`,
+      ),
     [epoch, view, offset],
   );
   async function action(item: QueueItem, kind: 'retry' | 'restore') {

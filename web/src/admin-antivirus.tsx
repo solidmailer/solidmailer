@@ -1,3 +1,4 @@
+import { Managed, Entries, lines, TestScanner } from './protection';
 import { api, date } from './api';
 import { ActionForm, Notice, textLabel } from './ui';
 import { Check, NumberField, Pending, root, Table, Title, usePanel } from './admin-tools';
@@ -18,6 +19,12 @@ interface AntivirusState {
     dangerous: boolean;
     mismatch: boolean;
     macros: boolean;
+    extensions: string[];
+    mime_types: string[];
+    active_pdf: boolean;
+    warn_hours: number;
+    scan_seconds: number;
+    concurrency: number;
   };
   stats: { blocked: number; held: number; deferred: number; flagged: number };
   job: {
@@ -44,7 +51,7 @@ export function Antivirus({ notify }: { notify: Notify }) {
     void panel.act(() => api(root + 'antivirus', 'POST', { action }), message);
   return (
     <>
-      <Title>Antivirus</Title>
+      <Title action={<a href="#admin/rules">Domain and mailbox policies</a>}>Antivirus</Title>
       <section className="card">
         <div className="section-heading">
           <h2>ClamAV</h2>
@@ -60,8 +67,8 @@ export function Antivirus({ notify }: { notify: Notify }) {
           <p className="muted">No scanner connected</p>
         )}
         {state.age_hours !== null && <p className="muted">Signature age · {state.age_hours} h</p>}
-        {state.age_hours !== null && state.age_hours >= 72 && (
-          <Notice error>Signatures are over three days old. Check FreshClam.</Notice>
+        {state.age_hours !== null && state.age_hours >= p.warn_hours && (
+          <Notice error>Signatures exceed the age limit. Check FreshClam.</Notice>
         )}
         <div className="inline-actions">
           <button
@@ -102,6 +109,12 @@ export function Antivirus({ notify }: { notify: Notify }) {
               dangerous: f.has('dangerous'),
               mismatch: f.has('mismatch'),
               macros: f.has('macros'),
+              extensions: lines(f, 'ext'),
+              mime_types: lines(f, 'mime'),
+              active_pdf: f.has('active_pdf'),
+              warn_hours: Number(f.get('age')),
+              concurrency: Number(f.get('jobs')),
+              scan_seconds: Number(f.get('seconds')),
             });
             panel.refresh();
             notify('Antivirus settings saved.');
@@ -130,6 +143,9 @@ export function Antivirus({ notify }: { notify: Notify }) {
               label="Block encrypted archives and documents"
               on={p.encrypted}
             />
+            <Check name="active_pdf" label="Block active PDF content" on={p.active_pdf} />
+            <Entries label="Blocked extensions" name="ext" values={p.extensions} />
+            <Entries label="Blocked MIME types" name="mime" values={p.mime_types} />
             <p className="hint">Encrypted contents cannot be inspected.</p>
             <NumberField
               name="max_mib"
@@ -140,8 +156,36 @@ export function Antivirus({ notify }: { notify: Notify }) {
             />
             <p className="hint">Larger items are blocked. Existing server limits still apply.</p>
           </details>
+          <details>
+            <summary>Scan limits and alerts</summary>
+            <div className="scanner-grid">
+              <NumberField
+                label="Concurrent scans"
+                name="jobs"
+                min={1}
+                max={6}
+                value={p.concurrency}
+              />
+              <NumberField
+                label="Timeout in seconds"
+                name="seconds"
+                min={5}
+                max={90}
+                value={p.scan_seconds}
+              />
+              <NumberField
+                label="Signature age in hours"
+                name="age"
+                min={12}
+                max={168}
+                value={p.warn_hours}
+              />
+            </div>
+          </details>
         </ActionForm>
       </section>
+      <Managed engine="clamav" notify={notify} />
+      <TestScanner engine="clamav" target={{ domain: '' }} />
       <section className="card">
         <div className="section-heading">
           <h2>Stored mail</h2>
@@ -191,6 +235,7 @@ export function Antivirus({ notify }: { notify: Notify }) {
             source: 'Source',
             outcome: 'Action',
             reason: 'Reason',
+            recipients: 'Recipients',
             reference: 'Reference',
           }}
         />
